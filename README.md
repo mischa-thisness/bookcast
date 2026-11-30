@@ -1,8 +1,9 @@
 # BookCast (v1.2.0)
 
+[![Release](https://img.shields.io/github/v/release/mischa-thisness/bookcast?style=flat-square)](https://github.com/mischa-thisness/bookcast/releases)
+[![CI](https://github.com/mischa-thisness/bookcast/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/bookcast/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-macOS%2014%2B%20Apple%20Silicon-222222?style=flat-square)](#quick-start)
-[![Client](https://img.shields.io/badge/Client-WebCodecs%20Mobile%20PWA-0EA5E9?style=flat-square)](#highlights)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%2014%2B%20Apple%20Silicon%20%7C%20WebCodecs%20PWA-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
 [![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Loopback%20%2B%20Tailscale-16A34A?style=flat-square)](#security-model)
 
@@ -94,6 +95,14 @@ python3 mcp/bookcast_mcp.py --print-config [http|stdio|claude|cursor|antigravity
 
 - **4 Live Resources (`resources/read`):** `bookcast://status`, `bookcast://displays`, `bookcast://encoder`, `bookcast://config` *(tokens redacted)*.
 - **3 Built-In Prompts (`prompts/get`):** `prepare-mobile-session`, `privacy-clamshell-mode`, `diagnose-stream-quality`.
+
+### What Your AI Agent Can Do (Example Prompts)
+
+- **Diagnose stream & macOS TCC health (Read):** *"Check why BookCast looks blurry or dropped frames — verify Screen Recording and Accessibility permissions, VideoToolbox HEVC support, active encoder settings, and `tailscale serve` status."* → calls `bookcast_status` and `bookcast_diagnostics`.
+- **Spin up a mobile OLED coding session (Write):** *"Wake the Mac, create a 20:9 120Hz HiDPI virtual display, turn on HEVC 120 fps Sharp Text 2x at 24 Mbps, and keep the system awake."* → calls `bookcast_awake(action="keep_awake_on")`, `bookcast_virtual_display(action="enable", profile="phone")`, and `bookcast_stream(action="set_encoder", ...)`.
+- **Engage Privacy Curtain for clamshell or public work (Write):** *"Black out my physical desk monitors while keeping the remote WebCodecs stream live, and switch back to my desk `displayplacer` layout when I'm done."* → calls `bookcast_privacy_curtain(action="enable")` and later `bookcast_display_preset(action="apply", preset="desk")`.
+- **Sync host clipboard on demand (Read + Write):** *"Copy this build summary onto my Mac's clipboard so I can paste it on the remote desktop."* → calls `bookcast_clipboard(action="set", ...)`.
+- **Guardrailed synthetic input (Guardrail):** *"Click or type into a window on the Mac."* → `bookcast_input` stays disabled unless you explicitly opt in with `agent_allow_input: true` in `~/.config/bookcast/config.json` AND pass `confirm: true`.
 
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
@@ -274,8 +283,10 @@ See [SECURITY.md](SECURITY.md) for the complete security architecture.
 ## Documentation
 
 - [mcp/README.md](mcp/README.md) — MCP Streamable HTTP & stdio setup, 10 tools, 4 resources, 3 prompts, REST/SSE API, and safety guardrails.
-- [skills/bookcast/SKILL.md](skills/bookcast/SKILL.md) — Drop-in portable AI agent skill.
 - [llms.txt](llms.txt) — Concise machine-readable index for LLMs and coding agents.
 - [AGENTS.md](AGENTS.md) — Repository map and invariants for coding agents.
+- [skills/bookcast/SKILL.md](skills/bookcast/SKILL.md) — Drop-in portable AI agent skill.
+- [config/config.example.json](config/config.example.json) — Complete `~/.config/bookcast/config.json` schema.
 - [SECURITY.md](SECURITY.md) — Threat model and vulnerability disclosure policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Local build, verification checks, and coding guidelines.
+- [LICENSE](LICENSE) — MIT License.
