@@ -1,3 +1,9 @@
+<!-- sovereign-studio:hero:start -->
+<p align="center">
+  <img src="docs/assets/hero-banner.png" alt="BookCast — APPLE SILICON REMOTE DESKTOP" width="100%" />
+</p>
+<!-- sovereign-studio:hero:end -->
+
 # BookCast (v1.2.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/bookcast?style=flat-square)](https://github.com/mischa-thisness/bookcast/releases)
@@ -12,6 +18,16 @@ Zero-cloud, ultra-low-latency native **Apple Silicon macOS remote desktop server
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration-configbookcastconfigjson) · [Security Model](#security-model) · [Documentation](#documentation)
 
 Licensed under the [MIT License](LICENSE).
+
+---
+
+<!-- sovereign-studio:showcase:start -->
+## Visual Showcase
+
+<p align="center">
+  <img src="docs/assets/showcase-desktop.png" alt="BookCast Visual Showcase" width="100%" />
+</p>
+<!-- sovereign-studio:showcase:end -->
 
 ---
 
@@ -128,6 +144,16 @@ curl -N http://127.0.0.1:18790/api/v1/events
 ```
 
 See [mcp/README.md](mcp/README.md) for full schemas, remote Bearer auth, and self-test instructions (`python3 mcp/bookcast_mcp.py --self-test`).
+
+---
+
+<!-- sovereign-studio:arch:start -->
+## Architecture & Signal Flow
+
+<p align="center">
+  <img src="docs/assets/architecture.png" alt="BookCast Architecture & Signal Flow" width="100%" />
+</p>
+<!-- sovereign-studio:arch:end -->
 
 ---
 
