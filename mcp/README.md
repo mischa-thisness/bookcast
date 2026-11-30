@@ -1,0 +1,150 @@
+# MCP & AI Agent Integration (`bookcast` v1.2.0)
+
+`bookcast` ships as a **first-class, AI-agent-native macOS remote desktop server** with zero cloud dependencies. Whenever `BookCast.app` is running on macOS (or when running `mcp/bookcast_mcp.py --http`), it exposes:
+
+- **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18790/mcp` (zero runtime dependencies, built directly into Swift `BookCastServer`)
+- **Universal Stdio & Standalone HTTP MCP:** `python3 mcp/bookcast_mcp.py` (macOS / Windows / Linux, zero pip packages; proxies live `:18790/mcp` with config/diagnostics fallback when offline)
+- **Local REST API v1 + OpenAPI 3.1:** `GET http://127.0.0.1:18790/openapi.json` & `/api/v1/*`
+- **Live Server-Sent Events (SSE):** `GET http://127.0.0.1:18790/api/v1/events`
+- **Agent Discovery Manifest:** `GET http://127.0.0.1:18790/.well-known/agent.json`
+
+Protocol versions supported: `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-01-26`.
+
+---
+
+## 1-Step Client Setup
+
+### Option A — Embedded Streamable HTTP MCP (Recommended · Zero Dependencies)
+
+Works directly with **Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents SDK**:
+```json
+{
+  "mcpServers": {
+    "bookcast": {
+      "url": "http://127.0.0.1:18790/mcp"
+    }
+  }
+}
+```
+
+**VS Code (`.vscode/mcp.json`):**
+```json
+{
+  "servers": {
+    "bookcast": {
+      "type": "http",
+      "url": "http://127.0.0.1:18790/mcp"
+    }
+  }
+}
+```
+
+### Option B — Universal Stdio MCP (Claude Desktop / Headless / Offline Fallback)
+
+Cross-platform Python 3.9+ stdlib (zero pip installs):
+```json
+{
+  "mcpServers": {
+    "bookcast": {
+      "command": "python3",
+      "args": ["/absolute/path/to/bookcast/mcp/bookcast_mcp.py"]
+    }
+  }
+}
+```
+
+**Config generators:**
+```bash
+# Native binary (macOS)
+/Applications/BookCast.app/Contents/MacOS/BookCast --mcp-config http
+
+# Cross-platform Python server
+python3 mcp/bookcast_mcp.py --print-config http
+python3 mcp/bookcast_mcp.py --print-config claude
+python3 mcp/bookcast_mcp.py --print-config vscode
+```
+
+**Remote Tailscale / LAN Agent Connection:**
+1. Set `"agent_remote_token"` to a strong random secret in `~/.config/bookcast/config.json` (or export `BOOKCAST_AGENT_TOKEN`).
+2. Point your stdio proxy at the remote host:
+   ```bash
+   BOOKCAST_URL="https://studio-mac.tailnet.ts.net:8444" \
+   BOOKCAST_AGENT_TOKEN="your-remote-token" \
+   python3 mcp/bookcast_mcp.py
+   ```
+
+---
+
+## MCP Capabilities
+
+### 10 Tools (with MCP Annotations & `structuredContent`)
+
+| Tool | Read-Only | Destructive | What It Controls |
+|---|---|---|---|
+| `bookcast_status` | Yes | No | Unified live snapshot: port, WS/SSE clients, capture state, encoder, displays, virtual display, Privacy Curtain, keep-awake, TCC permissions, safety flags |
+| `bookcast_stream` | No | No | `start`, `stop`, `restart`, `set_encoder`, `request_keyframe`, `status` — codec (`h264`/`hevc`), fps (`15`–`120`), bitrate Mbps, resolution, `sharp_text_2x`, `audio_enabled`, `display_index` |
+| `bookcast_virtual_display` | No | No | `enable` (`phone`/`pixel` 20:9 HiDPI `2992x1344@120Hz` or `16:9` `3840x2160@120Hz`), `disable`, `toggle`, `status` via `CGVirtualDisplay` |
+| `bookcast_display_preset` | No | No | `apply`, `list`, or `save` physical display layout presets (`phone`, `desk`, or custom `displayplacer` specs) |
+| `bookcast_privacy_curtain` | No | No | `enable`, `disable`, `toggle`, `status` on native borderless black `NSWindow` (`sharingType = .none`) Privacy Curtain |
+| `bookcast_awake` | No | No | `wake` (`caffeinate -u -t 5`), `keep_awake_on`, `keep_awake_off` (`caffeinate -d -i`), `status` |
+| `bookcast_clipboard` | No | No | `get` or `set` macOS `NSPasteboard` clipboard text |
+| `bookcast_input` | No | **Yes (Opt-In)** | Inject `move`, `click`, `mouse_down`, `mouse_up`, `scroll`, `key`, `combo`, `text` via `CGEvent` — **strictly gated by `agent_allow_input: true` (default `false`) AND `confirm: true`** |
+| `bookcast_config` | No | No | `get` (tokens redacted) or `set` host display name, default codec/fps/bitrate, displayplacer path, and safety guardrails in `~/.config/bookcast/config.json` |
+| `bookcast_diagnostics` | Yes | No | Verify Screen Recording & Accessibility TCC trust, VideoToolbox H.264/HEVC hardware support, `CGVirtualDisplay`, `displayplacer`, and `tailscale serve` |
+
+### 4 Live Resources (`resources/read`)
+
+- `bookcast://status` — Full unified state JSON
+- `bookcast://displays` — Active macOS displays, virtual display state, and `displayplacer` presets
+- `bookcast://encoder` — Active `ScreenCaptureKit` + `VideoToolbox` stream & encoder config
+- `bookcast://config` — Current `~/.config/bookcast/config.json` *(all tokens strictly redacted)*
+
+### 3 Built-In Prompts (`prompts/get`)
+
+- `prepare-mobile-session` (`profile`: optional `"phone"` | `"16:9"`) — Wake Mac, enable 120Hz HiDPI virtual display, configure HEVC + Sharp Text 2x, keep awake
+- `privacy-clamshell-mode` — Engage Privacy Curtain + Keep Awake + Virtual Display for away-from-desk / clamshell streaming
+- `diagnose-stream-quality` — Audit TCC permissions, VideoToolbox hardware codec support, displays, `displayplacer`, and Tailscale Serve
+
+---
+
+## Local REST API v1 & Live SSE
+
+All capabilities are also exposed over standard JSON HTTP on `http://127.0.0.1:18790`:
+
+- **GET:** `/.well-known/agent.json`, `/openapi.json`, `/api/v1/status`, `/api/v1/displays`, `/api/v1/encoder`, `/api/v1/config`, `/api/v1/diagnostics`, `/api/v1/events` (`text/event-stream`)
+- **POST:** `/api/v1/tool/<tool_name>`, `/api/v1/stream`, `/api/v1/virtual-display`, `/api/v1/display-preset`, `/api/v1/privacy-curtain`, `/api/v1/awake`, `/api/v1/clipboard`, `/api/v1/input`, `/api/v1/config`
+
+```bash
+# Unified status snapshot
+curl -s http://127.0.0.1:18790/api/v1/status
+
+# Enable 20:9 120Hz HiDPI virtual display + Privacy Curtain
+curl -s -X POST http://127.0.0.1:18790/api/v1/virtual-display \
+  -H "Content-Type: application/json" \
+  -d '{"action":"enable","profile":"phone"}'
+
+curl -s -X POST http://127.0.0.1:18790/api/v1/privacy-curtain \
+  -H "Content-Type: application/json" \
+  -d '{"action":"enable"}'
+
+# Stream real-time state updates via SSE
+curl -N http://127.0.0.1:18790/api/v1/events
+```
+
+---
+
+## Safety & Security Guardrails
+
+- **Loopback-Only Default:** Binds strictly to `127.0.0.1:18790`. Requests carrying reverse-proxy forwarding headers (`X-Forwarded-For`, `Tailscale-User-Login`, `Forwarded`, `X-Real-IP`) require constant-time `Authorization: Bearer <token>`.
+- **Browser CSRF / DNS-Rebinding Defense:** Any request carrying a browser `Origin:` header is immediately rejected with `403 Forbidden` (`browser_origin_forbidden`), and all responses carry `Cache-Control: no-store`.
+- **Master Kill Switch (`agent_mcp_enabled`):** Set `"agent_mcp_enabled": false` in `~/.config/bookcast/config.json` (or `BOOKCAST_AGENT_MCP_ENABLED=false`) to immediately disable `/mcp` and `/api/v1/*` (`503`).
+- **Opt-In Synthetic Input (`agent_allow_input`):** Disabled by default (`false`). `bookcast_input` requires BOTH `"agent_allow_input": true` in config AND `"confirm": true` on every call, plus macOS Accessibility permission.
+- **Secret Redaction:** `bookcast://config`, `GET /api/v1/config`, and `bookcast_config(action="get")` automatically redact any `*token*`, `*secret*`, `*password*`, or `*api_key*` field.
+
+## Self-Test
+
+Verify the full MCP JSON-RPC 2.0 handshake, all 10 tools, 4 resources, 3 prompts, secret redaction, CSRF 403 rejection, Bearer auth, kill switch, and SSE stream in an isolated temporary config directory (zero mutation to your real config):
+
+```bash
+python3 mcp/bookcast_mcp.py --self-test
+```

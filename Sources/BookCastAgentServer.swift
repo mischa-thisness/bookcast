@@ -1,0 +1,1407 @@
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+// MARK: - Embedded AI Agent & Model Context Protocol (MCP) Server for BookCast (:18790)
+// Exposes:
+//   - POST /mcp             (Streamable HTTP MCP JSON-RPC 2.0: 10 tools, 4 resources, 3 prompts)
+//   - GET  /mcp             (Endpoint metadata)
+//   - DELETE /mcp           (Close MCP session -> 204)
+//   - GET  /openapi.json    (OpenAPI 3.1.0 schema)
+//   - GET  /.well-known/agent.json (Machine-readable agent discovery manifest)
+//   - GET  /api/v1/{status|displays|encoder|config|diagnostics|events} (REST + SSE)
+//   - POST /api/v1/tool/<name> and ergonomic REST endpoints (/api/v1/stream, etc.)
+
+final class BookCastAgentServer: @unchecked Sendable {
+    static let serverVersion = BookCastConfigStore.version
+    static let supportedProtocols: Set<String> = [
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"
+    ]
+
+    private let port: UInt16
+    private let serverAuthToken: String
+    private let tokenSource: String
+    private let resourceDir: URL
+    private let capture: CaptureEngine
+    private let input: InputAndSystem
+    private let startedAt: Date
+    private let activeClientCountsProvider: () -> (ws: Int, sse: Int)
+    private let virtualDisplayHandler: (String) -> (Bool, String)
+    private let stateBroadcastHandler: () -> Void
+    private let sessionId = "bookcast-" + UUID().uuidString.prefix(12).lowercased()
+
+    init(
+        port: UInt16,
+        serverAuthToken: String,
+        tokenSource: String,
+        resourceDir: URL,
+        capture: CaptureEngine,
+        input: InputAndSystem,
+        startedAt: Date,
+        activeClientCountsProvider: @escaping () -> (ws: Int, sse: Int),
+        virtualDisplayHandler: @escaping (String) -> (Bool, String),
+        stateBroadcastHandler: @escaping () -> Void
+    ) {
+        self.port = port
+        self.serverAuthToken = serverAuthToken
+        self.tokenSource = tokenSource
+        self.resourceDir = resourceDir
+        self.capture = capture
+        self.input = input
+        self.startedAt = startedAt
+        self.activeClientCountsProvider = activeClientCountsProvider
+        self.virtualDisplayHandler = virtualDisplayHandler
+        self.stateBroadcastHandler = stateBroadcastHandler
+    }
+
+    // MARK: - Security & Auth Helpers
+
+    static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count, !ab.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+        return diff == 0
+    }
+
+    static func isBrowserOriginPresent(_ headers: [String: String]) -> Bool {
+        if let origin = headers["origin"], !origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
+    }
+
+    static func isDirectLoopback(remoteHost: String, headers: [String: String]) -> Bool {
+        let h = remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isLoopAddr = (h == "127.0.0.1" || h == "::1" || h == "::ffff:127.0.0.1" || h == "localhost")
+        guard isLoopAddr else { return false }
+        // If proxied by Tailscale Serve or any reverse proxy over loopback, treat as remote!
+        let proxyHeaders = ["x-forwarded-for", "forwarded", "x-real-ip", "tailscale-user-login", "x-forwarded-host"]
+        for k in proxyHeaders {
+            if let v = headers[k], !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return false
+            }
+        }
+        return true
+    }
+
+    func authorizeAgentRequest(remoteHost: String, headers: [String: String]) -> (allowed: Bool, status: Int, error: String, hint: String) {
+        if Self.isBrowserOriginPresent(headers) {
+            return (false, 403, "browser_origin_forbidden", "Browser Origin headers are rejected on MCP and /api/v1/* endpoints to prevent CSRF and DNS-rebinding.")
+        }
+
+        let directLoop = Self.isDirectLoopback(remoteHost: remoteHost, headers: headers)
+        let configuredRemoteToken = BookCastConfigStore.shared.agentRemoteToken()
+
+        // Extract optional Authorization: Bearer <token>
+        var suppliedBearer = ""
+        if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
+            suppliedBearer = String(auth.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // If caller explicitly supplied a Bearer token, always validate in constant time
+        if !suppliedBearer.isEmpty {
+            if !configuredRemoteToken.isEmpty {
+                if Self.constantTimeEquals(suppliedBearer, configuredRemoteToken) {
+                    return (true, 200, "", "")
+                }
+                return (false, 401, "invalid_bearer_token", "Authorization Bearer token does not match configured agent_remote_token.")
+            }
+            if Self.constantTimeEquals(suppliedBearer, serverAuthToken) {
+                return (true, 200, "", "")
+            }
+            return (false, 401, "invalid_bearer_token", "Authorization Bearer token is invalid.")
+        }
+
+        // Direct loopback without browser Origin is allowed out of the box for local MCP clients
+        if directLoop {
+            return (true, 200, "", "")
+        }
+
+        return (
+            false,
+            401,
+            "remote_auth_required",
+            "Remote or reverse-proxied requests require Authorization: Bearer <token> matching agent_remote_token (or BOOKCAST_TOKEN)."
+        )
+    }
+
+    static func formatMcpClientConfig(client: String = "http", port: UInt16 = 18790) -> String {
+        let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let url = "http://127.0.0.1:\(port)/mcp"
+        let obj: [String: Any]
+        switch c {
+        case "vscode":
+            obj = [
+                "servers": [
+                    "bookcast": [
+                        "type": "http",
+                        "url": url,
+                    ]
+                ]
+            ]
+        case "stdio", "claude", "python":
+            obj = [
+                "mcpServers": [
+                    "bookcast": [
+                        "command": "python3",
+                        "args": ["mcp/bookcast_mcp.py"],
+                    ]
+                ]
+            ]
+        default:
+            obj = [
+                "mcpServers": [
+                    "bookcast": [
+                        "url": url,
+                    ]
+                ]
+            ]
+        }
+        return encodeJSONString(obj, pretty: true)
+    }
+
+    // MARK: - HTTP Dispatcher
+
+    func handleHTTP(
+        method: String,
+        routeKey: String,
+        body: Data,
+        remoteHost: String,
+        headers: [String: String]
+    ) -> (status: Int, contentType: String, body: Data, extraHeaders: [String: String]) {
+        let auth = authorizeAgentRequest(remoteHost: remoteHost, headers: headers)
+        if !auth.allowed {
+            return jsonResp(auth.status, ["ok": false, "error": auth.error, "hint": auth.hint])
+        }
+
+        if routeKey == ".well-known/agent.json" {
+            guard method == "GET" || method == "HEAD" else {
+                return jsonResp(405, ["ok": false, "error": "method_not_allowed"])
+            }
+            return jsonResp(200, buildAgentManifest())
+        }
+
+        if routeKey == "openapi.json" {
+            guard method == "GET" || method == "HEAD" else {
+                return jsonResp(405, ["ok": false, "error": "method_not_allowed"])
+            }
+            return jsonResp(200, buildOpenApiSchema())
+        }
+
+        guard BookCastConfigStore.shared.isAgentMcpEnabled() else {
+            return jsonResp(503, [
+                "ok": false,
+                "error": "agent_mcp_disabled",
+                "hint": "Set agent_mcp_enabled=true in ~/.config/bookcast/config.json to re-enable AI agent MCP/REST endpoints.",
+            ])
+        }
+
+        if routeKey == "mcp" {
+            let extra = ["Mcp-Session-Id": sessionId, "Cache-Control": "no-store"]
+            if method == "DELETE" {
+                return (204, "", Data(), extra)
+            }
+            if method == "GET" {
+                let info: [String: Any] = [
+                    "name": "bookcast",
+                    "version": Self.serverVersion,
+                    "hostname": BookCastConfigStore.shared.resolvedHostName(),
+                    "transport": "streamable-http",
+                    "endpoint": "http://127.0.0.1:\(port)/mcp",
+                    "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
+                    "openapi": "http://127.0.0.1:\(port)/openapi.json",
+                    "agent_allow_input": BookCastConfigStore.shared.isAgentInputAllowed(),
+                ]
+                return (200, "application/json", Self.encodeJSON(info, pretty: false), extra)
+            }
+            guard method == "POST" else {
+                return (405, "application/json", Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8), extra)
+            }
+            return handleMcpRpcHTTP(body: body, extraHeaders: extra)
+        }
+
+        // REST API v1 GET routes
+        if method == "GET" || method == "HEAD" {
+            switch routeKey {
+            case "api/v1/status":
+                return jsonResp(200, buildUnifiedStatus())
+            case "api/v1/displays":
+                return jsonResp(200, buildDisplaysSnapshot())
+            case "api/v1/encoder":
+                return jsonResp(200, buildEncoderSnapshot())
+            case "api/v1/config":
+                return jsonResp(200, ["ok": true, "config_path": BookCastConfigStore.shared.configURL.path, "config": BookCastConfigStore.shared.sanitizedConfig()])
+            case "api/v1/diagnostics":
+                return jsonResp(200, buildDiagnostics())
+            default:
+                break
+            }
+        }
+
+        // REST API v1 POST routes
+        if method == "POST" {
+            let mappedTool: String?
+            switch routeKey {
+            case "api/v1/stream": mappedTool = "bookcast_stream"
+            case "api/v1/virtual-display": mappedTool = "bookcast_virtual_display"
+            case "api/v1/display-preset": mappedTool = "bookcast_display_preset"
+            case "api/v1/privacy-curtain": mappedTool = "bookcast_privacy_curtain"
+            case "api/v1/awake": mappedTool = "bookcast_awake"
+            case "api/v1/clipboard": mappedTool = "bookcast_clipboard"
+            case "api/v1/input": mappedTool = "bookcast_input"
+            case "api/v1/config": mappedTool = "bookcast_config"
+            case "api/v1/diagnostics": mappedTool = "bookcast_diagnostics"
+            default:
+                if routeKey.hasPrefix("api/v1/tool/") {
+                    mappedTool = String(routeKey.dropFirst("api/v1/tool/".count))
+                } else {
+                    mappedTool = nil
+                }
+            }
+
+            if let toolName = mappedTool {
+                var args: [String: Any] = [:]
+                if !body.isEmpty {
+                    guard let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                        return jsonResp(400, ["ok": false, "error": "invalid_json"])
+                    }
+                    args = obj
+                }
+                let (ok, payload) = executeTool(name: toolName, args: args)
+                let code: Int
+                if ok {
+                    code = 200
+                } else if (payload["error"] as? String) == "agent_input_disabled" {
+                    code = 403
+                } else {
+                    code = 400
+                }
+                return jsonResp(code, payload)
+            }
+        }
+
+        return jsonResp(404, ["ok": false, "error": "not_found", "path": "/" + routeKey])
+    }
+
+    // MARK: - MCP JSON-RPC 2.0
+
+    private func handleMcpRpcHTTP(body: Data, extraHeaders: [String: String]) -> (Int, String, Data, [String: String]) {
+        guard !body.isEmpty,
+              let req = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return (400, "application/json", rpcErrorData(id: nil, code: -32700, message: "Parse error"), extraHeaders)
+        }
+
+        let method = req["method"] as? String ?? ""
+        let id = req["id"]
+        let params = req["params"] as? [String: Any] ?? [:]
+
+        if id == nil || method.hasPrefix("notifications/") {
+            return (202, "", Data(), extraHeaders)
+        }
+
+        switch method {
+        case "initialize":
+            let reqVer = params["protocolVersion"] as? String ?? "2025-11-25"
+            let negotiated = Self.supportedProtocols.contains(reqVer) ? reqVer : "2025-11-25"
+            let result: [String: Any] = [
+                "protocolVersion": negotiated,
+                "capabilities": [
+                    "tools": ["listChanged": false],
+                    "resources": ["subscribe": false, "listChanged": false],
+                    "prompts": ["listChanged": false],
+                ],
+                "serverInfo": [
+                    "name": "bookcast",
+                    "title": "BookCast Native macOS Remote Desktop Server",
+                    "version": Self.serverVersion,
+                ],
+                "instructions":
+                    "Controls native macOS ScreenCaptureKit + VideoToolbox H.264/HEVC remote desktop streaming, " +
+                    "CGVirtualDisplay (20:9 mobile / 16:9 HiDPI), displayplacer presets, NSWindow Privacy Curtain, " +
+                    "caffeinate wake/keep-awake, NSPasteboard clipboard, and opt-in synthetic CGEvent input. " +
+                    "Call bookcast_status first if state is unknown. Never invoke bookcast_input without explicit user intent and confirm=true.",
+            ]
+            return (200, "application/json", rpcResultData(id: id, result: result), extraHeaders)
+
+        case "ping":
+            return (200, "application/json", rpcResultData(id: id, result: [:]), extraHeaders)
+
+        case "tools/list":
+            return (200, "application/json", rpcResultData(id: id, result: ["tools": Self.toolsSpec]), extraHeaders)
+
+        case "tools/call":
+            let toolName = params["name"] as? String ?? ""
+            let args = params["arguments"] as? [String: Any] ?? [:]
+            let (ok, payload) = executeTool(name: toolName, args: args)
+            let prettyText = Self.encodeJSONString(payload, pretty: true)
+            let result: [String: Any] = [
+                "content": [["type": "text", "text": prettyText]],
+                "structuredContent": payload,
+                "isError": !ok,
+            ]
+            return (200, "application/json", rpcResultData(id: id, result: result), extraHeaders)
+
+        case "resources/list":
+            return (200, "application/json", rpcResultData(id: id, result: ["resources": Self.resourcesSpec]), extraHeaders)
+
+        case "resources/read":
+            let uri = params["uri"] as? String ?? ""
+            guard let text = readResource(uri: uri) else {
+                return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Unknown resource URI: \(uri)"), extraHeaders)
+            }
+            let result: [String: Any] = [
+                "contents": [
+                    ["uri": uri, "mimeType": "application/json", "text": text]
+                ]
+            ]
+            return (200, "application/json", rpcResultData(id: id, result: result), extraHeaders)
+
+        case "prompts/list":
+            return (200, "application/json", rpcResultData(id: id, result: ["prompts": Self.promptsSpec]), extraHeaders)
+
+        case "prompts/get":
+            let pname = params["name"] as? String ?? ""
+            let pargs = params["arguments"] as? [String: Any] ?? [:]
+            guard let prompt = getPrompt(name: pname, args: pargs) else {
+                return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Unknown prompt: \(pname)"), extraHeaders)
+            }
+            return (200, "application/json", rpcResultData(id: id, result: prompt), extraHeaders)
+
+        default:
+            return (200, "application/json", rpcErrorData(id: id, code: -32601, message: "Method not found: \(method)"), extraHeaders)
+        }
+    }
+
+    // MARK: - Tool Execution (10 Full Read & Write Tools)
+
+    func executeTool(name: String, args: [String: Any]) -> (Bool, [String: Any]) {
+        switch name {
+        case "bookcast_status":
+            return (true, buildUnifiedStatus())
+        case "bookcast_stream":
+            return executeStream(args)
+        case "bookcast_virtual_display":
+            return executeVirtualDisplay(args)
+        case "bookcast_display_preset":
+            return executeDisplayPreset(args)
+        case "bookcast_privacy_curtain":
+            return executePrivacyCurtain(args)
+        case "bookcast_awake":
+            return executeAwake(args)
+        case "bookcast_clipboard":
+            return executeClipboard(args)
+        case "bookcast_input":
+            return executeInput(args)
+        case "bookcast_config":
+            return executeConfig(args)
+        case "bookcast_diagnostics":
+            return (true, buildDiagnostics())
+        default:
+            return (false, ["ok": false, "error": "unknown_tool", "tool": name, "hint": "Call tools/list to inspect supported tools."])
+        }
+    }
+
+    private func executeStream(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let action = ((args["action"] as? String) ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        func applyEncoderFields(restartIfRunning: Bool) -> [String: Any] {
+            var applied: [String: Any] = [:]
+            let updated = capture.updateConfig({ cfg in
+                if let codec = (args["codec"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   codec == "h264" || codec == "hevc" {
+                    cfg.codec = codec
+                    applied["codec"] = codec
+                }
+                if let fps = Self.intArg(args, "fps") {
+                    cfg.fps = max(15, min(120, fps))
+                    applied["fps"] = cfg.fps
+                }
+                if let br = Self.doubleArg(args, "bitrate_mbps") ?? Self.doubleArg(args, "bitrateMbps") {
+                    cfg.bitrateMbps = max(1.5, min(50.0, br))
+                    applied["bitrate_mbps"] = cfg.bitrateMbps
+                }
+                if let w = Self.intArg(args, "width") {
+                    cfg.width = max(0, min(3840, w))
+                    applied["width"] = cfg.width
+                }
+                if let h = Self.intArg(args, "height") {
+                    cfg.height = max(0, min(2160, h))
+                    applied["height"] = cfg.height
+                }
+                if let st = Self.boolArg(args, "sharp_text_2x") ?? Self.boolArg(args, "sharp_text") ?? Self.boolArg(args, "sharpText") {
+                    cfg.sharpText = st
+                    applied["sharp_text_2x"] = st
+                }
+                if let audio = Self.boolArg(args, "audio_enabled") ?? Self.boolArg(args, "audioEnabled") {
+                    cfg.audioEnabled = audio
+                    applied["audio_enabled"] = audio
+                } else if let mute = Self.boolArg(args, "mute_audio") {
+                    cfg.audioEnabled = !mute
+                    applied["audio_enabled"] = !mute
+                }
+                if let di = Self.intArg(args, "display_index") ?? Self.intArg(args, "displayIndex") {
+                    cfg.displayIndex = max(0, di)
+                    applied["display_index"] = cfg.displayIndex
+                }
+            }, restartIfRunning: restartIfRunning)
+            _ = updated
+            return applied
+        }
+
+        switch action {
+        case "status":
+            return (true, buildEncoderSnapshot())
+        case "start":
+            let applied = applyEncoderFields(restartIfRunning: false)
+            capture.start()
+            stateBroadcastHandler()
+            return (true, ["ok": true, "action": "start", "applied": applied, "encoder": buildEncoderSnapshot()])
+        case "stop":
+            capture.stop()
+            stateBroadcastHandler()
+            return (true, ["ok": true, "action": "stop", "capture_active": false])
+        case "restart":
+            let applied = applyEncoderFields(restartIfRunning: false)
+            capture.restart()
+            stateBroadcastHandler()
+            return (true, ["ok": true, "action": "restart", "applied": applied, "encoder": buildEncoderSnapshot()])
+        case "set_encoder":
+            let applied = applyEncoderFields(restartIfRunning: true)
+            stateBroadcastHandler()
+            return (true, ["ok": true, "action": "set_encoder", "applied": applied, "encoder": buildEncoderSnapshot()])
+        case "request_keyframe":
+            capture.requestKeyframe()
+            return (true, ["ok": true, "action": "request_keyframe"])
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["status", "start", "stop", "restart", "set_encoder", "request_keyframe"]])
+        }
+    }
+
+    private func executeVirtualDisplay(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let action = ((args["action"] as? String) ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let profile = ((args["profile"] as? String) ?? "phone").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        switch action {
+        case "status":
+            let snap = input.virtualDisplay.snapshot()
+            return (true, [
+                "ok": true,
+                "supported": VirtualDisplayManager.isSupported,
+                "active": snap.active,
+                "profile": snap.profile,
+                "display_id": snap.displayID,
+            ])
+        case "enable":
+            let targetAction = (profile == "16:9" || profile == "16x9") ? "16:9" : "phone"
+            let (ok, msg) = virtualDisplayHandler(targetAction)
+            let snap = input.virtualDisplay.snapshot()
+            return (ok, [
+                "ok": ok,
+                "action": "enable",
+                "active": snap.active,
+                "profile": snap.profile,
+                "display_id": snap.displayID,
+                "detail": msg,
+            ])
+        case "disable", "off":
+            let (ok, msg) = virtualDisplayHandler("off")
+            let snap = input.virtualDisplay.snapshot()
+            return (ok, [
+                "ok": ok,
+                "action": "disable",
+                "active": snap.active,
+                "profile": snap.profile,
+                "display_id": snap.displayID,
+                "detail": msg,
+            ])
+        case "toggle":
+            let target = input.virtualDisplay.isActive ? "off" : ((profile == "16:9" || profile == "16x9") ? "16:9" : "phone")
+            let (ok, msg) = virtualDisplayHandler(target)
+            let snap = input.virtualDisplay.snapshot()
+            return (ok, [
+                "ok": ok,
+                "action": "toggle",
+                "active": snap.active,
+                "profile": snap.profile,
+                "display_id": snap.displayID,
+                "detail": msg,
+            ])
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["status", "enable", "disable", "toggle"]])
+        }
+    }
+
+    private func executeDisplayPreset(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let action = ((args["action"] as? String) ?? "apply").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let preset = ((args["preset"] as? String) ?? "desk").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch action {
+        case "list", "status":
+            return (true, [
+                "ok": true,
+                "active_preset": input.activePreset,
+                "displayplacer": input.inspectDisplayplacer(),
+                "presets": BookCastConfigStore.shared.displayPresets(),
+            ])
+        case "save":
+            guard let rawArgs = args["args"] as? [String], !rawArgs.isEmpty else {
+                return (false, ["ok": false, "error": "missing_args", "hint": "Provide non-empty string array 'args' (displayplacer spec arguments)."])
+            }
+            let desc = args["description"] as? String
+            let (ok, msg) = input.saveDisplayPreset(name: preset, args: rawArgs, description: desc)
+            return (ok, ["ok": ok, "preset": preset, "detail": msg])
+        case "apply":
+            let customArgs = args["args"] as? [String]
+            let (ok, msg) = input.applyDisplayPreset(preset, customArgs: customArgs)
+            if ok && capture.isCaptureRunning() {
+                capture.restart()
+            }
+            stateBroadcastHandler()
+            return (ok, ["ok": ok, "preset": input.activePreset, "detail": msg])
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["apply", "list", "save"]])
+        }
+    }
+
+    private func executePrivacyCurtain(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let action = ((args["action"] as? String) ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch action {
+        case "status":
+            return (true, ["ok": true, "privacy_curtain": input.privacyCurtainActive])
+        case "enable", "on":
+            input.setPrivacyCurtain(true)
+            stateBroadcastHandler()
+            return (true, ["ok": true, "action": "enable", "privacy_curtain": true])
+        case "disable", "off":
+            input.setPrivacyCurtain(false)
+            stateBroadcastHandler()
+            return (true, ["ok": true, "action": "disable", "privacy_curtain": false])
+        case "toggle":
+            let next = !input.privacyCurtainActive
+            input.setPrivacyCurtain(next)
+            stateBroadcastHandler()
+            return (true, ["ok": true, "action": "toggle", "privacy_curtain": next])
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["enable", "disable", "toggle", "status"]])
+        }
+    }
+
+    private func executeAwake(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let action = ((args["action"] as? String) ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch action {
+        case "status":
+            return (true, ["ok": true, "keep_awake": input.keepAwakeActive])
+        case "wake":
+            input.wakeDisplay()
+            return (true, ["ok": true, "action": "wake", "keep_awake": input.keepAwakeActive, "detail": "Triggered caffeinate -u -t 5 user-activity wake pulse"])
+        case "keep_awake_on", "enable", "on":
+            input.setKeepAwake(true)
+            stateBroadcastHandler()
+            return (true, ["ok": true, "action": "keep_awake_on", "keep_awake": true])
+        case "keep_awake_off", "disable", "off":
+            input.setKeepAwake(false)
+            stateBroadcastHandler()
+            return (true, ["ok": true, "action": "keep_awake_off", "keep_awake": false])
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["wake", "keep_awake_on", "keep_awake_off", "status"]])
+        }
+    }
+
+    private func executeClipboard(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let action = ((args["action"] as? String) ?? "get").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch action {
+        case "get":
+            let text = input.getClipboard()
+            return (true, ["ok": true, "action": "get", "text": text, "length": text.count])
+        case "set":
+            guard let text = args["text"] as? String else {
+                return (false, ["ok": false, "error": "missing_text", "hint": "Provide 'text' string for clipboard set."])
+            }
+            guard text.utf8.count <= 262_144 else {
+                return (false, ["ok": false, "error": "payload_too_large", "max_bytes": 262_144])
+            }
+            input.setClipboard(text)
+            return (true, ["ok": true, "action": "set", "length": text.count])
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["get", "set"]])
+        }
+    }
+
+    private func executeInput(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        // Hard Guardrail 1: Opt-in config flag (default false)
+        guard BookCastConfigStore.shared.isAgentInputAllowed() else {
+            return (false, [
+                "ok": false,
+                "error": "agent_input_disabled",
+                "agent_allow_input": false,
+                "hint": "Synthetic input injection is disabled by default. Set \"agent_allow_input\": true in ~/.config/bookcast/config.json to opt in.",
+            ])
+        }
+
+        // Hard Guardrail 2: Explicit confirmation required on every call
+        guard Self.boolArg(args, "confirm") == true else {
+            return (false, [
+                "ok": false,
+                "error": "confirmation_required",
+                "hint": "Pass confirm=true explicitly to execute synthetic mouse or keyboard input on the host Mac.",
+            ])
+        }
+
+        // Hard Guardrail 3: Verify macOS Accessibility TCC trust
+        guard AXIsProcessTrusted() else {
+            return (false, [
+                "ok": false,
+                "error": "accessibility_permission_missing",
+                "hint": "Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility for BookCast.",
+            ])
+        }
+
+        let action = ((args["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bounds = capture.getActiveBounds()
+
+        switch action {
+        case "move":
+            if let nx = Self.doubleArg(args, "nx"), let ny = Self.doubleArg(args, "ny") {
+                input.moveAbsolute(nx: nx, ny: ny, bounds: bounds)
+                return (true, ["ok": true, "action": "move", "mode": "absolute", "nx": nx, "ny": ny])
+            } else if let dx = Self.doubleArg(args, "dx"), let dy = Self.doubleArg(args, "dy") {
+                input.moveRelative(dx: dx, dy: dy, bounds: bounds, draggingButton: args["drag"] as? String)
+                return (true, ["ok": true, "action": "move", "mode": "relative", "dx": dx, "dy": dy])
+            }
+            return (false, ["ok": false, "error": "missing_coordinates", "hint": "Provide either (nx, ny) in 0..1 or relative (dx, dy)."])
+
+        case "click":
+            let btn = ((args["button"] as? String) ?? "left").lowercased()
+            let clicks = max(1, min(3, Self.intArg(args, "clicks") ?? 1))
+            let nx = Self.doubleArg(args, "nx")
+            let ny = Self.doubleArg(args, "ny")
+            input.mouseButton(button: btn, down: true, clickCount: clicks, nx: nx, ny: ny, bounds: bounds)
+            input.mouseButton(button: btn, down: false, clickCount: clicks, nx: nx, ny: ny, bounds: bounds)
+            return (true, ["ok": true, "action": "click", "button": btn, "clicks": clicks])
+
+        case "mouse_down", "mouse_up":
+            let btn = ((args["button"] as? String) ?? "left").lowercased()
+            let clicks = max(1, min(3, Self.intArg(args, "clicks") ?? 1))
+            let nx = Self.doubleArg(args, "nx")
+            let ny = Self.doubleArg(args, "ny")
+            input.mouseButton(button: btn, down: action == "mouse_down", clickCount: clicks, nx: nx, ny: ny, bounds: bounds)
+            return (true, ["ok": true, "action": action, "button": btn])
+
+        case "scroll":
+            let dx = Self.doubleArg(args, "dx") ?? 0
+            let dy = Self.doubleArg(args, "dy") ?? 0
+            input.scroll(dx: dx, dy: dy)
+            return (true, ["ok": true, "action": "scroll", "dx": dx, "dy": dy])
+
+        case "key":
+            guard let key = args["key"] as? String, !key.isEmpty else {
+                return (false, ["ok": false, "error": "missing_key"])
+            }
+            let down = Self.boolArg(args, "down") ?? true
+            let mods = (args["modifiers"] as? [String]) ?? (args["mods"] as? [String]) ?? []
+            let ok = input.sendKey(key: key, down: down, modifiers: mods)
+            if !ok { return (false, ["ok": false, "error": "unknown_key", "key": key]) }
+            return (true, ["ok": true, "action": "key", "key": key, "down": down, "modifiers": mods])
+
+        case "combo":
+            guard let key = args["key"] as? String, !key.isEmpty else {
+                return (false, ["ok": false, "error": "missing_key"])
+            }
+            let mods = (args["modifiers"] as? [String]) ?? (args["mods"] as? [String]) ?? []
+            let ok = input.sendCombo(key: key, modifiers: mods)
+            if !ok { return (false, ["ok": false, "error": "unknown_key", "key": key]) }
+            return (true, ["ok": true, "action": "combo", "key": key, "modifiers": mods])
+
+        case "text":
+            guard let text = args["text"] as? String, !text.isEmpty else {
+                return (false, ["ok": false, "error": "missing_text"])
+            }
+            guard text.count <= 4096 else {
+                return (false, ["ok": false, "error": "text_too_long", "max_chars": 4096])
+            }
+            input.sendText(text)
+            return (true, ["ok": true, "action": "text", "length": text.count])
+
+        default:
+            return (false, [
+                "ok": false,
+                "error": "invalid_action",
+                "action": action,
+                "supported": ["move", "click", "mouse_down", "mouse_up", "scroll", "key", "combo", "text"],
+            ])
+        }
+    }
+
+    private func executeConfig(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let action = ((args["action"] as? String) ?? "get").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if action == "get" {
+            return (true, [
+                "ok": true,
+                "config_path": BookCastConfigStore.shared.configURL.path,
+                "resolved_host_name": BookCastConfigStore.shared.resolvedHostName(),
+                "config": BookCastConfigStore.shared.sanitizedConfig(),
+            ])
+        }
+        guard action == "set" else {
+            return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["get", "set"]])
+        }
+
+        // Security guardrail: require explicit confirm=true when enabling synthetic input or disabling MCP
+        if let allowIn = Self.boolArg(args, "agent_allow_input"), allowIn == true, Self.boolArg(args, "confirm") != true {
+            return (false, [
+                "ok": false,
+                "error": "confirmation_required",
+                "hint": "Pass confirm=true explicitly to enable agent_allow_input.",
+            ])
+        }
+
+        var updatedKeys: [String] = []
+        BookCastConfigStore.shared.update { cfg in
+            if let hn = args["host_name"] as? String {
+                cfg["host_name"] = hn.trimmingCharacters(in: .whitespacesAndNewlines)
+                updatedKeys.append("host_name")
+            }
+            if let codec = (args["default_codec"] as? String)?.lowercased(), codec == "h264" || codec == "hevc" {
+                cfg["default_codec"] = codec
+                updatedKeys.append("default_codec")
+            }
+            if let fps = Self.intArg(args, "default_fps") {
+                cfg["default_fps"] = max(15, min(120, fps))
+                updatedKeys.append("default_fps")
+            }
+            if let br = Self.doubleArg(args, "default_bitrate_mbps") {
+                cfg["default_bitrate_mbps"] = max(1.5, min(50.0, br))
+                updatedKeys.append("default_bitrate_mbps")
+            }
+            if let w = Self.intArg(args, "default_width") {
+                cfg["default_width"] = max(0, min(3840, w))
+                updatedKeys.append("default_width")
+            }
+            if let h = Self.intArg(args, "default_height") {
+                cfg["default_height"] = max(0, min(2160, h))
+                updatedKeys.append("default_height")
+            }
+            if let st = Self.boolArg(args, "default_sharp_text") {
+                cfg["default_sharp_text"] = st
+                updatedKeys.append("default_sharp_text")
+            }
+            if let au = Self.boolArg(args, "default_audio_enabled") {
+                cfg["default_audio_enabled"] = au
+                updatedKeys.append("default_audio_enabled")
+            }
+            if let vdp = args["default_virtual_display_profile"] as? String {
+                cfg["default_virtual_display_profile"] = VirtualDisplayManager.normalizeProfile(vdp)
+                updatedKeys.append("default_virtual_display_profile")
+            }
+            if let dp = args["displayplacer_path"] as? String {
+                cfg["displayplacer_path"] = dp.trimmingCharacters(in: .whitespacesAndNewlines)
+                updatedKeys.append("displayplacer_path")
+            }
+            if let mcpOn = Self.boolArg(args, "agent_mcp_enabled") {
+                cfg["agent_mcp_enabled"] = mcpOn
+                updatedKeys.append("agent_mcp_enabled")
+            }
+            if let allowIn = Self.boolArg(args, "agent_allow_input") {
+                cfg["agent_allow_input"] = allowIn
+                updatedKeys.append("agent_allow_input")
+            }
+        }
+
+        stateBroadcastHandler()
+        return (true, [
+            "ok": true,
+            "action": "set",
+            "updated": updatedKeys,
+            "config": BookCastConfigStore.shared.sanitizedConfig(),
+        ])
+    }
+
+    // MARK: - Snapshots, Diagnostics, Resources, Prompts & OpenAPI
+
+    func buildUnifiedStatus() -> [String: Any] {
+        let capSnap = capture.snapshot()
+        let vSnap = input.virtualDisplay.snapshot()
+        let counts = activeClientCountsProvider()
+        let displays = capture.listDisplays().map { d -> [String: Any] in
+            [
+                "index": d.index,
+                "id": d.id,
+                "name": d.name,
+                "width": d.width,
+                "height": d.height,
+                "origin_x": d.originX,
+                "origin_y": d.originY,
+                "is_main": d.isMain,
+            ]
+        }
+        return [
+            "ok": true,
+            "service": "BookCast",
+            "platform": "macos",
+            "version": Self.serverVersion,
+            "hostname": BookCastConfigStore.shared.resolvedHostName(),
+            "bundle_id": BookCastConfigStore.defaultBundleID,
+            "listener": [
+                "host": "127.0.0.1",
+                "port": Int(port),
+                "mcp_endpoint": "http://127.0.0.1:\(port)/mcp",
+                "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
+                "openapi": "http://127.0.0.1:\(port)/openapi.json",
+            ],
+            "uptime_seconds": Int(Date().timeIntervalSince(startedAt)),
+            "clients": [
+                "websocket": counts.ws,
+                "sse": counts.sse,
+            ],
+            "stream": [
+                "capture_active": capSnap.isRunning,
+                "active_codec": capSnap.activeCodec,
+                "requested_codec": capSnap.config.codec,
+                "fps": capSnap.config.fps,
+                "bitrate_mbps": capSnap.config.bitrateMbps,
+                "sharp_text_2x": capSnap.config.sharpText,
+                "audio_enabled": capSnap.config.audioEnabled,
+                "display_index": capSnap.config.displayIndex,
+                "active_display_id": capSnap.activeDisplayID,
+                "configured_width": capSnap.config.width,
+                "configured_height": capSnap.config.height,
+                "encoded_width": capSnap.encodedWidth,
+                "encoded_height": capSnap.encodedHeight,
+                "frames_encoded": capSnap.frameCount,
+            ],
+            "virtual_display": [
+                "supported": VirtualDisplayManager.isSupported,
+                "active": vSnap.active,
+                "profile": vSnap.profile,
+                "display_id": vSnap.displayID,
+            ],
+            "active_preset": input.activePreset,
+            "displays": displays,
+            "privacy_curtain": input.privacyCurtainActive,
+            "keep_awake": input.keepAwakeActive,
+            "permissions": [
+                "screen_recording": CGPreflightScreenCaptureAccess(),
+                "accessibility": AXIsProcessTrusted(),
+            ],
+            "agent_safety": [
+                "agent_mcp_enabled": BookCastConfigStore.shared.isAgentMcpEnabled(),
+                "agent_allow_input": BookCastConfigStore.shared.isAgentInputAllowed(),
+                "remote_token_configured": !BookCastConfigStore.shared.agentRemoteToken().isEmpty,
+                "loopback_only_default": true,
+                "browser_origin_blocked": true,
+            ],
+        ]
+    }
+
+    func buildSseStatusJSON() -> String {
+        var st = buildUnifiedStatus()
+        st["ts_utc"] = ISO8601DateFormatter().string(from: Date())
+        return Self.encodeJSONString(st, pretty: false)
+    }
+
+    func buildDisplaysSnapshot() -> [String: Any] {
+        let vSnap = input.virtualDisplay.snapshot()
+        let displays = capture.listDisplays().map { d -> [String: Any] in
+            [
+                "index": d.index,
+                "id": d.id,
+                "name": d.name,
+                "width": d.width,
+                "height": d.height,
+                "origin_x": d.originX,
+                "origin_y": d.originY,
+                "is_main": d.isMain,
+            ]
+        }
+        return [
+            "ok": true,
+            "active_display_id": capture.snapshot().activeDisplayID,
+            "active_preset": input.activePreset,
+            "virtual_display": [
+                "supported": VirtualDisplayManager.isSupported,
+                "active": vSnap.active,
+                "profile": vSnap.profile,
+                "display_id": vSnap.displayID,
+            ],
+            "displays": displays,
+            "displayplacer": input.inspectDisplayplacer(),
+        ]
+    }
+
+    func buildEncoderSnapshot() -> [String: Any] {
+        let snap = capture.snapshot()
+        return [
+            "ok": true,
+            "capture_active": snap.isRunning,
+            "active_codec": snap.activeCodec,
+            "requested_codec": snap.config.codec,
+            "fps": snap.config.fps,
+            "bitrate_mbps": snap.config.bitrateMbps,
+            "sharp_text_2x": snap.config.sharpText,
+            "audio_enabled": snap.config.audioEnabled,
+            "display_index": snap.config.displayIndex,
+            "active_display_id": snap.activeDisplayID,
+            "configured_width": snap.config.width,
+            "configured_height": snap.config.height,
+            "encoded_width": snap.encodedWidth,
+            "encoded_height": snap.encodedHeight,
+            "frames_encoded": snap.frameCount,
+        ]
+    }
+
+    private func probeTailscaleServe() -> [String: Any] {
+        let candidates = [
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/tailscale").path,
+        ]
+        guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return ["installed": false, "path": "", "serve_configured": false]
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = ["serve", "status"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let out = String(data: data, encoding: .utf8) ?? ""
+            let configured = out.contains("\(port)") || out.lowercased().contains("bookcast")
+            return [
+                "installed": true,
+                "path": bin,
+                "serve_configured": configured,
+                "exit_code": Int(p.terminationStatus),
+            ]
+        } catch {
+            return ["installed": true, "path": bin, "serve_configured": false, "error": error.localizedDescription]
+        }
+    }
+
+    func buildDiagnostics() -> [String: Any] {
+        let sr = CGPreflightScreenCaptureAccess()
+        let ax = AXIsProcessTrusted()
+        let vt = CaptureEngine.probeVideoToolboxSupport()
+        let dp = input.inspectDisplayplacer()
+        let ts = probeTailscaleServe()
+        let indexPresent = FileManager.default.fileExists(atPath: resourceDir.appendingPathComponent("index.html").path)
+
+        var issues: [String] = []
+        if !sr {
+            issues.append("Screen Recording permission not granted: System Settings -> Privacy & Security -> Screen & System Audio Recording -> enable BookCast.")
+        }
+        if !ax {
+            issues.append("Accessibility permission not granted: System Settings -> Privacy & Security -> Accessibility -> enable BookCast (required for cursor/keyboard input).")
+        }
+        if !vt.hevc {
+            issues.append("Hardware HEVC VideoToolbox unavailable; H.264 hardware encoding will be used.")
+        }
+        if (dp["installed"] as? Bool) != true {
+            issues.append("displayplacer not installed (optional): install via 'brew install displayplacer' for physical display presets.")
+        }
+        if !indexPresent {
+            issues.append("PWA index.html missing in resources directory: \(resourceDir.path)")
+        }
+
+        return [
+            "ok": true,
+            "service": "BookCast",
+            "version": Self.serverVersion,
+            "hostname": BookCastConfigStore.shared.resolvedHostName(),
+            "permissions": [
+                "screen_recording": sr,
+                "accessibility": ax,
+            ],
+            "videotoolbox": [
+                "h264_hw": vt.h264,
+                "hevc_hw": vt.hevc,
+            ],
+            "virtual_display": [
+                "cg_virtual_display_available": VirtualDisplayManager.isSupported,
+                "active": input.virtualDisplay.isActive,
+                "profile": input.virtualDisplay.activeProfile,
+            ],
+            "displayplacer": dp,
+            "tailscale": ts,
+            "token_source": tokenSource,
+            "resources": [
+                "path": resourceDir.path,
+                "index_html_present": indexPresent,
+            ],
+            "actionable_issues": issues,
+        ]
+    }
+
+    private func readResource(uri: String) -> String? {
+        switch uri {
+        case "bookcast://status":
+            return Self.encodeJSONString(buildUnifiedStatus(), pretty: true)
+        case "bookcast://displays":
+            return Self.encodeJSONString(buildDisplaysSnapshot(), pretty: true)
+        case "bookcast://encoder":
+            return Self.encodeJSONString(buildEncoderSnapshot(), pretty: true)
+        case "bookcast://config":
+            return Self.encodeJSONString(BookCastConfigStore.shared.sanitizedConfig(), pretty: true)
+        default:
+            return nil
+        }
+    }
+
+    private func buildAgentManifest() -> [String: Any] {
+        return [
+            "name": "BookCast",
+            "description": "Native macOS Apple Silicon ScreenCaptureKit + VideoToolbox H.264/HEVC 120fps remote desktop server, CGVirtualDisplay manager, and WebCodecs mobile PWA.",
+            "version": Self.serverVersion,
+            "hostname": BookCastConfigStore.shared.resolvedHostName(),
+            "platform": "macos",
+            "license": "MIT",
+            "mcp": [
+                "streamable_http": "http://127.0.0.1:\(port)/mcp",
+                "stdio_command": ["python3", "mcp/bookcast_mcp.py"],
+                "enabled": BookCastConfigStore.shared.isAgentMcpEnabled(),
+                "protocols": Array(Self.supportedProtocols).sorted(),
+            ],
+            "rest": [
+                "base_url": "http://127.0.0.1:\(port)/api/v1",
+                "openapi": "http://127.0.0.1:\(port)/openapi.json",
+                "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
+            ],
+            "safety": [
+                "loopback_only_default": true,
+                "browser_origin_blocked": true,
+                "cache_control": "no-store",
+                "agent_allow_input": BookCastConfigStore.shared.isAgentInputAllowed(),
+                "input_requires_confirm": true,
+            ],
+        ]
+    }
+
+    private func buildOpenApiSchema() -> [String: Any] {
+        return [
+            "openapi": "3.1.0",
+            "info": [
+                "title": "BookCast Local AI Agent & Remote Desktop API",
+                "version": Self.serverVersion,
+                "description": "Zero-cloud local HTTP REST v1, Server-Sent Events (SSE), and Streamable HTTP MCP API for native macOS ScreenCaptureKit + VideoToolbox remote desktop streaming.",
+            ],
+            "servers": [["url": "http://127.0.0.1:\(port)"]],
+            "paths": [
+                "/mcp": [
+                    "post": ["summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint"],
+                    "get": ["summary": "MCP endpoint metadata"],
+                    "delete": ["summary": "Terminate MCP session"],
+                ],
+                "/.well-known/agent.json": ["get": ["summary": "Agent discovery manifest"]],
+                "/openapi.json": ["get": ["summary": "OpenAPI 3.1.0 schema"]],
+                "/api/v1/status": ["get": ["summary": "Unified live BookCast status snapshot"]],
+                "/api/v1/displays": ["get": ["summary": "Active macOS displays, virtual display, and displayplacer presets"]],
+                "/api/v1/encoder": ["get": ["summary": "Active VideoToolbox encoder and ScreenCaptureKit stream config"]],
+                "/api/v1/config": [
+                    "get": ["summary": "Sanitized ~/.config/bookcast/config.json (tokens redacted)"],
+                    "post": ["summary": "Update non-secret BookCast config fields and guardrails"],
+                ],
+                "/api/v1/diagnostics": ["get": ["summary": "Verify Screen Recording, Accessibility, VideoToolbox HEVC, displayplacer, and Tailscale Serve"]],
+                "/api/v1/events": ["get": ["summary": "Real-time Server-Sent Events (SSE) state stream"]],
+                "/api/v1/stream": ["post": ["summary": "Start/stop/restart stream or adjust codec/fps/bitrate/sharp-text/audio"]],
+                "/api/v1/virtual-display": ["post": ["summary": "Enable/disable CGVirtualDisplay (phone 20:9 or 16:9 HiDPI @120Hz)"]],
+                "/api/v1/display-preset": ["post": ["summary": "Apply, list, or save displayplacer display presets"]],
+                "/api/v1/privacy-curtain": ["post": ["summary": "Enable, disable, or toggle native NSWindow Privacy Curtain"]],
+                "/api/v1/awake": ["post": ["summary": "Wake display or toggle caffeinate keep-awake"]],
+                "/api/v1/clipboard": ["post": ["summary": "Read or write macOS NSPasteboard clipboard"]],
+                "/api/v1/input": ["post": ["summary": "Inject synthetic mouse/keyboard input (requires agent_allow_input=true and confirm=true)"]],
+                "/api/v1/tool/{name}": ["post": ["summary": "Invoke any BookCast MCP tool directly over REST"]],
+            ],
+        ]
+    }
+
+    private func getPrompt(name: String, args: [String: Any]) -> [String: Any]? {
+        let text: String
+        switch name {
+        case "prepare-mobile-session":
+            let profile = (args["profile"] as? String) ?? "phone"
+            text = "Prepare this Mac for a crisp mobile remote session: (1) Call bookcast_status and bookcast_diagnostics to verify Screen Recording & Accessibility permissions; (2) Call bookcast_awake(action='wake') and bookcast_awake(action='keep_awake_on'); (3) Enable virtual display via bookcast_virtual_display(action='enable', profile='\(profile)') (or apply 'phone' display preset if preferred); (4) Configure encoder via bookcast_stream(action='set_encoder', codec='hevc', fps=120, sharp_text_2x=true, bitrate_mbps=24); (5) Summarize readiness."
+        case "privacy-clamshell-mode":
+            text = "Engage private away-from-desk / clamshell remote streaming: (1) Call bookcast_awake(action='keep_awake_on'); (2) Call bookcast_privacy_curtain(action='enable') so physical screens turn black while ScreenCaptureKit continues capturing; (3) If no physical monitor is needed or the Mac is in clamshell mode, enable bookcast_virtual_display(action='enable', profile='phone'); (4) Confirm final state with bookcast_status."
+        case "diagnose-stream-quality":
+            text = "Read bookcast://status, bookcast://encoder, bookcast://displays, and run bookcast_diagnostics. Diagnose: (1) Screen Recording & Accessibility TCC permissions, (2) VideoToolbox hardware HEVC/H.264 capability vs active codec/fps/bitrate/sharp_text_2x, (3) active physical/virtual display resolution & displayplacer availability, (4) Tailscale Serve readiness. Provide concrete fixes for any issues found."
+        default:
+            return nil
+        }
+        return [
+            "description": "BookCast workflow: \(name)",
+            "messages": [
+                ["role": "user", "content": ["type": "text", "text": text]]
+            ],
+        ]
+    }
+
+    // MARK: - Static MCP Schemas
+
+    private static func makeTool(
+        _ name: String,
+        title: String,
+        description: String,
+        properties: [String: Any],
+        required: [String]? = nil,
+        readOnly: Bool = false,
+        destructive: Bool = false,
+        idempotent: Bool = true
+    ) -> [String: Any] {
+        var schema: [String: Any] = ["type": "object", "properties": properties]
+        if let req = required, !req.isEmpty { schema["required"] = req }
+        return [
+            "name": name,
+            "title": title,
+            "description": description,
+            "inputSchema": schema,
+            "annotations": [
+                "title": title,
+                "readOnlyHint": readOnly,
+                "destructiveHint": destructive,
+                "idempotentHint": idempotent,
+                "openWorldHint": false,
+            ],
+        ]
+    }
+
+    private static func prop(_ type: String, _ desc: String, enumVals: [String]? = nil) -> [String: Any] {
+        var o: [String: Any] = ["type": type, "description": desc]
+        if let e = enumVals { o["enum"] = e }
+        return o
+    }
+
+    static let toolsSpec: [[String: Any]] = [
+        makeTool(
+            "bookcast_status",
+            title: "Get Unified BookCast Status",
+            description: "Inspect live listener port, connected WebSocket/SSE clients, capture state, codec/fps/bitrate/sharp-text, active displays & virtual display profile, Privacy Curtain, caffeinate keep-awake, Screen Recording & Accessibility permissions, and agent guardrails.",
+            properties: [:],
+            readOnly: true,
+            destructive: false,
+            idempotent: true
+        ),
+        makeTool(
+            "bookcast_stream",
+            title: "Control Capture Stream & Encoder",
+            description: "Start, stop, restart, request keyframe, or configure ScreenCaptureKit + VideoToolbox encoder parameters (codec h264/hevc, fps 15-120, bitrate_mbps, resolution, sharp_text_2x, audio_enabled, display_index).",
+            properties: [
+                "action": prop("string", "Stream action to perform.", enumVals: ["status", "start", "stop", "restart", "set_encoder", "request_keyframe"]),
+                "codec": prop("string", "VideoToolbox hardware codec.", enumVals: ["h264", "hevc"]),
+                "fps": prop("integer", "Target frame rate (15-120, e.g. 30, 60, 90, 120)."),
+                "bitrate_mbps": prop("number", "Target bitrate in Mbps (1.5-50.0)."),
+                "width": prop("integer", "Target stream width (0 for native 2x Retina, or 640-3840)."),
+                "height": prop("integer", "Target stream height (0 for native 2x Retina, or 480-2160)."),
+                "sharp_text_2x": prop("boolean", "Enable Retina 2x full-range NV12 sharp text capture."),
+                "audio_enabled": prop("boolean", "Enable or mute 48 kHz stereo PCM system audio capture."),
+                "display_index": prop("integer", "Zero-based display index from bookcast_status."),
+            ],
+            required: ["action"],
+            readOnly: false,
+            destructive: false,
+            idempotent: false
+        ),
+        makeTool(
+            "bookcast_virtual_display",
+            title: "Manage Native Virtual Display",
+            description: "Create, switch, disable, or inspect a native CoreGraphics CGVirtualDisplay for headless/clamshell 120Hz HiDPI streaming (20:9 mobile OLED or 16:9).",
+            properties: [
+                "action": prop("string", "Virtual display operation.", enumVals: ["status", "enable", "disable", "toggle"]),
+                "profile": prop("string", "Virtual display profile ('phone'/'pixel' for 20:9 2992x1344 HiDPI @120Hz, or '16:9' for 3840x2160 HiDPI @120Hz).", enumVals: ["phone", "pixel", "16:9"]),
+            ],
+            required: ["action"],
+            readOnly: false,
+            destructive: false,
+            idempotent: true
+        ),
+        makeTool(
+            "bookcast_display_preset",
+            title: "Manage Displayplacer Display Presets",
+            description: "Apply, list, or save physical display resolution/layout presets via displayplacer ('phone', 'desk', or custom named presets in ~/.config/bookcast/config.json).",
+            properties: [
+                "action": prop("string", "Preset action (default: apply).", enumVals: ["apply", "list", "save"]),
+                "preset": prop("string", "Preset name (e.g. 'phone', 'desk', or custom name)."),
+                "args": ["type": "array", "items": ["type": "string"], "description": "Optional displayplacer argument strings (required for action='save'; optional inline override for 'apply')."],
+                "description": prop("string", "Optional human-readable preset description (for action='save')."),
+            ],
+            readOnly: false,
+            destructive: false,
+            idempotent: true
+        ),
+        makeTool(
+            "bookcast_privacy_curtain",
+            title: "Control Native Privacy Curtain",
+            description: "Enable, disable, toggle, or inspect the native borderless black NSWindow Privacy Curtain (sharingType=.none) so local screens stay black while remote streaming remains visible.",
+            properties: [
+                "action": prop("string", "Privacy Curtain operation.", enumVals: ["enable", "disable", "toggle", "status"]),
+            ],
+            required: ["action"],
+            readOnly: false,
+            destructive: false,
+            idempotent: false
+        ),
+        makeTool(
+            "bookcast_awake",
+            title: "Wake Display & Manage Keep-Awake",
+            description: "Pulse macOS display wake ('caffeinate -u -t 5') or toggle persistent display/idle sleep prevention ('caffeinate -d -i').",
+            properties: [
+                "action": prop("string", "Power/awake operation.", enumVals: ["wake", "keep_awake_on", "keep_awake_off", "status"]),
+            ],
+            required: ["action"],
+            readOnly: false,
+            destructive: false,
+            idempotent: true
+        ),
+        makeTool(
+            "bookcast_clipboard",
+            title: "Read or Write macOS Clipboard",
+            description: "Get or set plain-text contents of the host Mac's NSPasteboard.general clipboard.",
+            properties: [
+                "action": prop("string", "Clipboard operation.", enumVals: ["get", "set"]),
+                "text": prop("string", "UTF-8 string to write to NSPasteboard (for action='set')."),
+            ],
+            required: ["action"],
+            readOnly: false,
+            destructive: false,
+            idempotent: true
+        ),
+        makeTool(
+            "bookcast_input",
+            title: "Inject Synthetic Mouse or Keyboard Input (Opt-In)",
+            description: "Inject CGEvent cursor move, click, scroll, key, key combo, or Unicode text on the host Mac. STRICTLY GATED: requires agent_allow_input=true in ~/.config/bookcast/config.json (default false) AND confirm=true on every call.",
+            properties: [
+                "action": prop("string", "Input action to inject.", enumVals: ["move", "click", "mouse_down", "mouse_up", "scroll", "key", "combo", "text"]),
+                "confirm": prop("boolean", "REQUIRED safety confirmation (must be true to inject input)."),
+                "nx": prop("number", "Normalized absolute X coordinate (0.0 to 1.0) within active captured display."),
+                "ny": prop("number", "Normalized absolute Y coordinate (0.0 to 1.0) within active captured display."),
+                "dx": prop("number", "Relative X delta (pixels) for move or scroll."),
+                "dy": prop("number", "Relative Y delta (pixels) for move or scroll."),
+                "button": prop("string", "Mouse button (default: left).", enumVals: ["left", "right", "middle"]),
+                "clicks": prop("integer", "Click count (1-3, default 1)."),
+                "drag": prop("string", "Optional button held while dragging ('left' or 'right')."),
+                "key": prop("string", "Named key (e.g. 'enter', 'escape', 'tab', 'space', 'a', 'arrowleft', 'f1')."),
+                "down": prop("boolean", "Key press state for action='key' (true=down, false=up)."),
+                "modifiers": ["type": "array", "items": ["type": "string"], "description": "Modifier keys: 'cmd', 'opt', 'ctrl', 'shift'."],
+                "text": prop("string", "Unicode text string to type (for action='text')."),
+            ],
+            required: ["action", "confirm"],
+            readOnly: false,
+            destructive: true,
+            idempotent: false
+        ),
+        makeTool(
+            "bookcast_config",
+            title: "Read or Update BookCast Config",
+            description: "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name, default encoder parameters, displayplacer path, and safety guardrails.",
+            properties: [
+                "action": prop("string", "Config operation (default: get).", enumVals: ["get", "set"]),
+                "host_name": prop("string", "Custom display hostname shown in PWA & status (blank = macOS localizedName)."),
+                "default_codec": prop("string", "Default video codec.", enumVals: ["h264", "hevc"]),
+                "default_fps": prop("integer", "Default target FPS (15-120)."),
+                "default_bitrate_mbps": prop("number", "Default target bitrate in Mbps (1.5-50.0)."),
+                "default_width": prop("integer", "Default stream width (0 for native 2x Retina, or 640-3840)."),
+                "default_height": prop("integer", "Default stream height (0 for native 2x Retina, or 480-2160)."),
+                "default_sharp_text": prop("boolean", "Enable Sharp Text 2x by default."),
+                "default_audio_enabled": prop("boolean", "Enable system audio capture by default."),
+                "default_virtual_display_profile": prop("string", "Default virtual display profile.", enumVals: ["phone", "16:9"]),
+                "displayplacer_path": prop("string", "Optional custom path to displayplacer binary."),
+                "agent_mcp_enabled": prop("boolean", "Master enable/disable kill switch for MCP/REST agent endpoints."),
+                "agent_allow_input": prop("boolean", "Opt-in flag allowing bookcast_input (requires confirm=true when enabling)."),
+                "confirm": prop("boolean", "Required true when enabling agent_allow_input."),
+            ],
+            readOnly: false,
+            destructive: false,
+            idempotent: true
+        ),
+        makeTool(
+            "bookcast_diagnostics",
+            title: "Run BookCast System Diagnostics",
+            description: "Verify macOS Screen Recording & Accessibility TCC permissions, VideoToolbox hardware H.264/HEVC encoder support, CGVirtualDisplay availability, displayplacer installation, Tailscale Serve status, and PWA asset health.",
+            properties: [:],
+            readOnly: true,
+            destructive: false,
+            idempotent: true
+        ),
+    ]
+
+    static let resourcesSpec: [[String: Any]] = [
+        ["uri": "bookcast://status", "name": "Live Unified Status", "description": "Complete live BookCast server, stream, displays, curtain, awake, permissions, and guardrails state.", "mimeType": "application/json"],
+        ["uri": "bookcast://displays", "name": "Displays & Virtual Display", "description": "Active macOS physical/virtual displays and displayplacer preset state.", "mimeType": "application/json"],
+        ["uri": "bookcast://encoder", "name": "Encoder & Stream Configuration", "description": "Active ScreenCaptureKit + VideoToolbox codec, fps, bitrate, sharp-text, and resolution.", "mimeType": "application/json"],
+        ["uri": "bookcast://config", "name": "Sanitized Configuration", "description": "Current ~/.config/bookcast/config.json with all secret tokens strictly redacted.", "mimeType": "application/json"],
+    ]
+
+    static let promptsSpec: [[String: Any]] = [
+        [
+            "name": "prepare-mobile-session",
+            "description": "Wake the Mac, enable a 120Hz HiDPI virtual display (or phone preset), configure HEVC + Sharp Text 2x, and keep awake for mobile remote control.",
+            "arguments": [["name": "profile", "description": "Virtual display profile: 'phone' (20:9) or '16:9'.", "required": false]],
+        ],
+        [
+            "name": "privacy-clamshell-mode",
+            "description": "Engage Privacy Curtain, Keep Awake, and Virtual Display for private clamshell / away-from-desk streaming.",
+        ],
+        [
+            "name": "diagnose-stream-quality",
+            "description": "Audit TCC permissions, VideoToolbox HEVC hardware encoding, display topology, displayplacer, and Tailscale Serve readiness.",
+        ],
+    ]
+
+    // MARK: - JSON & Arg Helpers
+
+    private func jsonResp(_ code: Int, _ obj: [String: Any], extra: [String: String] = [:]) -> (Int, String, Data, [String: String]) {
+        var hdrs = extra
+        hdrs["Cache-Control"] = "no-store"
+        return (code, "application/json", Self.encodeJSON(obj, pretty: false), hdrs)
+    }
+
+    private func rpcResultData(id: Any?, result: [String: Any]) -> Data {
+        var resp: [String: Any] = ["jsonrpc": "2.0", "result": result]
+        if let id = id { resp["id"] = id }
+        return Self.encodeJSON(resp, pretty: false)
+    }
+
+    private func rpcErrorData(id: Any?, code: Int, message: String) -> Data {
+        var resp: [String: Any] = ["jsonrpc": "2.0", "error": ["code": code, "message": message]]
+        if let id = id { resp["id"] = id } else { resp["id"] = NSNull() }
+        return Self.encodeJSON(resp, pretty: false)
+    }
+
+    static func encodeJSON(_ obj: Any, pretty: Bool) -> Data {
+        let opts: JSONSerialization.WritingOptions = pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.withoutEscapingSlashes]
+        return (try? JSONSerialization.data(withJSONObject: obj, options: opts)) ?? Data("{}".utf8)
+    }
+
+    static func encodeJSONString(_ obj: Any, pretty: Bool) -> String {
+        String(data: encodeJSON(obj, pretty: pretty), encoding: .utf8) ?? "{}"
+    }
+
+    private static func intArg(_ args: [String: Any], _ key: String) -> Int? {
+        if let i = args[key] as? Int { return i }
+        if let d = args[key] as? Double { return Int(d.rounded()) }
+        if let s = args[key] as? String, let i = Int(s.trimmingCharacters(in: .whitespaces)) { return i }
+        return nil
+    }
+
+    private static func doubleArg(_ args: [String: Any], _ key: String) -> Double? {
+        if let d = args[key] as? Double { return d }
+        if let i = args[key] as? Int { return Double(i) }
+        if let s = args[key] as? String, let d = Double(s.trimmingCharacters(in: .whitespaces)) { return d }
+        return nil
+    }
+
+    private static func boolArg(_ args: [String: Any], _ key: String) -> Bool? {
+        if let b = args[key] as? Bool { return b }
+        if let s = args[key] as? String {
+            let l = s.lowercased()
+            if l == "true" || l == "1" || l == "on" || l == "yes" { return true }
+            if l == "false" || l == "0" || l == "off" || l == "no" { return false }
+        }
+        return nil
+    }
+}

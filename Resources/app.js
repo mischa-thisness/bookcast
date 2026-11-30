@@ -1,0 +1,702 @@
+(() => {
+  const canvas = document.getElementById("screen");
+  const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+
+  const dot = document.getElementById("dot");
+  const statsEl = document.getElementById("stats");
+  const zoomBadge = document.getElementById("zoomBadge");
+  const tccBanner = document.getElementById("tccBanner");
+  const drawer = document.getElementById("drawer");
+  const keybar = document.getElementById("keybar");
+  const toastEl = document.getElementById("toast");
+  const authModal = document.getElementById("authModal");
+  const hiddenInput = document.getElementById("hiddenInput");
+  const hevcCapEl = document.getElementById("hevcCap");
+
+  let ws = null;
+  let decoder = null;
+  let configured = false;
+  let activeDecoderCodec = "h264";
+  let hevcSupported = false;
+  let videoW = 1600, videoH = 900;
+  let inputMode = "trackpad"; // "trackpad" | "touch"
+  let stickyMods = new Set();
+  let audioCtx = null;
+  let audioNextTime = 0;
+  let audioOn = false;
+  let sharpTextOn = false;
+  let curtainOn = false;
+  let keepAwakeOn = false;
+  let vdispProfile = "off"; // "off" | "phone" | "16:9"
+  let hostName = "Mac";
+  let trackpadSens = parseFloat(localStorage.getItem("bookcast_sens") || "1.3");
+  let zoom = 1, panX = 0, panY = 0;
+  let framesThisSec = 0, bytesThisSec = 0, rttMs = 0;
+
+  // Initialize sensitivity slider
+  const rngSens = document.getElementById("rngSens");
+  const sensVal = document.getElementById("sensVal");
+  rngSens.value = String(trackpadSens);
+  sensVal.textContent = `${trackpadSens.toFixed(1)}×`;
+  rngSens.oninput = () => {
+    trackpadSens = parseFloat(rngSens.value);
+    sensVal.textContent = `${trackpadSens.toFixed(1)}×`;
+    localStorage.setItem("bookcast_sens", String(trackpadSens));
+  };
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => toastEl.classList.remove("show"), 2600);
+  }
+
+  // Fetch dynamic host label from public /health endpoint (no secrets exposed)
+  async function loadHostLabel() {
+    try {
+      const r = await fetch("/health", { cache: "no-store" });
+      if (!r.ok) return;
+      const data = await r.json();
+      if (data && typeof data.hostname === "string" && data.hostname.trim()) {
+        hostName = data.hostname.trim();
+        document.title = `BookCast — ${hostName}`;
+        const tokBtn = document.getElementById("tokSave");
+        if (tokBtn) tokBtn.textContent = `Connect to ${hostName}`;
+      }
+    } catch {}
+  }
+  loadHostLabel();
+
+  // Probe hardware HEVC WebCodecs support on this browser
+  async function probeCodecs() {
+    if (!("VideoDecoder" in window) || !VideoDecoder.isConfigSupported) return;
+    for (const c of ["hvc1.1.6.L123.B0", "hev1.1.6.L123.B0", "hvc1.1.6.L120.90"]) {
+      try {
+        const res = await VideoDecoder.isConfigSupported({
+          codec: c,
+          codedWidth: 1920,
+          codedHeight: 1080,
+          hardwareAcceleration: "prefer-hardware",
+          optimizeForLatency: true,
+        });
+        if (res.supported) {
+          hevcSupported = c;
+          hevcCapEl.textContent = "· HW Ready";
+          return;
+        }
+      } catch {}
+    }
+    hevcCapEl.textContent = "· H.264 only";
+    hevcCapEl.style.color = "#94a3b8";
+  }
+  probeCodecs();
+
+  // Extract token from URL fragment (#token=...) or query (?token=...) once, persist in localStorage, scrub URL bar
+  const qs = new URLSearchParams(location.search);
+  const hs = new URLSearchParams(location.hash.replace(/^#/, ""));
+  const urlToken = hs.get("token") || qs.get("token");
+  if (urlToken) {
+    localStorage.setItem("bookcast_token", urlToken.trim());
+    history.replaceState({}, "", location.pathname);
+  }
+  let token = localStorage.getItem("bookcast_token") || "";
+
+  function sendJSON(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function initDecoder(w, h, codecKind) {
+    if (decoder) {
+      try { decoder.close(); } catch {}
+    }
+    configured = false;
+    activeDecoderCodec = codecKind;
+    if (!("VideoDecoder" in window)) {
+      statsEl.textContent = "WebCodecs unsupported (use Chrome)";
+      return;
+    }
+    const codecString = codecKind === "hevc"
+      ? (typeof hevcSupported === "string" ? hevcSupported : "hvc1.1.6.L123.B0")
+      : "avc1.640032";
+
+    decoder = new VideoDecoder({
+      output: (frame) => {
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
+        }
+        ctx.drawImage(frame, 0, 0);
+        frame.close();
+        framesThisSec++;
+      },
+      error: (e) => {
+        console.error("VideoDecoder error:", e);
+        configured = false;
+        if (codecKind === "hevc") {
+          showToast("HEVC decode fallback -> H.264");
+          document.getElementById("selCodec").value = "h264";
+          pushConfig();
+        } else {
+          sendJSON({ type: "request_keyframe" });
+        }
+      },
+    });
+    try {
+      decoder.configure({
+        codec: codecString,
+        codedWidth: w,
+        codedHeight: h,
+        hardwareAcceleration: "prefer-hardware",
+        optimizeForLatency: true,
+      });
+      configured = true;
+    } catch (e) {
+      console.error("Decoder configure failed:", e);
+      if (codecKind === "hevc") {
+        showToast("HEVC unsupported -> switching to H.264");
+        document.getElementById("selCodec").value = "h264";
+        pushConfig();
+      }
+    }
+  }
+
+  function playPCM16(buf) {
+    if (!audioOn) return;
+    const view = new DataView(buf);
+    const sampleRate = view.getUint32(1, false);
+    const channels = view.getUint8(5);
+    const pcmBytes = new Int16Array(buf, 6);
+    const frames = Math.floor(pcmBytes.length / channels);
+    if (frames <= 0) return;
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate });
+      audioNextTime = audioCtx.currentTime;
+    }
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    const ab = audioCtx.createBuffer(channels, frames, sampleRate);
+    for (let ch = 0; ch < channels; ch++) {
+      const dst = ab.getChannelData(ch);
+      for (let i = 0; i < frames; i++) {
+        dst[i] = pcmBytes[i * channels + ch] / 32768.0;
+      }
+    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = ab;
+    src.connect(audioCtx.destination);
+    const now = audioCtx.currentTime;
+    if (audioNextTime < now || audioNextTime > now + 0.18) {
+      audioNextTime = now + 0.025;
+    }
+    src.start(audioNextTime);
+    audioNextTime += ab.duration;
+  }
+
+  function handleBinary(buf) {
+    bytesThisSec += buf.byteLength;
+    const view = new DataView(buf);
+    const kind = view.getUint8(0);
+    if (kind === 0x01 || kind === 0x03) {
+      const codecKind = kind === 0x03 ? "hevc" : "h264";
+      const isKey = view.getUint8(1) === 1;
+      const tsMs = view.getUint32(2, false);
+      const w = view.getUint16(6, false);
+      const h = view.getUint16(8, false);
+      const payload = new Uint8Array(buf, 10);
+      if (!decoder || !configured || w !== videoW || h !== videoH || codecKind !== activeDecoderCodec) {
+        if (!isKey) {
+          sendJSON({ type: "request_keyframe" });
+          return;
+        }
+        videoW = w; videoH = h;
+        initDecoder(w, h, codecKind);
+      }
+      if (!configured) return;
+      try {
+        decoder.decode(new EncodedVideoChunk({
+          type: isKey ? "key" : "delta",
+          timestamp: tsMs * 1000,
+          data: payload,
+        }));
+      } catch (e) {
+        configured = false;
+        sendJSON({ type: "request_keyframe" });
+      }
+    } else if (kind === 0x02) {
+      playPCM16(buf);
+    }
+  }
+
+  function applyStatus(st) {
+    const selD = document.getElementById("selDisplay");
+    if (Array.isArray(st.displays)) {
+      selD.innerHTML = "";
+      st.displays.forEach((d) => {
+        const opt = document.createElement("option");
+        opt.value = d.index;
+        opt.textContent = `${d.index + 1}: ${d.name} (${d.width}×${d.height})`;
+        if (st.config && st.config.displayIndex === d.index) opt.selected = true;
+        selD.appendChild(opt);
+      });
+    }
+    if (st.config) {
+      sharpTextOn = !!st.config.sharpText;
+      document.getElementById("btnSharp").classList.toggle("on", sharpTextOn);
+      canvas.classList.toggle("sharp", sharpTextOn);
+      if (st.config.codec) document.getElementById("selCodec").value = st.config.codec;
+      if (st.config.fps) document.getElementById("selFps").value = String(st.config.fps);
+    }
+    if (typeof st.hostname === "string" && st.hostname.trim()) {
+      hostName = st.hostname.trim();
+      document.title = `BookCast — ${hostName}`;
+    }
+    curtainOn = !!st.privacyCurtain;
+    keepAwakeOn = !!st.keepAwake;
+    vdispProfile = st.virtualDisplayProfile || "off";
+    document.getElementById("btnCurtain").classList.toggle("on", curtainOn);
+    document.getElementById("btnKeepAwake").classList.toggle("on", keepAwakeOn);
+    document.getElementById("btnPhoneRes").classList.toggle("on", st.activePreset === "phone");
+    document.getElementById("btnDeskRes").classList.toggle("on", st.activePreset === "desk");
+    document.getElementById("btnVDispPixel").classList.toggle("on", vdispProfile === "phone" || vdispProfile === "pixel");
+    document.getElementById("btnVDisp169").classList.toggle("on", vdispProfile === "16:9");
+
+    const missing = [];
+    if (st.screenRecordingGranted === false) missing.push("Screen Recording");
+    if (st.accessibilityGranted === false) missing.push("Accessibility");
+    if (missing.length) {
+      tccBanner.textContent = `macOS permission needed on ${hostName}: System Settings → Privacy & Security → ${missing.join(" & ")} → enable BookCast, then reconnect.`;
+      tccBanner.classList.remove("hidden");
+    } else {
+      tccBanner.classList.add("hidden");
+    }
+  }
+
+  async function connect() {
+    if (!token) {
+      authModal.classList.remove("hidden");
+      return;
+    }
+    authModal.classList.add("hidden");
+    dot.className = "dot";
+    statsEl.textContent = "Connecting...";
+
+    try {
+      const r = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      if (r.status === 401) {
+        localStorage.removeItem("bookcast_token");
+        token = "";
+        authModal.classList.remove("hidden");
+        return;
+      }
+    } catch {}
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => {
+      dot.className = "dot live";
+      statsEl.textContent = "Live";
+      sendJSON({ type: "request_keyframe" });
+    };
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        handleBinary(ev.data);
+      } else {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "status") applyStatus(msg);
+          else if (msg.type === "pong") rttMs = Math.max(1, Math.round(performance.now() - msg.t));
+          else if (msg.type === "toast") showToast(msg.message);
+          else if (msg.type === "clipboard") {
+            document.getElementById("clipBox").value = msg.text || "";
+            if (navigator.clipboard && msg.text) navigator.clipboard.writeText(msg.text).catch(() => {});
+            showToast("Pulled Mac clipboard");
+          }
+        } catch {}
+      }
+    };
+    ws.onclose = () => {
+      dot.className = "dot err";
+      statsEl.textContent = "Reconnecting...";
+      setTimeout(connect, 2000);
+    };
+  }
+
+  setInterval(() => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      sendJSON({ type: "ping", t: performance.now() });
+      const mbps = ((bytesThisSec * 8) / 1e6).toFixed(1);
+      const tag = activeDecoderCodec === "hevc" ? "H265" : "H264";
+      statsEl.textContent = `${framesThisSec}fps · ${rttMs}ms · ${mbps}M · ${tag}`;
+    }
+    framesThisSec = 0;
+    bytesThisSec = 0;
+  }, 1000);
+
+  function clampPan() {
+    if (zoom <= 1.01) {
+      zoom = 1;
+      panX = 0;
+      panY = 0;
+      return;
+    }
+    const maxPanX = (window.innerWidth * (zoom - 1)) * 0.65;
+    const maxPanY = (window.innerHeight * (zoom - 1)) * 0.65;
+    panX = Math.max(-maxPanX, Math.min(maxPanX, panX));
+    panY = Math.max(-maxPanY, Math.min(maxPanY, panY));
+  }
+
+  function updateTransform() {
+    clampPan();
+    canvas.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+    if (zoom > 1.02) {
+      zoomBadge.textContent = `${zoom.toFixed(1)}×`;
+      zoomBadge.classList.remove("hidden");
+    } else {
+      zoomBadge.classList.add("hidden");
+    }
+  }
+  zoomBadge.onclick = () => { zoom = 1; panX = 0; panY = 0; updateTransform(); };
+
+  function normCoords(clientX, clientY) {
+    const r = canvas.getBoundingClientRect();
+    return {
+      nx: Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width))),
+      ny: Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height))),
+    };
+  }
+
+  // Polished Trackpad + Pinch-Zoom (midpoint-anchored) + Inertial Scroll + 3-Finger Spaces Engine
+  let touches = new Map();
+  let gestureStart = 0;
+  let movedDist = 0;
+  let maxTouches = 0;
+  let lastTapTime = 0;
+  let dragging = false;
+  let lastPinchDist = 0;
+  let lastMidX = 0, lastMidY = 0;
+  let threeStartX = 0, threeStartY = 0, threeTriggered = false;
+  let scrollVelX = 0, scrollVelY = 0, momentumRAF = 0;
+
+  function stopMomentum() {
+    if (momentumRAF) { cancelAnimationFrame(momentumRAF); momentumRAF = 0; }
+    scrollVelX = 0; scrollVelY = 0;
+  }
+
+  function runMomentum() {
+    scrollVelX *= 0.90;
+    scrollVelY *= 0.90;
+    if (Math.hypot(scrollVelX, scrollVelY) < 0.6) {
+      momentumRAF = 0;
+      return;
+    }
+    sendJSON({ type: "scroll", dx: scrollVelX, dy: scrollVelY });
+    momentumRAF = requestAnimationFrame(runMomentum);
+  }
+
+  const stage = document.getElementById("stage");
+  stage.addEventListener("pointerdown", (e) => {
+    if (e.target !== stage && e.target !== canvas) return;
+    stopMomentum();
+    stage.setPointerCapture(e.pointerId);
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY });
+    maxTouches = Math.max(maxTouches, touches.size);
+
+    if (touches.size === 1) {
+      gestureStart = performance.now();
+      movedDist = 0;
+      threeTriggered = false;
+      if (inputMode === "trackpad" && performance.now() - lastTapTime < 260) {
+        dragging = true;
+        sendJSON({ type: "mouse_down", button: "left" });
+      }
+    } else if (touches.size === 2) {
+      const pts = Array.from(touches.values());
+      lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      lastMidX = (pts[0].x + pts[1].x) * 0.5;
+      lastMidY = (pts[0].y + pts[1].y) * 0.5;
+    } else if (touches.size === 3) {
+      const pts = Array.from(touches.values());
+      threeStartX = (pts[0].x + pts[1].x + pts[2].x) / 3;
+      threeStartY = (pts[0].y + pts[1].y + pts[2].y) / 3;
+      threeTriggered = false;
+    }
+  });
+
+  stage.addEventListener("pointermove", (e) => {
+    const prev = touches.get(e.pointerId);
+    if (!prev) return;
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    prev.x = e.clientX; prev.y = e.clientY;
+    movedDist += Math.hypot(dx, dy);
+
+    if (touches.size === 1 && maxTouches === 1) {
+      if (inputMode === "trackpad") {
+        // Non-linear macOS-like acceleration curve scaled by user sensitivity
+        const mag = Math.hypot(dx, dy);
+        const accel = trackpadSens * (1.0 + Math.min(2.2, Math.pow(mag, 0.55) * 0.18));
+        sendJSON({ type: "mouse_move", dx: dx * accel, dy: dy * accel, drag: dragging ? "left" : null });
+      } else {
+        const { nx, ny } = normCoords(e.clientX, e.clientY);
+        sendJSON({ type: "mouse_move", nx, ny });
+      }
+    } else if (touches.size === 2 && maxTouches === 2) {
+      const pts = Array.from(touches.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      const mdx = midX - lastMidX;
+      const mdy = midY - lastMidY;
+      const pinchRatio = lastPinchDist > 10 ? dist / lastPinchDist : 1;
+      const pinchDelta = Math.abs(dist - lastPinchDist);
+
+      if (pinchDelta > 3.5 && Math.abs(pinchRatio - 1) > 0.015) {
+        // Anchor zoom directly to the two-finger midpoint
+        const prevZoom = zoom;
+        zoom = Math.max(1, Math.min(4.5, zoom * pinchRatio));
+        const cx = window.innerWidth * 0.5;
+        const cy = window.innerHeight * 0.5;
+        const ratio = zoom / prevZoom;
+        panX = (midX - cx) - ((midX - cx) - panX) * ratio + mdx;
+        panY = (midY - cy) - ((midY - cy) - panY) * ratio + mdy;
+        updateTransform();
+      } else if (zoom > 1.05 && movedDist > 14) {
+        // Smooth 2-finger pan across zoomed Retina canvas
+        panX += mdx;
+        panY += mdy;
+        updateTransform();
+      } else {
+        // Smooth 2-finger macOS trackpad scroll with inertial tail
+        const sx = mdx * 2.4;
+        const sy = mdy * 2.4;
+        scrollVelX = scrollVelX * 0.4 + sx * 0.6;
+        scrollVelY = scrollVelY * 0.4 + sy * 0.6;
+        sendJSON({ type: "scroll", dx: sx, dy: sy });
+      }
+      lastPinchDist = dist;
+      lastMidX = midX;
+      lastMidY = midY;
+    } else if (touches.size === 3 && !threeTriggered) {
+      const pts = Array.from(touches.values());
+      const avgX = (pts[0].x + pts[1].x + pts[2].x) / 3;
+      const avgY = (pts[0].y + pts[1].y + pts[2].y) / 3;
+      const tx = avgX - threeStartX;
+      const ty = avgY - threeStartY;
+      if (Math.abs(tx) > 70) {
+        threeTriggered = true;
+        sendJSON({ type: "combo", key: tx > 0 ? "arrowleft" : "arrowright", mods: ["ctrl"] });
+        showToast(tx > 0 ? "Space ←" : "Space →");
+      } else if (ty < -70) {
+        threeTriggered = true;
+        sendJSON({ type: "combo", key: "arrowup", mods: ["ctrl"] });
+        showToast("Mission Control");
+      }
+    }
+  });
+
+  stage.addEventListener("pointerup", (e) => {
+    const countBefore = touches.size;
+    const t = touches.get(e.pointerId);
+    touches.delete(e.pointerId);
+    const dur = performance.now() - gestureStart;
+
+    if (dragging && touches.size === 0) {
+      dragging = false;
+      sendJSON({ type: "mouse_up", button: "left" });
+      maxTouches = 0;
+      return;
+    }
+
+    if (touches.size === 0) {
+      if (movedDist < 14 && dur < 280) {
+        if (maxTouches === 2) {
+          sendJSON({ type: "mouse_click", button: "right" });
+        } else if (maxTouches === 1 && countBefore === 1 && t) {
+          const now = performance.now();
+          const clicks = (now - lastTapTime < 280) ? 2 : 1;
+          lastTapTime = now;
+          if (inputMode === "touch") {
+            const { nx, ny } = normCoords(e.clientX, e.clientY);
+            sendJSON({ type: "mouse_click", button: "left", clicks, nx, ny });
+          } else {
+            sendJSON({ type: "mouse_click", button: "left", clicks });
+          }
+        }
+      } else if (maxTouches === 2 && zoom <= 1.05 && Math.hypot(scrollVelX, scrollVelY) > 3.0) {
+        momentumRAF = requestAnimationFrame(runMomentum);
+      }
+      maxTouches = 0;
+    }
+  });
+
+  stage.addEventListener("pointercancel", (e) => {
+    touches.delete(e.pointerId);
+    if (touches.size === 0) {
+      if (dragging) { dragging = false; sendJSON({ type: "mouse_up", button: "left" }); }
+      maxTouches = 0;
+    }
+  });
+
+  stage.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    sendJSON({ type: "scroll", dx: -e.deltaX, dy: -e.deltaY });
+  }, { passive: false });
+
+  // Physical / Bluetooth keyboard support
+  window.addEventListener("keydown", (e) => {
+    if (document.activeElement === document.getElementById("clipBox") || document.activeElement === document.getElementById("tokInput")) return;
+    if (document.activeElement === hiddenInput) return;
+    e.preventDefault();
+    const mods = Array.from(stickyMods);
+    if (e.metaKey) mods.push("cmd");
+    if (e.altKey) mods.push("opt");
+    if (e.ctrlKey) mods.push("ctrl");
+    if (e.shiftKey) mods.push("shift");
+    sendJSON({ type: "key", key: e.key, down: true, mods });
+  });
+  window.addEventListener("keyup", (e) => {
+    if (document.activeElement === document.getElementById("clipBox") || document.activeElement === document.getElementById("tokInput")) return;
+    if (document.activeElement === hiddenInput) return;
+    e.preventDefault();
+    sendJSON({ type: "key", key: e.key, down: false, mods: [] });
+  });
+
+  // Mobile soft keyboard bridge
+  hiddenInput.addEventListener("input", () => {
+    const val = hiddenInput.value;
+    if (val) {
+      if (stickyMods.size > 0 && val.length === 1) {
+        sendJSON({ type: "combo", key: val.toLowerCase(), mods: Array.from(stickyMods) });
+        clearStickyMods();
+      } else {
+        sendJSON({ type: "text", text: val });
+      }
+      hiddenInput.value = "";
+    }
+  });
+  hiddenInput.addEventListener("keydown", (e) => {
+    if (e.key === "Backspace" || e.key === "Enter" || e.key === "Tab" || e.key === "Escape") {
+      e.preventDefault();
+      sendJSON({ type: "combo", key: e.key.toLowerCase(), mods: Array.from(stickyMods) });
+      clearStickyMods();
+    }
+  });
+
+  function clearStickyMods() {
+    stickyMods.clear();
+    document.querySelectorAll("[data-mod]").forEach((b) => b.classList.remove("sticky"));
+  }
+
+  // UI controls
+  document.getElementById("modeBtn").onclick = (e) => {
+    inputMode = inputMode === "trackpad" ? "touch" : "trackpad";
+    e.target.textContent = inputMode === "trackpad" ? "Trackpad" : "Direct Touch";
+    showToast(`Input: ${e.target.textContent}`);
+  };
+  document.getElementById("menuBtn").onclick = () => drawer.classList.toggle("hidden");
+  document.getElementById("kbToggle").onclick = () => keybar.classList.toggle("hidden");
+  document.getElementById("btnSoftKb").onclick = () => hiddenInput.focus();
+  document.getElementById("btnRightClick").onclick = () => sendJSON({ type: "mouse_click", button: "right" });
+
+  document.querySelectorAll("[data-mod]").forEach((btn) => {
+    btn.onclick = () => {
+      const m = btn.dataset.mod;
+      if (stickyMods.has(m)) { stickyMods.delete(m); btn.classList.remove("sticky"); }
+      else { stickyMods.add(m); btn.classList.add("sticky"); }
+    };
+  });
+  document.querySelectorAll("[data-key]").forEach((btn) => {
+    btn.onclick = () => {
+      sendJSON({ type: "combo", key: btn.dataset.key, mods: Array.from(stickyMods) });
+      clearStickyMods();
+    };
+  });
+  document.querySelectorAll("[data-combo]").forEach((btn) => {
+    btn.onclick = () => {
+      const parts = btn.dataset.combo.split("+");
+      const key = parts.pop();
+      sendJSON({ type: "combo", key, mods: parts });
+    };
+  });
+
+  function pushConfig() {
+    const [w, h] = document.getElementById("selRes").value.split("x").map(Number);
+    const chosenCodec = document.getElementById("selCodec").value;
+    sendJSON({
+      type: "config",
+      displayIndex: Number(document.getElementById("selDisplay").value || 0),
+      width: w,
+      height: h,
+      fps: Number(document.getElementById("selFps").value),
+      bitrateMbps: Number(document.getElementById("selBitrate").value),
+      codec: chosenCodec,
+      sharpText: sharpTextOn,
+      audioEnabled: audioOn,
+    });
+  }
+  ["selDisplay", "selRes", "selCodec", "selFps", "selBitrate"].forEach((id) => {
+    document.getElementById(id).onchange = pushConfig;
+  });
+
+  document.getElementById("btnSharp").onclick = () => {
+    sharpTextOn = !sharpTextOn;
+    document.getElementById("btnSharp").classList.toggle("on", sharpTextOn);
+    canvas.classList.toggle("sharp", sharpTextOn);
+    if (sharpTextOn && Number(document.getElementById("selBitrate").value) < 18) {
+      document.getElementById("selBitrate").value = "28";
+    }
+    pushConfig();
+    showToast(sharpTextOn ? "Retina Sharp Text 2x ON" : "Sharp Text OFF");
+  };
+
+  document.getElementById("btnAudio").onclick = (e) => {
+    audioOn = !audioOn;
+    e.target.textContent = audioOn ? "🔊 Audio On" : "🔇 Audio Off";
+    e.target.classList.toggle("on", audioOn);
+    if (audioOn && !audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+    pushConfig();
+  };
+
+  document.getElementById("btnVDispPixel").onclick = () => {
+    sendJSON({ type: "virtual_display", action: (vdispProfile === "phone" || vdispProfile === "pixel") ? "off" : "phone" });
+  };
+  document.getElementById("btnVDisp169").onclick = () => {
+    sendJSON({ type: "virtual_display", action: vdispProfile === "16:9" ? "off" : "16:9" });
+  };
+  document.getElementById("btnCurtain").onclick = () => sendJSON({ type: "privacy_curtain", enabled: !curtainOn });
+  document.getElementById("btnKeepAwake").onclick = () => sendJSON({ type: "keep_awake", enabled: !keepAwakeOn });
+  document.getElementById("btnWake").onclick = () => { sendJSON({ type: "wake" }); showToast(`Sent Wake to ${hostName}`); };
+  document.getElementById("btnPhoneRes").onclick = () => sendJSON({ type: "display_preset", preset: "phone" });
+  document.getElementById("btnDeskRes").onclick = () => sendJSON({ type: "display_preset", preset: "desk" });
+  document.getElementById("btnClipPull").onclick = () => sendJSON({ type: "clipboard_get" });
+  document.getElementById("btnClipPush").onclick = async () => {
+    let txt = document.getElementById("clipBox").value;
+    if (!txt && navigator.clipboard) {
+      try { txt = await navigator.clipboard.readText(); } catch {}
+    }
+    if (txt) sendJSON({ type: "clipboard_set", text: txt });
+    else showToast("Paste text in box first");
+  };
+  document.getElementById("btnFullscreen").onclick = () => {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+    else document.exitFullscreen?.();
+  };
+
+  document.getElementById("tokSave").onclick = () => {
+    const v = document.getElementById("tokInput").value.trim();
+    if (!v) return;
+    token = v;
+    localStorage.setItem("bookcast_token", token);
+    connect();
+  };
+
+  connect();
+})();

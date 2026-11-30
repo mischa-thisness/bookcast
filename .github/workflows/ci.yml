@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-pwa-mcp-hygiene:
+    name: PWA, Python MCP & Hygiene Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Syntax-check PWA JavaScript
+        run: node --check Resources/app.js
+
+      - name: Validate JSON assets
+        run: |
+          python3 -m json.tool Resources/manifest.webmanifest > /dev/null
+          python3 -m json.tool config/config.example.json > /dev/null
+
+      - name: Byte-compile & self-test Python MCP server
+        run: |
+          python3 -m py_compile mcp/bookcast_mcp.py
+          python3 mcp/bookcast_mcp.py --print-config http > /dev/null
+          python3 mcp/bookcast_mcp.py --print-config vscode > /dev/null
+          python3 mcp/bookcast_mcp.py --self-test
+
+      - name: Static PII & hardcoded path check
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          patterns = [
+              (r"C:\\Users\\[A-Za-z0-9._-]+", "Hardcoded Windows user path"),
+              (r"/Users/[a-zA-Z0-9._-]+/", "Hardcoded macOS user home path"),
+              (r"[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}", "Hardcoded UUID (externalize display IDs to config.json)"),
+          ]
+          allow_uuids = {"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"} # RFC 6455 WebSocket GUID
+          hits = []
+          for p in pathlib.Path(".").rglob("*"):
+              if ".git" in p.parts or "__pycache__" in p.parts or not p.is_file():
+                  continue
+              if p.name == "ci.yml":
+                  continue
+              try:
+                  txt = p.read_text(encoding="utf-8", errors="ignore")
+              except Exception:
+                  continue
+              for rx, label in patterns:
+                  for m in re.finditer(rx, txt):
+                      if m.group(0).upper() in allow_uuids:
+                          continue
+                      hits.append(f"{p}: {label} -> {m.group(0)}")
+          if hits:
+              print("\n".join(hits))
+              sys.exit(1)
+          print("Hygiene check passed (0 hardcoded user paths or personal UUIDs).")
+          PY
+
+  build-macos-swift:
+    name: Build Native macOS Swift Binary
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile BookCast native Swift server
+        run: |
+          chmod +x scripts/build.sh
+          BOOKCAST_SKIP_INSTALL=1 ./scripts/build.sh
+
+      - name: Smoke-test compiled binary CLI flags
+        run: |
+          ./.build/BookCast --version
+          ./.build/BookCast --mcp-config http
+          ./.build/BookCast --mcp-config vscode

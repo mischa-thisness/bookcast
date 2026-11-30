@@ -1,0 +1,1530 @@
+#!/usr/bin/env python3
+"""
+bookcast_mcp.py — Universal Zero-Dependency MCP Server (Stdio + Streamable HTTP) for BookCast (v1.2.0).
+
+Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, and Linux:
+  1. Fast Path (Live BookCast.app): Proxies MCP JSON-RPC 2.0 directly to the embedded Streamable HTTP
+     MCP server inside BookCast.app at http://127.0.0.1:18790/mcp (override via BOOKCAST_URL and
+     optional BOOKCAST_AGENT_TOKEN / BOOKCAST_TOKEN for remote Tailscale hosts).
+  2. Standalone Fallback (Headless / App Closed / Cross-Platform): Reads and writes
+     ~/.config/bookcast/config.json (override via BOOKCAST_CONFIG), probes live BookCast health,
+     displayplacer, and Tailscale Serve status, supports native macOS clipboard/awake/displayplacer
+     actions, and enforces identical security guardrails (agent_mcp_enabled kill switch, secret
+     redaction, and agent_allow_input + confirm=true gating).
+  3. Built-in Streamable HTTP + REST v1 + OpenAPI 3.1 + SSE Server (--http): Runs a full loopback
+     HTTP server exposing /mcp, /openapi.json, /.well-known/agent.json, /api/v1/*, and /api/v1/events.
+
+Usage:
+  python3 mcp/bookcast_mcp.py                                # Start MCP stdio server
+  python3 mcp/bookcast_mcp.py --http --port 18790            # Start Streamable HTTP MCP + REST + SSE
+  python3 mcp/bookcast_mcp.py --print-config http            # Print MCP client JSON snippet
+  python3 mcp/bookcast_mcp.py --self-test                    # Run isolated self-test (zero real config mutation)
+"""
+from __future__ import annotations
+
+import argparse
+import hmac
+import http.server
+import json
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SERVER_VERSION = "1.2.0"
+DEFAULT_PORT = 18790
+SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "host_name": "",
+    "bundle_id": "dev.bookcast.app",
+    "port": DEFAULT_PORT,
+    "default_codec": "h264",
+    "default_width": 1600,
+    "default_height": 900,
+    "default_fps": 60,
+    "default_bitrate_mbps": 10.0,
+    "default_sharp_text": False,
+    "default_audio_enabled": False,
+    "default_virtual_display_profile": "phone",
+    "displayplacer_path": "",
+    "display_presets": {
+        "phone": {
+            "description": "Mobile-friendly HiDPI 1080p @ 120Hz preset",
+            "args": [],
+        },
+        "desk": {
+            "description": "Native desktop monitor layout preset",
+            "args": [],
+        },
+    },
+    "agent_mcp_enabled": True,
+    "agent_allow_input": False,
+    "agent_remote_token": "",
+}
+
+
+def config_path() -> Path:
+    env = os.environ.get("BOOKCAST_CONFIG", "").strip()
+    if env:
+        return Path(os.path.expanduser(env))
+    return Path.home() / ".config" / "bookcast" / "config.json"
+
+
+def load_config() -> Dict[str, Any]:
+    merged = json.loads(json.dumps(DEFAULT_CONFIG))
+    p = config_path()
+    try:
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                merged.update(data)
+    except Exception:
+        pass
+    return merged
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    p = config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+    if os.name == "posix":
+        try:
+            os.chmod(p, 0o600)
+        except Exception:
+            pass
+
+
+def redact_secrets(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if any(tok in kl for tok in ("token", "secret", "password", "api_key")):
+                out[k] = "***REDACTED***" if isinstance(v, str) and v.strip() else ""
+            else:
+                out[k] = redact_secrets(v)
+        return out
+    if isinstance(obj, list):
+        return [redact_secrets(x) for x in obj]
+    return obj
+
+
+def resolved_host_name(cfg: Optional[Dict[str, Any]] = None) -> str:
+    env = os.environ.get("BOOKCAST_HOST_NAME", "").strip()
+    if env:
+        return env
+    c = cfg if cfg is not None else load_config()
+    custom = str(c.get("host_name", "")).strip()
+    if custom:
+        return custom
+    return socket.gethostname() or "Mac"
+
+
+def resolved_port(cfg: Optional[Dict[str, Any]] = None) -> int:
+    env = os.environ.get("BOOKCAST_PORT", "").strip()
+    if env.isdigit() and 1 <= int(env) <= 65535:
+        return int(env)
+    c = cfg if cfg is not None else load_config()
+    try:
+        p = int(c.get("port", DEFAULT_PORT))
+        if 1 <= p <= 65535:
+            return p
+    except Exception:
+        pass
+    return DEFAULT_PORT
+
+
+def is_agent_mcp_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
+    env = os.environ.get("BOOKCAST_AGENT_MCP_ENABLED", "").strip().lower()
+    if env:
+        return env in ("1", "true", "yes", "on")
+    c = cfg if cfg is not None else load_config()
+    return bool(c.get("agent_mcp_enabled", True))
+
+
+def is_agent_input_allowed(cfg: Optional[Dict[str, Any]] = None) -> bool:
+    env = os.environ.get("BOOKCAST_AGENT_ALLOW_INPUT", "").strip().lower()
+    if env:
+        return env in ("1", "true", "yes", "on")
+    c = cfg if cfg is not None else load_config()
+    return bool(c.get("agent_allow_input", False))
+
+
+def configured_agent_token(cfg: Optional[Dict[str, Any]] = None) -> str:
+    env = os.environ.get("BOOKCAST_AGENT_TOKEN", "").strip()
+    if env:
+        return env
+    c = cfg if cfg is not None else load_config()
+    val = str(c.get("agent_remote_token", "")).strip()
+    if val:
+        return val
+    return os.environ.get("BOOKCAST_TOKEN", "").strip()
+
+
+def constant_time_equals(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _bool_arg(args: Dict[str, Any], key: str) -> Optional[bool]:
+    if key not in args or args[key] is None:
+        return None
+    val = args[key]
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    return None
+
+
+def _int_arg(args: Dict[str, Any], key: str) -> Optional[int]:
+    if key not in args or args[key] is None:
+        return None
+    try:
+        return int(round(float(args[key])))
+    except Exception:
+        return None
+
+
+def _float_arg(args: Dict[str, Any], key: str) -> Optional[float]:
+    if key not in args or args[key] is None:
+        return None
+    try:
+        return float(args[key])
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Fast-Path Live Proxy to Embedded BookCast.app MCP Server
+# ---------------------------------------------------------------------------
+
+def live_base_url(cfg: Optional[Dict[str, Any]] = None) -> str:
+    env = os.environ.get("BOOKCAST_URL", "").strip()
+    if env:
+        return env.rstrip("/")
+    return f"http://127.0.0.1:{resolved_port(cfg)}"
+
+
+def proxy_to_live_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
+    if os.environ.get("BOOKCAST_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    base_url = live_base_url()
+    token = os.environ.get("BOOKCAST_AGENT_TOKEN", "").strip() or os.environ.get("BOOKCAST_TOKEN", "").strip()
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"{base_url}/mcp",
+        data=raw_line.encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        if e.code in (400, 401, 403, 503):
+            return e.code, body
+        return None
+    except Exception:
+        return None
+
+
+def probe_live_health(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if os.environ.get("BOOKCAST_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+        return {"reachable": False, "url": live_base_url(cfg)}
+    url = f"{live_base_url(cfg)}/health"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return {"reachable": True, "url": url, "health": payload}
+    except Exception:
+        return {"reachable": False, "url": url}
+
+
+# ---------------------------------------------------------------------------
+# Local Tool & System Probes (Standalone Fallback)
+# ---------------------------------------------------------------------------
+
+def find_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> str:
+    env = os.environ.get("DISPLAYPLACER_BIN", "").strip()
+    if env and os.path.isfile(env) and os.access(env, os.X_OK):
+        return env
+    c = cfg if cfg is not None else load_config()
+    custom = str(c.get("displayplacer_path", "")).strip()
+    if custom:
+        expanded = os.path.expanduser(custom)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded
+    for candidate in ("/opt/homebrew/bin/displayplacer", "/usr/local/bin/displayplacer", shutil.which("displayplacer") or ""):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return ""
+
+
+def inspect_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    c = cfg if cfg is not None else load_config()
+    presets = c.get("display_presets") if isinstance(c.get("display_presets"), dict) else {}
+    bin_path = find_displayplacer(c)
+    if not bin_path:
+        return {
+            "installed": False,
+            "path": "",
+            "persistent_ids": [],
+            "configured_presets": sorted(presets.keys()),
+        }
+    ids: List[str] = []
+    current_cmd = ""
+    try:
+        proc = subprocess.run([bin_path, "list"], capture_output=True, text=True, timeout=4)
+        for line in (proc.stdout or "").splitlines():
+            if "Persistent screen id: " in line:
+                pid = line.split("Persistent screen id: ", 1)[1].strip()
+                if pid and pid not in ids:
+                    ids.append(pid)
+            elif line.strip().startswith("displayplacer "):
+                current_cmd = line.strip()
+    except Exception:
+        pass
+    return {
+        "installed": True,
+        "path": bin_path,
+        "persistent_ids": ids,
+        "current_command": current_cmd,
+        "configured_presets": sorted(presets.keys()),
+    }
+
+
+def probe_tailscale(port: int) -> Dict[str, Any]:
+    candidates = [
+        shutil.which("tailscale") or "",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        str(Path.home() / ".local" / "bin" / "tailscale"),
+    ]
+    bin_path = next((c for c in candidates if c and os.path.isfile(c)), "")
+    if not bin_path:
+        return {"installed": False, "path": "", "serve_configured": False}
+    try:
+        proc = subprocess.run([bin_path, "serve", "status"], capture_output=True, text=True, timeout=3)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        configured = (str(port) in out) or ("bookcast" in out.lower())
+        return {
+            "installed": True,
+            "path": bin_path,
+            "serve_configured": configured,
+            "exit_code": proc.returncode,
+        }
+    except Exception as e:
+        return {"installed": True, "path": bin_path, "serve_configured": False, "error": str(e)}
+
+
+def detect_token_source() -> str:
+    if os.environ.get("BOOKCAST_TOKEN", "").strip():
+        return "env:BOOKCAST_TOKEN"
+    if (Path.home() / ".config" / "bookcast" / "token").exists():
+        return "~/.config/bookcast/token"
+    if (Path.home() / ".config" / "antigravity-mesh" / "token").exists():
+        return "~/.config/antigravity-mesh/token"
+    return "not_yet_generated"
+
+
+# ---------------------------------------------------------------------------
+# MCP Schemas (Exact 1:1 Parity with Embedded Swift BookCastAgentServer)
+# ---------------------------------------------------------------------------
+
+def _prop(ptype: str, desc: str, enum_vals: Optional[List[str]] = None) -> Dict[str, Any]:
+    d: Dict[str, Any] = {"type": ptype, "description": desc}
+    if enum_vals is not None:
+        d["enum"] = enum_vals
+    return d
+
+
+def _tool(
+    name: str,
+    title: str,
+    desc: str,
+    props: Dict[str, Any],
+    required: Optional[List[str]] = None,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = True,
+) -> Dict[str, Any]:
+    schema: Dict[str, Any] = {"type": "object", "properties": props}
+    if required:
+        schema["required"] = required
+    return {
+        "name": name,
+        "title": title,
+        "description": desc,
+        "inputSchema": schema,
+        "annotations": {
+            "title": title,
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": idempotent,
+            "openWorldHint": False,
+        },
+    }
+
+
+TOOLS_SPEC: List[Dict[str, Any]] = [
+    _tool(
+        "bookcast_status",
+        "Get Unified BookCast Status",
+        "Inspect live listener port, connected WebSocket/SSE clients, capture state, codec/fps/bitrate/sharp-text, active displays & virtual display profile, Privacy Curtain, caffeinate keep-awake, Screen Recording & Accessibility permissions, and agent guardrails.",
+        {},
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+    ),
+    _tool(
+        "bookcast_stream",
+        "Control Capture Stream & Encoder",
+        "Start, stop, restart, request keyframe, or configure ScreenCaptureKit + VideoToolbox encoder parameters (codec h264/hevc, fps 15-120, bitrate_mbps, resolution, sharp_text_2x, audio_enabled, display_index).",
+        {
+            "action": _prop("string", "Stream action to perform.", ["status", "start", "stop", "restart", "set_encoder", "request_keyframe"]),
+            "codec": _prop("string", "VideoToolbox hardware codec.", ["h264", "hevc"]),
+            "fps": _prop("integer", "Target frame rate (15-120, e.g. 30, 60, 90, 120)."),
+            "bitrate_mbps": _prop("number", "Target bitrate in Mbps (1.5-50.0)."),
+            "width": _prop("integer", "Target stream width (0 for native 2x Retina, or 640-3840)."),
+            "height": _prop("integer", "Target stream height (0 for native 2x Retina, or 480-2160)."),
+            "sharp_text_2x": _prop("boolean", "Enable Retina 2x full-range NV12 sharp text capture."),
+            "audio_enabled": _prop("boolean", "Enable or mute 48 kHz stereo PCM system audio capture."),
+            "display_index": _prop("integer", "Zero-based display index from bookcast_status."),
+        },
+        required=["action"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+    ),
+    _tool(
+        "bookcast_virtual_display",
+        "Manage Native Virtual Display",
+        "Create, switch, disable, or inspect a native CoreGraphics CGVirtualDisplay for headless/clamshell 120Hz HiDPI streaming (20:9 mobile OLED or 16:9).",
+        {
+            "action": _prop("string", "Virtual display operation.", ["status", "enable", "disable", "toggle"]),
+            "profile": _prop("string", "Virtual display profile ('phone'/'pixel' for 20:9 2992x1344 HiDPI @120Hz, or '16:9' for 3840x2160 HiDPI @120Hz).", ["phone", "pixel", "16:9"]),
+        },
+        required=["action"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+    ),
+    _tool(
+        "bookcast_display_preset",
+        "Manage Displayplacer Display Presets",
+        "Apply, list, or save physical display resolution/layout presets via displayplacer ('phone', 'desk', or custom named presets in ~/.config/bookcast/config.json).",
+        {
+            "action": _prop("string", "Preset action (default: apply).", ["apply", "list", "save"]),
+            "preset": _prop("string", "Preset name (e.g. 'phone', 'desk', or custom name)."),
+            "args": {"type": "array", "items": {"type": "string"}, "description": "Optional displayplacer argument strings (required for action='save'; optional inline override for 'apply')."},
+            "description": _prop("string", "Optional human-readable preset description (for action='save')."),
+        },
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+    ),
+    _tool(
+        "bookcast_privacy_curtain",
+        "Control Native Privacy Curtain",
+        "Enable, disable, toggle, or inspect the native borderless black NSWindow Privacy Curtain (sharingType=.none) so local screens stay black while remote streaming remains visible.",
+        {
+            "action": _prop("string", "Privacy Curtain operation.", ["enable", "disable", "toggle", "status"]),
+        },
+        required=["action"],
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+    ),
+    _tool(
+        "bookcast_awake",
+        "Wake Display & Manage Keep-Awake",
+        "Pulse macOS display wake ('caffeinate -u -t 5') or toggle persistent display/idle sleep prevention ('caffeinate -d -i').",
+        {
+            "action": _prop("string", "Power/awake operation.", ["wake", "keep_awake_on", "keep_awake_off", "status"]),
+        },
+        required=["action"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+    ),
+    _tool(
+        "bookcast_clipboard",
+        "Read or Write macOS Clipboard",
+        "Get or set plain-text contents of the host Mac's NSPasteboard.general clipboard.",
+        {
+            "action": _prop("string", "Clipboard operation.", ["get", "set"]),
+            "text": _prop("string", "UTF-8 string to write to NSPasteboard (for action='set')."),
+        },
+        required=["action"],
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+    ),
+    _tool(
+        "bookcast_input",
+        "Inject Synthetic Mouse or Keyboard Input (Opt-In)",
+        "Inject CGEvent cursor move, click, scroll, key, key combo, or Unicode text on the host Mac. STRICTLY GATED: requires agent_allow_input=true in ~/.config/bookcast/config.json (default false) AND confirm=true on every call.",
+        {
+            "action": _prop("string", "Input action to inject.", ["move", "click", "mouse_down", "mouse_up", "scroll", "key", "combo", "text"]),
+            "confirm": _prop("boolean", "REQUIRED safety confirmation (must be true to inject input)."),
+            "nx": _prop("number", "Normalized absolute X coordinate (0.0 to 1.0) within active captured display."),
+            "ny": _prop("number", "Normalized absolute Y coordinate (0.0 to 1.0) within active captured display."),
+            "dx": _prop("number", "Relative X delta (pixels) for move or scroll."),
+            "dy": _prop("number", "Relative Y delta (pixels) for move or scroll."),
+            "button": _prop("string", "Mouse button (default: left).", ["left", "right", "middle"]),
+            "clicks": _prop("integer", "Click count (1-3, default 1)."),
+            "drag": _prop("string", "Optional button held while dragging ('left' or 'right')."),
+            "key": _prop("string", "Named key (e.g. 'enter', 'escape', 'tab', 'space', 'a', 'arrowleft', 'f1')."),
+            "down": _prop("boolean", "Key press state for action='key' (true=down, false=up)."),
+            "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Modifier keys: 'cmd', 'opt', 'ctrl', 'shift'."},
+            "text": _prop("string", "Unicode text string to type (for action='text')."),
+        },
+        required=["action", "confirm"],
+        read_only=False,
+        destructive=True,
+        idempotent=False,
+    ),
+    _tool(
+        "bookcast_config",
+        "Read or Update BookCast Config",
+        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name, default encoder parameters, displayplacer path, and safety guardrails.",
+        {
+            "action": _prop("string", "Config operation (default: get).", ["get", "set"]),
+            "host_name": _prop("string", "Custom display hostname shown in PWA & status (blank = OS hostname)."),
+            "default_codec": _prop("string", "Default video codec.", ["h264", "hevc"]),
+            "default_fps": _prop("integer", "Default target FPS (15-120)."),
+            "default_bitrate_mbps": _prop("number", "Default target bitrate in Mbps (1.5-50.0)."),
+            "default_width": _prop("integer", "Default stream width (0 for native 2x Retina, or 640-3840)."),
+            "default_height": _prop("integer", "Default stream height (0 for native 2x Retina, or 480-2160)."),
+            "default_sharp_text": _prop("boolean", "Enable Sharp Text 2x by default."),
+            "default_audio_enabled": _prop("boolean", "Enable system audio capture by default."),
+            "default_virtual_display_profile": _prop("string", "Default virtual display profile.", ["phone", "16:9"]),
+            "displayplacer_path": _prop("string", "Optional custom path to displayplacer binary."),
+            "agent_mcp_enabled": _prop("boolean", "Master enable/disable kill switch for MCP/REST agent endpoints."),
+            "agent_allow_input": _prop("boolean", "Opt-in flag allowing bookcast_input (requires confirm=true when enabling)."),
+            "confirm": _prop("boolean", "Required true when enabling agent_allow_input."),
+        },
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+    ),
+    _tool(
+        "bookcast_diagnostics",
+        "Run BookCast System Diagnostics",
+        "Verify macOS Screen Recording & Accessibility TCC permissions, VideoToolbox hardware H.264/HEVC encoder support, CGVirtualDisplay availability, displayplacer installation, Tailscale Serve status, and PWA asset health.",
+        {},
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+    ),
+]
+
+RESOURCES_SPEC: List[Dict[str, Any]] = [
+    {"uri": "bookcast://status", "name": "Live Unified Status", "description": "Complete live BookCast server, stream, displays, curtain, awake, permissions, and guardrails state.", "mimeType": "application/json"},
+    {"uri": "bookcast://displays", "name": "Displays & Virtual Display", "description": "Active macOS physical/virtual displays and displayplacer preset state.", "mimeType": "application/json"},
+    {"uri": "bookcast://encoder", "name": "Encoder & Stream Configuration", "description": "Active ScreenCaptureKit + VideoToolbox codec, fps, bitrate, sharp-text, and resolution.", "mimeType": "application/json"},
+    {"uri": "bookcast://config", "name": "Sanitized Configuration", "description": "Current ~/.config/bookcast/config.json with all secret tokens strictly redacted.", "mimeType": "application/json"},
+]
+
+PROMPTS_SPEC: List[Dict[str, Any]] = [
+    {
+        "name": "prepare-mobile-session",
+        "description": "Wake the Mac, enable a 120Hz HiDPI virtual display (or phone preset), configure HEVC + Sharp Text 2x, and keep awake for mobile remote control.",
+        "arguments": [{"name": "profile", "description": "Virtual display profile: 'phone' (20:9) or '16:9'.", "required": False}],
+    },
+    {
+        "name": "privacy-clamshell-mode",
+        "description": "Engage Privacy Curtain, Keep Awake, and Virtual Display for private clamshell / away-from-desk streaming.",
+    },
+    {
+        "name": "diagnose-stream-quality",
+        "description": "Audit TCC permissions, VideoToolbox HEVC hardware encoding, display topology, displayplacer, and Tailscale Serve readiness.",
+    },
+]
+
+
+# ---------------------------------------------------------------------------
+# Standalone Execution Engine
+# ---------------------------------------------------------------------------
+
+def build_standalone_status() -> Dict[str, Any]:
+    cfg = load_config()
+    port = resolved_port(cfg)
+    health = probe_live_health(cfg)
+    return {
+        "ok": True,
+        "mode": "standalone_fallback",
+        "service": "BookCast",
+        "platform": platform.system().lower(),
+        "version": SERVER_VERSION,
+        "hostname": resolved_host_name(cfg),
+        "bundle_id": str(cfg.get("bundle_id", "dev.bookcast.app")),
+        "bookcast_app_reachable": bool(health.get("reachable")),
+        "listener": {
+            "host": "127.0.0.1",
+            "port": port,
+            "mcp_endpoint": f"http://127.0.0.1:{port}/mcp",
+            "events_sse": f"http://127.0.0.1:{port}/api/v1/events",
+            "openapi": f"http://127.0.0.1:{port}/openapi.json",
+        },
+        "stream": {
+            "capture_active": False,
+            "active_codec": str(cfg.get("default_codec", "h264")),
+            "requested_codec": str(cfg.get("default_codec", "h264")),
+            "fps": int(cfg.get("default_fps", 60)),
+            "bitrate_mbps": float(cfg.get("default_bitrate_mbps", 10.0)),
+            "sharp_text_2x": bool(cfg.get("default_sharp_text", False)),
+            "audio_enabled": bool(cfg.get("default_audio_enabled", False)),
+            "configured_width": int(cfg.get("default_width", 1600)),
+            "configured_height": int(cfg.get("default_height", 900)),
+        },
+        "virtual_display": {
+            "active": False,
+            "profile": "off",
+            "display_id": 0,
+        },
+        "privacy_curtain": False,
+        "keep_awake": False,
+        "agent_safety": {
+            "agent_mcp_enabled": is_agent_mcp_enabled(cfg),
+            "agent_allow_input": is_agent_input_allowed(cfg),
+            "remote_token_configured": bool(configured_agent_token(cfg)),
+            "loopback_only_default": True,
+            "browser_origin_blocked": True,
+        },
+        "hint": "Start /Applications/BookCast.app on macOS for live ScreenCaptureKit, VideoToolbox, CGVirtualDisplay, Privacy Curtain, and WebSocket streaming.",
+    }
+
+
+def build_standalone_displays() -> Dict[str, Any]:
+    cfg = load_config()
+    return {
+        "ok": True,
+        "mode": "standalone_fallback",
+        "virtual_display": {"active": False, "profile": "off", "display_id": 0},
+        "displayplacer": inspect_displayplacer(cfg),
+        "presets": cfg.get("display_presets", {}),
+    }
+
+
+def build_standalone_encoder() -> Dict[str, Any]:
+    cfg = load_config()
+    return {
+        "ok": True,
+        "mode": "standalone_fallback",
+        "capture_active": False,
+        "active_codec": str(cfg.get("default_codec", "h264")),
+        "requested_codec": str(cfg.get("default_codec", "h264")),
+        "fps": int(cfg.get("default_fps", 60)),
+        "bitrate_mbps": float(cfg.get("default_bitrate_mbps", 10.0)),
+        "sharp_text_2x": bool(cfg.get("default_sharp_text", False)),
+        "audio_enabled": bool(cfg.get("default_audio_enabled", False)),
+        "configured_width": int(cfg.get("default_width", 1600)),
+        "configured_height": int(cfg.get("default_height", 900)),
+    }
+
+
+def build_standalone_diagnostics() -> Dict[str, Any]:
+    cfg = load_config()
+    port = resolved_port(cfg)
+    health = probe_live_health(cfg)
+    dp = inspect_displayplacer(cfg)
+    ts = probe_tailscale(port)
+    is_mac = platform.system() == "Darwin"
+    issues: List[str] = []
+    if not is_mac:
+        issues.append("BookCast native capture server requires macOS 14+ (Apple Silicon); running in cross-platform config/proxy mode.")
+    elif not health.get("reachable"):
+        issues.append(f"BookCast.app is not currently responding on 127.0.0.1:{port}; start /Applications/BookCast.app for live capture and TCC checks.")
+    if is_mac and not dp.get("installed"):
+        issues.append("displayplacer not installed (optional): install via 'brew install displayplacer'.")
+    return {
+        "ok": True,
+        "mode": "standalone_fallback",
+        "service": "BookCast",
+        "version": SERVER_VERSION,
+        "platform": platform.system().lower(),
+        "hostname": resolved_host_name(cfg),
+        "bookcast_app_reachable": bool(health.get("reachable")),
+        "displayplacer": dp,
+        "tailscale": ts,
+        "token_source": detect_token_source(),
+        "config_path": str(config_path()),
+        "actionable_issues": issues,
+    }
+
+
+def build_agent_manifest(port: int) -> Dict[str, Any]:
+    cfg = load_config()
+    return {
+        "name": "BookCast",
+        "description": "Native macOS Apple Silicon ScreenCaptureKit + VideoToolbox H.264/HEVC 120fps remote desktop server, CGVirtualDisplay manager, and WebCodecs mobile PWA.",
+        "version": SERVER_VERSION,
+        "hostname": resolved_host_name(cfg),
+        "platform": platform.system().lower(),
+        "license": "MIT",
+        "mcp": {
+            "streamable_http": f"http://127.0.0.1:{port}/mcp",
+            "stdio_command": ["python3", "mcp/bookcast_mcp.py"],
+            "enabled": is_agent_mcp_enabled(cfg),
+            "protocols": sorted(SUPPORTED_PROTOCOLS),
+        },
+        "rest": {
+            "base_url": f"http://127.0.0.1:{port}/api/v1",
+            "openapi": f"http://127.0.0.1:{port}/openapi.json",
+            "events_sse": f"http://127.0.0.1:{port}/api/v1/events",
+        },
+        "safety": {
+            "loopback_only_default": True,
+            "browser_origin_blocked": True,
+            "cache_control": "no-store",
+            "agent_allow_input": is_agent_input_allowed(cfg),
+            "input_requires_confirm": True,
+        },
+    }
+
+
+def build_openapi_schema(port: int) -> Dict[str, Any]:
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "BookCast Local AI Agent & Remote Desktop API",
+            "version": SERVER_VERSION,
+            "description": "Zero-cloud local HTTP REST v1, Server-Sent Events (SSE), and Streamable HTTP MCP API for BookCast.",
+        },
+        "servers": [{"url": f"http://127.0.0.1:{port}"}],
+        "paths": {
+            "/mcp": {
+                "post": {"summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint"},
+                "get": {"summary": "MCP endpoint metadata"},
+                "delete": {"summary": "Terminate MCP session"},
+            },
+            "/.well-known/agent.json": {"get": {"summary": "Agent discovery manifest"}},
+            "/openapi.json": {"get": {"summary": "OpenAPI 3.1.0 schema"}},
+            "/api/v1/status": {"get": {"summary": "Unified BookCast status snapshot"}},
+            "/api/v1/displays": {"get": {"summary": "Displays, virtual display, and displayplacer presets"}},
+            "/api/v1/encoder": {"get": {"summary": "Encoder and stream configuration"}},
+            "/api/v1/config": {
+                "get": {"summary": "Sanitized ~/.config/bookcast/config.json (tokens redacted)"},
+                "post": {"summary": "Update non-secret BookCast config fields and guardrails"},
+            },
+            "/api/v1/diagnostics": {"get": {"summary": "Verify permissions, VideoToolbox, displayplacer, and Tailscale Serve"}},
+            "/api/v1/events": {"get": {"summary": "Real-time Server-Sent Events (SSE) status stream"}},
+            "/api/v1/stream": {"post": {"summary": "Start/stop/restart stream or adjust encoder parameters"}},
+            "/api/v1/virtual-display": {"post": {"summary": "Enable/disable CGVirtualDisplay (phone 20:9 or 16:9)"}},
+            "/api/v1/display-preset": {"post": {"summary": "Apply, list, or save displayplacer presets"}},
+            "/api/v1/privacy-curtain": {"post": {"summary": "Enable/disable/toggle native Privacy Curtain"}},
+            "/api/v1/awake": {"post": {"summary": "Wake display or toggle caffeinate keep-awake"}},
+            "/api/v1/clipboard": {"post": {"summary": "Read or write macOS clipboard"}},
+            "/api/v1/input": {"post": {"summary": "Inject synthetic input (requires agent_allow_input=true and confirm=true)"}},
+            "/api/v1/tool/{name}": {"post": {"summary": "Invoke any BookCast MCP tool over REST"}},
+        },
+    }
+
+
+def get_prompt_payload(name: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if name == "prepare-mobile-session":
+        profile = str(args.get("profile") or "phone")
+        text = (
+            f"Prepare this Mac for a crisp mobile remote session: (1) Call bookcast_status and bookcast_diagnostics "
+            f"to verify Screen Recording & Accessibility permissions; (2) Call bookcast_awake(action='wake') and "
+            f"bookcast_awake(action='keep_awake_on'); (3) Enable virtual display via "
+            f"bookcast_virtual_display(action='enable', profile='{profile}') (or apply 'phone' display preset); "
+            f"(4) Configure encoder via bookcast_stream(action='set_encoder', codec='hevc', fps=120, sharp_text_2x=true, bitrate_mbps=24); "
+            f"(5) Summarize readiness."
+        )
+    elif name == "privacy-clamshell-mode":
+        text = (
+            "Engage private away-from-desk / clamshell remote streaming: (1) Call bookcast_awake(action='keep_awake_on'); "
+            "(2) Call bookcast_privacy_curtain(action='enable') so local screens turn black while remote streaming remains visible; "
+            "(3) Enable bookcast_virtual_display(action='enable', profile='phone') if running headless/clamshell; "
+            "(4) Confirm final state with bookcast_status."
+        )
+    elif name == "diagnose-stream-quality":
+        text = (
+            "Read bookcast://status, bookcast://encoder, bookcast://displays, and run bookcast_diagnostics. "
+            "Diagnose: (1) Screen Recording & Accessibility TCC permissions, (2) VideoToolbox hardware HEVC/H.264 capability "
+            "vs active codec/fps/bitrate/sharp_text_2x, (3) display topology & displayplacer presets, (4) Tailscale Serve readiness."
+        )
+    else:
+        return None
+    return {
+        "description": f"BookCast workflow: {name}",
+        "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+    }
+
+
+def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+    cfg = load_config()
+    if not is_agent_mcp_enabled(cfg):
+        return False, {
+            "ok": False,
+            "error": "agent_mcp_disabled",
+            "hint": "Set agent_mcp_enabled=true in ~/.config/bookcast/config.json to re-enable MCP/REST agent tools.",
+        }
+
+    if name == "bookcast_status":
+        return True, build_standalone_status()
+
+    if name == "bookcast_diagnostics":
+        return True, build_standalone_diagnostics()
+
+    if name == "bookcast_config":
+        action = str(args.get("action", "get")).strip().lower()
+        if action == "get":
+            return True, {
+                "ok": True,
+                "config_path": str(config_path()),
+                "resolved_host_name": resolved_host_name(cfg),
+                "config": redact_secrets(cfg),
+            }
+        if action != "set":
+            return False, {"ok": False, "error": "invalid_action", "action": action, "supported": ["get", "set"]}
+
+        allow_in = _bool_arg(args, "agent_allow_input")
+        if allow_in is True and _bool_arg(args, "confirm") is not True:
+            return False, {
+                "ok": False,
+                "error": "confirmation_required",
+                "hint": "Pass confirm=true explicitly to enable agent_allow_input.",
+            }
+
+        updated: List[str] = []
+        if "host_name" in args and isinstance(args["host_name"], str):
+            cfg["host_name"] = args["host_name"].strip()
+            updated.append("host_name")
+        if "default_codec" in args and str(args["default_codec"]).lower() in ("h264", "hevc"):
+            cfg["default_codec"] = str(args["default_codec"]).lower()
+            updated.append("default_codec")
+        if (fps := _int_arg(args, "default_fps")) is not None:
+            cfg["default_fps"] = max(15, min(120, fps))
+            updated.append("default_fps")
+        if (br := _float_arg(args, "default_bitrate_mbps")) is not None:
+            cfg["default_bitrate_mbps"] = max(1.5, min(50.0, br))
+            updated.append("default_bitrate_mbps")
+        if (w := _int_arg(args, "default_width")) is not None:
+            cfg["default_width"] = max(0, min(3840, w))
+            updated.append("default_width")
+        if (h := _int_arg(args, "default_height")) is not None:
+            cfg["default_height"] = max(0, min(2160, h))
+            updated.append("default_height")
+        if (st := _bool_arg(args, "default_sharp_text")) is not None:
+            cfg["default_sharp_text"] = st
+            updated.append("default_sharp_text")
+        if (au := _bool_arg(args, "default_audio_enabled")) is not None:
+            cfg["default_audio_enabled"] = au
+            updated.append("default_audio_enabled")
+        if "default_virtual_display_profile" in args and isinstance(args["default_virtual_display_profile"], str):
+            v = args["default_virtual_display_profile"].strip().lower()
+            cfg["default_virtual_display_profile"] = "16:9" if v in ("16:9", "16x9") else "phone"
+            updated.append("default_virtual_display_profile")
+        if "displayplacer_path" in args and isinstance(args["displayplacer_path"], str):
+            cfg["displayplacer_path"] = args["displayplacer_path"].strip()
+            updated.append("displayplacer_path")
+        if (mcp_on := _bool_arg(args, "agent_mcp_enabled")) is not None:
+            cfg["agent_mcp_enabled"] = mcp_on
+            updated.append("agent_mcp_enabled")
+        if allow_in is not None:
+            cfg["agent_allow_input"] = allow_in
+            updated.append("agent_allow_input")
+
+        save_config(cfg)
+        return True, {"ok": True, "action": "set", "updated": updated, "config": redact_secrets(cfg)}
+
+    if name == "bookcast_input":
+        if not is_agent_input_allowed(cfg):
+            return False, {
+                "ok": False,
+                "error": "agent_input_disabled",
+                "agent_allow_input": False,
+                "hint": "Synthetic input injection is disabled by default. Set \"agent_allow_input\": true in ~/.config/bookcast/config.json to opt in.",
+            }
+        if _bool_arg(args, "confirm") is not True:
+            return False, {
+                "ok": False,
+                "error": "confirmation_required",
+                "hint": "Pass confirm=true explicitly to execute synthetic mouse or keyboard input on the host Mac.",
+            }
+        return False, {
+            "ok": False,
+            "error": "desktop_app_required",
+            "tool": name,
+            "hint": "Start /Applications/BookCast.app on macOS to execute live CGEvent input injection.",
+        }
+
+    if name == "bookcast_display_preset":
+        action = str(args.get("action", "apply")).strip().lower()
+        preset = str(args.get("preset", "desk")).strip() or "desk"
+        if action in ("list", "status"):
+            return True, {
+                "ok": True,
+                "mode": "standalone_fallback",
+                "displayplacer": inspect_displayplacer(cfg),
+                "presets": cfg.get("display_presets", {}),
+            }
+        if action == "save":
+            raw_args = args.get("args")
+            if not isinstance(raw_args, list) or not raw_args or not all(isinstance(x, str) for x in raw_args):
+                return False, {"ok": False, "error": "missing_args", "hint": "Provide non-empty string list 'args'."}
+            presets = cfg.get("display_presets") if isinstance(cfg.get("display_presets"), dict) else {}
+            entry: Dict[str, Any] = {"args": raw_args}
+            if isinstance(args.get("description"), str) and args["description"].strip():
+                entry["description"] = args["description"].strip()
+            presets[preset] = entry
+            cfg["display_presets"] = presets
+            save_config(cfg)
+            return True, {"ok": True, "preset": preset, "detail": f"Saved display preset '{preset}' ({len(raw_args)} specs)"}
+        if action == "apply" and platform.system() == "Darwin":
+            bin_path = find_displayplacer(cfg)
+            if not bin_path:
+                return False, {"ok": False, "error": "displayplacer_not_found", "hint": "Install via 'brew install displayplacer'."}
+            presets = cfg.get("display_presets") if isinstance(cfg.get("display_presets"), dict) else {}
+            custom = args.get("args") if isinstance(args.get("args"), list) else None
+            use_args = custom or (presets.get(preset, {}).get("args") if isinstance(presets.get(preset), dict) else [])
+            if not use_args:
+                return False, {"ok": False, "error": "preset_not_configured", "preset": preset}
+            proc = subprocess.run([bin_path, *use_args], capture_output=True, text=True, timeout=8)
+            ok = proc.returncode == 0
+            return ok, {"ok": ok, "preset": preset, "detail": (proc.stdout or proc.stderr).strip()}
+        return False, {"ok": False, "error": "desktop_app_required", "tool": name, "hint": "Start BookCast.app on macOS to apply display presets."}
+
+    if name == "bookcast_clipboard" and platform.system() == "Darwin":
+        action = str(args.get("action", "get")).strip().lower()
+        if action == "get":
+            proc = subprocess.run(["/usr/bin/pbpaste"], capture_output=True, text=True, timeout=3)
+            return True, {"ok": True, "action": "get", "text": proc.stdout, "length": len(proc.stdout)}
+        if action == "set":
+            txt = args.get("text")
+            if not isinstance(txt, str):
+                return False, {"ok": False, "error": "missing_text"}
+            subprocess.run(["/usr/bin/pbcopy"], input=txt, text=True, timeout=3, check=False)
+            return True, {"ok": True, "action": "set", "length": len(txt)}
+        return False, {"ok": False, "error": "invalid_action", "action": action}
+
+    if name == "bookcast_awake" and platform.system() == "Darwin":
+        action = str(args.get("action", "status")).strip().lower()
+        if action == "wake":
+            subprocess.Popen(["/usr/bin/caffeinate", "-u", "-t", "5"])
+            return True, {"ok": True, "action": "wake", "detail": "Triggered caffeinate -u -t 5"}
+        if action == "status":
+            return True, {"ok": True, "mode": "standalone_fallback", "keep_awake": False}
+
+    if name == "bookcast_stream" and str(args.get("action", "")).lower() == "status":
+        return True, build_standalone_encoder()
+
+    if name in ("bookcast_stream", "bookcast_virtual_display", "bookcast_privacy_curtain", "bookcast_awake", "bookcast_clipboard"):
+        return False, {
+            "ok": False,
+            "error": "desktop_app_required",
+            "tool": name,
+            "hint": f"Start /Applications/BookCast.app on macOS so http://127.0.0.1:{resolved_port(cfg)}/mcp handles live capture, virtual display, Privacy Curtain, and clipboard.",
+        }
+
+    return False, {"ok": False, "error": "unknown_tool", "tool": name, "hint": "Call tools/list to inspect supported tools."}
+
+
+def read_standalone_resource(uri: str) -> Optional[str]:
+    if uri == "bookcast://status":
+        return json.dumps(build_standalone_status(), indent=2)
+    if uri == "bookcast://displays":
+        return json.dumps(build_standalone_displays(), indent=2)
+    if uri == "bookcast://encoder":
+        return json.dumps(build_standalone_encoder(), indent=2)
+    if uri == "bookcast://config":
+        return json.dumps(redact_secrets(load_config()), indent=2)
+    return None
+
+
+def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    method = str(req.get("method", ""))
+    if "id" not in req or method.startswith("notifications/"):
+        return None
+    rid = req["id"]
+    params = req.get("params") or {}
+
+    if not is_agent_mcp_enabled() and method not in ("initialize", "ping"):
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "error": {"code": -32003, "message": "agent_mcp_disabled: set agent_mcp_enabled=true in ~/.config/bookcast/config.json"},
+        }
+
+    if method == "initialize":
+        ver = str(params.get("protocolVersion", "2025-11-25"))
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": ver if ver in SUPPORTED_PROTOCOLS else "2025-11-25",
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                    "prompts": {"listChanged": False},
+                },
+                "serverInfo": {
+                    "name": "bookcast-mcp",
+                    "title": "BookCast Native macOS Remote Desktop MCP Server",
+                    "version": SERVER_VERSION,
+                },
+                "instructions": (
+                    "Controls BookCast native macOS ScreenCaptureKit + VideoToolbox remote desktop streaming, "
+                    "CGVirtualDisplay, displayplacer presets, Privacy Curtain, caffeinate awake state, clipboard, "
+                    "and opt-in synthetic input. Call bookcast_status first when state is unknown."
+                ),
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS_SPEC}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES_SPEC}}
+    if method == "resources/read":
+        uri = str(params.get("uri", ""))
+        txt = read_standalone_resource(uri)
+        if txt is None:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"}}
+        return {"jsonrpc": "2.0", "id": rid, "result": {"contents": [{"uri": uri, "mimeType": "application/json", "text": txt}]}}
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"prompts": PROMPTS_SPEC}}
+    if method == "prompts/get":
+        pname = str(params.get("name", ""))
+        pargs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        prompt = get_prompt_payload(pname, pargs)
+        if prompt is None:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown prompt: {pname}"}}
+        return {"jsonrpc": "2.0", "id": rid, "result": prompt}
+    if method == "tools/call":
+        ok, payload = execute_standalone_tool(str(params.get("name", "")), params.get("arguments") or {})
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                "structuredContent": payload,
+                "isError": not ok,
+            },
+        }
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+# ---------------------------------------------------------------------------
+# Built-In Streamable HTTP MCP + REST API v1 + OpenAPI 3.1 + SSE Server
+# ---------------------------------------------------------------------------
+
+def make_http_handler(bind_port: int, session_id: str) -> type:
+    class BookCastHTTPHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, payload: Any, extra: Optional[Dict[str, str]] = None) -> None:
+            body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+            self.send_response(code)
+            if body:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            if extra:
+                for k, v in extra.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            if body and self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _authorize(self) -> Optional[Tuple[int, Dict[str, Any]]]:
+            if self.headers.get("Origin"):
+                return 403, {
+                    "ok": False,
+                    "error": "browser_origin_forbidden",
+                    "hint": "Browser Origin headers are rejected to prevent CSRF and DNS-rebinding.",
+                }
+            remote_ip = (self.client_address[0] or "").lower()
+            proxied = any(self.headers.get(h) for h in ("X-Forwarded-For", "Forwarded", "X-Real-IP", "Tailscale-User-Login", "X-Forwarded-Host"))
+            direct_loop = remote_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and not proxied
+
+            auth_hdr = (self.headers.get("Authorization") or "").strip()
+            supplied = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+            expected = configured_agent_token()
+
+            if supplied:
+                if expected and constant_time_equals(supplied, expected):
+                    return None
+                return 401, {"ok": False, "error": "invalid_bearer_token"}
+
+            if direct_loop:
+                return None
+
+            return 401, {
+                "ok": False,
+                "error": "remote_auth_required",
+                "hint": "Set agent_remote_token in ~/.config/bookcast/config.json and pass Authorization: Bearer <token>.",
+            }
+
+        def _read_body(self) -> bytes:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 4 * 1024 * 1024:
+                return b""
+            return self.rfile.read(length)
+
+        def do_HEAD(self) -> None:
+            self.do_GET()
+
+        def do_DELETE(self) -> None:
+            err = self._authorize()
+            if err:
+                self._send_json(err[0], err[1])
+                return
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/mcp":
+                self._send_json(204, None, extra={"Mcp-Session-Id": session_id})
+                return
+            self._send_json(404, {"ok": False, "error": "not_found"})
+
+        def do_GET(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/health":
+                self._send_json(200, {"ok": True, "service": "BookCast", "version": SERVER_VERSION, "hostname": resolved_host_name()})
+                return
+
+            err = self._authorize()
+            if err:
+                self._send_json(err[0], err[1])
+                return
+
+            if path == "/.well-known/agent.json":
+                self._send_json(200, build_agent_manifest(bind_port))
+                return
+            if path == "/openapi.json":
+                self._send_json(200, build_openapi_schema(bind_port))
+                return
+
+            if not is_agent_mcp_enabled():
+                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled"})
+                return
+
+            if path == "/mcp":
+                self._send_json(
+                    200,
+                    {
+                        "name": "bookcast-mcp",
+                        "version": SERVER_VERSION,
+                        "hostname": resolved_host_name(),
+                        "transport": "streamable-http",
+                        "endpoint": f"http://127.0.0.1:{bind_port}/mcp",
+                        "events_sse": f"http://127.0.0.1:{bind_port}/api/v1/events",
+                        "openapi": f"http://127.0.0.1:{bind_port}/openapi.json",
+                        "agent_allow_input": is_agent_input_allowed(),
+                    },
+                    extra={"Mcp-Session-Id": session_id},
+                )
+                return
+
+            if path == "/api/v1/status":
+                self._send_json(200, build_standalone_status())
+                return
+            if path == "/api/v1/displays":
+                self._send_json(200, build_standalone_displays())
+                return
+            if path == "/api/v1/encoder":
+                self._send_json(200, build_standalone_encoder())
+                return
+            if path == "/api/v1/config":
+                self._send_json(200, {"ok": True, "config_path": str(config_path()), "config": redact_secrets(load_config())})
+                return
+            if path == "/api/v1/diagnostics":
+                self._send_json(200, build_standalone_diagnostics())
+                return
+            if path == "/api/v1/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                snap = build_standalone_status()
+                snap["ts_utc"] = datetime.now(timezone.utc).isoformat()
+                chunk = f"event: status\ndata: {json.dumps(snap)}\n\n".encode("utf-8")
+                try:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                except Exception:
+                    pass
+                return
+
+            self._send_json(404, {"ok": False, "error": "not_found", "path": path})
+
+        def do_POST(self) -> None:
+            err = self._authorize()
+            if err:
+                self._send_json(err[0], err[1])
+                return
+
+            if not is_agent_mcp_enabled():
+                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled"})
+                return
+
+            path = urllib.parse.urlsplit(self.path).path
+            raw = self._read_body()
+
+            if path == "/mcp":
+                try:
+                    req = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, extra={"Mcp-Session-Id": session_id})
+                    return
+                resp = handle_standalone_rpc(req)
+                if resp is None:
+                    self._send_json(202, None, extra={"Mcp-Session-Id": session_id})
+                    return
+                self._send_json(200, resp, extra={"Mcp-Session-Id": session_id})
+                return
+
+            rest_map = {
+                "/api/v1/stream": "bookcast_stream",
+                "/api/v1/virtual-display": "bookcast_virtual_display",
+                "/api/v1/display-preset": "bookcast_display_preset",
+                "/api/v1/privacy-curtain": "bookcast_privacy_curtain",
+                "/api/v1/awake": "bookcast_awake",
+                "/api/v1/clipboard": "bookcast_clipboard",
+                "/api/v1/input": "bookcast_input",
+                "/api/v1/config": "bookcast_config",
+                "/api/v1/diagnostics": "bookcast_diagnostics",
+            }
+            tool_name = rest_map.get(path)
+            if tool_name is None and path.startswith("/api/v1/tool/"):
+                tool_name = path[len("/api/v1/tool/"):]
+
+            if tool_name:
+                args: Dict[str, Any] = {}
+                if raw:
+                    try:
+                        parsed = json.loads(raw.decode("utf-8"))
+                        if isinstance(parsed, dict):
+                            args = parsed
+                        else:
+                            self._send_json(400, {"ok": False, "error": "invalid_json"})
+                            return
+                    except Exception:
+                        self._send_json(400, {"ok": False, "error": "invalid_json"})
+                        return
+                ok, payload = execute_standalone_tool(tool_name, args)
+                code = 200 if ok else (403 if payload.get("error") == "agent_input_disabled" else 400)
+                self._send_json(code, payload)
+                return
+
+            self._send_json(404, {"ok": False, "error": "not_found", "path": path})
+
+    return BookCastHTTPHandler
+
+
+def serve_http(host: str, port: int) -> int:
+    sid = "bookcast-py-" + uuid.uuid4().hex[:12]
+    handler = make_http_handler(port, sid)
+    httpd = http.server.ThreadingHTTPServer((host, port), handler)
+    actual_port = httpd.server_address[1]
+    sys.stderr.write(
+        f"[bookcast-mcp] Streamable HTTP MCP v{SERVER_VERSION} listening on http://{host}:{actual_port}/mcp "
+        f"(OpenAPI: /openapi.json | Manifest: /.well-known/agent.json | SSE: /api/v1/events)\n"
+    )
+    sys.stderr.flush()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Stdio Transport, Config Printer, and Isolated Self-Test
+# ---------------------------------------------------------------------------
+
+def print_client_config(client: str, port: int = DEFAULT_PORT) -> None:
+    script_path = str(Path(__file__).resolve())
+    c = client.lower()
+    url = f"http://127.0.0.1:{port}/mcp"
+    if c == "vscode":
+        out: Dict[str, Any] = {"servers": {"bookcast": {"type": "http", "url": url}}}
+    elif c in ("claude", "stdio"):
+        out = {"mcpServers": {"bookcast": {"command": "python3", "args": [script_path]}}}
+    else:
+        out = {"mcpServers": {"bookcast": {"url": url}}}
+    print(json.dumps(out, indent=2))
+
+
+def serve_stdio() -> int:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        proxied = proxy_to_live_mcp(line)
+        if proxied is not None:
+            status, body = proxied
+            if status == 202 or not body.strip():
+                continue
+            sys.stdout.write(body.strip() + "\n")
+            sys.stdout.flush()
+            continue
+
+        try:
+            req = json.loads(line)
+        except Exception as e:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}) + "\n")
+            sys.stdout.flush()
+            continue
+
+        resp = handle_standalone_rpc(req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+def run_self_test() -> int:
+    """Isolated end-to-end verification using a temporary config directory (zero mutation to user config)."""
+    orig_cfg_env = os.environ.get("BOOKCAST_CONFIG")
+    orig_offline = os.environ.get("BOOKCAST_OFFLINE")
+    orig_token = os.environ.get("BOOKCAST_AGENT_TOKEN")
+
+    def _assert(cond: bool, label: str, detail: str = "") -> None:
+        if not cond:
+            print(f"[FAIL] {label}" + (f": {detail}" if detail else ""))
+            raise AssertionError(label)
+        print(f"[PASS] {label}")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="bookcast-mcp-test-") as tmpdir:
+            tmp_cfg = Path(tmpdir) / "config.json"
+            seed = json.loads(json.dumps(DEFAULT_CONFIG))
+            seed["host_name"] = "studio-mac"
+            seed["agent_remote_token"] = "super-secret-test-token-12345"
+            tmp_cfg.write_text(json.dumps(seed, indent=2), encoding="utf-8")
+
+            os.environ["BOOKCAST_CONFIG"] = str(tmp_cfg)
+            os.environ["BOOKCAST_OFFLINE"] = "1"
+            os.environ.pop("BOOKCAST_AGENT_TOKEN", None)
+
+            # 1. Protocol version negotiation & notifications
+            for ver in ("2024-11-05", "2025-11-25", "2026-01-26"):
+                r = handle_standalone_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": ver}})
+                _assert(r is not None and r["result"]["protocolVersion"] == ver, f"initialize protocolVersion={ver}")
+
+            notif = handle_standalone_rpc({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+            _assert(notif is None, "notifications/initialized returns no JSON-RPC body")
+
+            ping = handle_standalone_rpc({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}})
+            _assert(ping is not None and ping.get("result") == {}, "ping")
+
+            # 2. Tools, Resources, Prompts specs
+            tl = handle_standalone_rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
+            tools = tl["result"]["tools"]
+            tool_names = {t["name"] for t in tools}
+            expected_tools = {
+                "bookcast_status", "bookcast_stream", "bookcast_virtual_display", "bookcast_display_preset",
+                "bookcast_privacy_curtain", "bookcast_awake", "bookcast_clipboard", "bookcast_input",
+                "bookcast_config", "bookcast_diagnostics",
+            }
+            _assert(tool_names == expected_tools, f"tools/list has all 10 tools ({len(tools)})")
+            _assert(all("annotations" in t for t in tools), "all tools expose MCP annotations")
+
+            rl = handle_standalone_rpc({"jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {}})
+            res_uris = [r["uri"] for r in rl["result"]["resources"]]
+            _assert(set(res_uris) == {"bookcast://status", "bookcast://displays", "bookcast://encoder", "bookcast://config"}, "resources/list has all 4 URIs")
+            for uri in res_uris:
+                rr = handle_standalone_rpc({"jsonrpc": "2.0", "id": 41, "method": "resources/read", "params": {"uri": uri}})
+                text = rr["result"]["contents"][0]["text"]
+                _assert("super-secret-test-token-12345" not in text, f"resources/read {uri} leaks zero secrets")
+                if uri == "bookcast://config":
+                    _assert("***REDACTED***" in text, "bookcast://config redacts agent_remote_token")
+
+            pl = handle_standalone_rpc({"jsonrpc": "2.0", "id": 5, "method": "prompts/list", "params": {}})
+            pnames = [p["name"] for p in pl["result"]["prompts"]]
+            _assert(set(pnames) == {"prepare-mobile-session", "privacy-clamshell-mode", "diagnose-stream-quality"}, "prompts/list has all 3 prompts")
+            for pn in pnames:
+                pg = handle_standalone_rpc({"jsonrpc": "2.0", "id": 51, "method": "prompts/get", "params": {"name": pn}})
+                _assert(bool(pg["result"]["messages"]), f"prompts/get {pn}")
+
+            # 3. Tool calls: status, diagnostics, config write+read, safety gates
+            st = handle_standalone_rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}})
+            _assert(not st["result"]["isError"] and st["result"]["structuredContent"]["hostname"] == "studio-mac", "bookcast_status structuredContent")
+
+            dg = handle_standalone_rpc({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "bookcast_diagnostics", "arguments": {}}})
+            _assert(not dg["result"]["isError"] and dg["result"]["structuredContent"]["ok"] is True, "bookcast_diagnostics")
+
+            cfg_set = handle_standalone_rpc({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "bookcast_config", "arguments": {"action": "set", "default_codec": "hevc", "default_fps": 120}}})
+            _assert(not cfg_set["result"]["isError"] and cfg_set["result"]["structuredContent"]["config"]["default_codec"] == "hevc", "bookcast_config set default_codec/fps")
+            _assert(cfg_set["result"]["structuredContent"]["config"]["agent_remote_token"] == "***REDACTED***", "bookcast_config redacts secret on set response")
+
+            inp_blocked = handle_standalone_rpc({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "bookcast_input", "arguments": {"action": "click", "confirm": True}}})
+            _assert(inp_blocked["result"]["isError"] and inp_blocked["result"]["structuredContent"]["error"] == "agent_input_disabled", "bookcast_input blocked when agent_allow_input=false")
+
+            enable_no_confirm = handle_standalone_rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "bookcast_config", "arguments": {"action": "set", "agent_allow_input": True}}})
+            _assert(enable_no_confirm["result"]["isError"] and enable_no_confirm["result"]["structuredContent"]["error"] == "confirmation_required", "enabling agent_allow_input requires confirm=true")
+
+            # 4. Ephemeral Streamable HTTP server smoke test (port 0)
+            sid = "selftest-" + uuid.uuid4().hex[:8]
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(0, sid))
+            ephemeral_port = httpd.server_address[1]
+            # Rebind handler with actual port for accurate manifest/OpenAPI URLs
+            httpd.RequestHandlerClass = make_http_handler(ephemeral_port, sid)
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{ephemeral_port}"
+                # Check /openapi.json + Cache-Control: no-store
+                with urllib.request.urlopen(f"{base}/openapi.json", timeout=3) as r:
+                    _assert(r.status == 200 and r.headers.get("Cache-Control") == "no-store", "HTTP GET /openapi.json + Cache-Control: no-store")
+                    oa = json.loads(r.read().decode("utf-8"))
+                    _assert(oa.get("openapi") == "3.1.0", "OpenAPI 3.1.0 schema valid")
+
+                with urllib.request.urlopen(f"{base}/.well-known/agent.json", timeout=3) as r:
+                    ag = json.loads(r.read().decode("utf-8"))
+                    _assert(r.status == 200 and ag["safety"]["browser_origin_blocked"] is True, "HTTP GET /.well-known/agent.json")
+
+                with urllib.request.urlopen(f"{base}/api/v1/status", timeout=3) as r:
+                    st_http = json.loads(r.read().decode("utf-8"))
+                    _assert(r.status == 200 and st_http["ok"] is True, "HTTP GET /api/v1/status")
+
+                # Check SSE /api/v1/events
+                with urllib.request.urlopen(f"{base}/api/v1/events", timeout=3) as r:
+                    sse_body = r.read().decode("utf-8")
+                    _assert("event: status" in sse_body and "data: " in sse_body, "HTTP GET /api/v1/events SSE stream")
+
+                # Check POST /mcp initialize
+                req = urllib.request.Request(
+                    f"{base}/mcp",
+                    data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3) as r:
+                    _assert(r.status == 200 and bool(r.headers.get("Mcp-Session-Id")), "HTTP POST /mcp initialize + Mcp-Session-Id")
+
+                # Check Origin CSRF rejection -> 403
+                origin_req = urllib.request.Request(f"{base}/api/v1/status", headers={"Origin": "https://evil.example"})
+                got_403 = False
+                try:
+                    urllib.request.urlopen(origin_req, timeout=3)
+                except urllib.error.HTTPError as e:
+                    got_403 = (e.code == 403)
+                _assert(got_403, "HTTP Origin header CSRF blocked with 403")
+
+                # Check invalid Bearer token -> 401
+                bad_tok_req = urllib.request.Request(f"{base}/api/v1/status", headers={"Authorization": "Bearer wrong-token"})
+                got_401 = False
+                try:
+                    urllib.request.urlopen(bad_tok_req, timeout=3)
+                except urllib.error.HTTPError as e:
+                    got_401 = (e.code == 401)
+                _assert(got_401, "HTTP invalid Bearer token rejected with 401")
+
+                # Check valid Bearer token -> 200 (even with X-Forwarded-For simulating Tailscale Serve)
+                proxied_ok_req = urllib.request.Request(
+                    f"{base}/api/v1/status",
+                    headers={"X-Forwarded-For": "100.64.0.20", "Authorization": "Bearer super-secret-test-token-12345"},
+                )
+                with urllib.request.urlopen(proxied_ok_req, timeout=3) as r:
+                    _assert(r.status == 200, "HTTP proxied request with valid Bearer token authorized")
+
+                # Check proxied request WITHOUT Bearer token -> 401
+                proxied_no_tok = urllib.request.Request(f"{base}/api/v1/status", headers={"X-Forwarded-For": "100.64.0.20"})
+                got_proxy_401 = False
+                try:
+                    urllib.request.urlopen(proxied_no_tok, timeout=3)
+                except urllib.error.HTTPError as e:
+                    got_proxy_401 = (e.code == 401)
+                _assert(got_proxy_401, "HTTP proxied request without Bearer token rejected with 401")
+
+                # Check master kill switch agent_mcp_enabled=false -> 503
+                disabled_cfg = load_config()
+                disabled_cfg["agent_mcp_enabled"] = False
+                save_config(disabled_cfg)
+                got_503 = False
+                try:
+                    urllib.request.urlopen(f"{base}/api/v1/status", timeout=3)
+                except urllib.error.HTTPError as e:
+                    got_503 = (e.code == 503)
+                _assert(got_503, "HTTP kill switch agent_mcp_enabled=false returns 503")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+        print("[ALL PASS] BookCast MCP isolated self-test succeeded (zero real config mutation).")
+        return 0
+    except AssertionError:
+        return 1
+    finally:
+        if orig_cfg_env is None:
+            os.environ.pop("BOOKCAST_CONFIG", None)
+        else:
+            os.environ["BOOKCAST_CONFIG"] = orig_cfg_env
+        if orig_offline is None:
+            os.environ.pop("BOOKCAST_OFFLINE", None)
+        else:
+            os.environ["BOOKCAST_OFFLINE"] = orig_offline
+        if orig_token is None:
+            os.environ.pop("BOOKCAST_AGENT_TOKEN", None)
+        else:
+            os.environ["BOOKCAST_AGENT_TOKEN"] = orig_token
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="BookCast Universal Zero-Dependency MCP Server (Stdio + Streamable HTTP)")
+    parser.add_argument("--http", action="store_true", help="Run Streamable HTTP MCP + REST v1 + OpenAPI + SSE server")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address for --http mode (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=0, help="Bind port for --http mode (default: BOOKCAST_PORT or 18790)")
+    parser.add_argument(
+        "--print-config",
+        choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"],
+        help="Print ready-to-paste MCP client JSON snippet and exit",
+    )
+    parser.add_argument("--self-test", action="store_true", help="Run isolated self-test against temp config and exit")
+    args = parser.parse_args()
+
+    port = args.port if args.port > 0 else resolved_port()
+    if args.print_config:
+        print_client_config(args.print_config, port=port)
+        return
+    if args.self_test:
+        sys.exit(run_self_test())
+    if args.http:
+        sys.exit(serve_http(args.host, port))
+    sys.exit(serve_stdio())
+
+
+if __name__ == "__main__":
+    main()

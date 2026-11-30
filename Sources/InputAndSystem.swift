@@ -1,0 +1,448 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+final class InputAndSystem: @unchecked Sendable {
+    private let stateLock = NSLock()
+    private var cursorPos: CGPoint = NSEvent.mouseLocation
+    private var curtainWindows: [NSWindow] = []
+    private var keepAwakeProc: Process?
+    let virtualDisplay = VirtualDisplayManager()
+
+    private var _privacyCurtainActive = false
+    private var _keepAwakeActive = false
+    private var _activePreset = "desk"
+
+    var onStateChanged: (() -> Void)?
+
+    var privacyCurtainActive: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _privacyCurtainActive
+    }
+
+    var keepAwakeActive: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _keepAwakeActive && (keepAwakeProc?.isRunning ?? false)
+    }
+
+    var activePreset: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _activePreset
+    }
+
+    func currentMousePoint(bounds: CGRect) -> CGPoint {
+        if let ev = CGEvent(source: nil) {
+            stateLock.lock()
+            cursorPos = ev.location
+            stateLock.unlock()
+            return ev.location
+        }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return cursorPos
+    }
+
+    func moveAbsolute(nx: Double, ny: Double, bounds: CGRect) {
+        let x = bounds.origin.x + max(0.0, min(1.0, nx)) * bounds.size.width
+        let y = bounds.origin.y + max(0.0, min(1.0, ny)) * bounds.size.height
+        let pt = CGPoint(x: x, y: y)
+        stateLock.lock()
+        cursorPos = pt
+        stateLock.unlock()
+        CGWarpMouseCursorPosition(pt)
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    func moveRelative(dx: Double, dy: Double, bounds: CGRect, draggingButton: String?) {
+        let cur = currentMousePoint(bounds: bounds)
+        let x = max(bounds.origin.x, min(bounds.origin.x + bounds.size.width - 1, cur.x + dx))
+        let y = max(bounds.origin.y, min(bounds.origin.y + bounds.size.height - 1, cur.y + dy))
+        let pt = CGPoint(x: x, y: y)
+        stateLock.lock()
+        cursorPos = pt
+        stateLock.unlock()
+        let eventType: CGEventType
+        let btn: CGMouseButton
+        switch draggingButton {
+        case "left":
+            eventType = .leftMouseDragged
+            btn = .left
+        case "right":
+            eventType = .rightMouseDragged
+            btn = .right
+        default:
+            eventType = .mouseMoved
+            btn = .left
+        }
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: pt, mouseButton: btn) {
+            ev.setDoubleValueField(.mouseEventDeltaX, value: dx)
+            ev.setDoubleValueField(.mouseEventDeltaY, value: dy)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    func mouseButton(button: String, down: Bool, clickCount: Int = 1, nx: Double?, ny: Double?, bounds: CGRect) {
+        let pt: CGPoint
+        if let nx, let ny {
+            pt = CGPoint(
+                x: bounds.origin.x + max(0.0, min(1.0, nx)) * bounds.size.width,
+                y: bounds.origin.y + max(0.0, min(1.0, ny)) * bounds.size.height
+            )
+            stateLock.lock()
+            cursorPos = pt
+            stateLock.unlock()
+        } else {
+            pt = currentMousePoint(bounds: bounds)
+        }
+
+        let (evType, cgBtn): (CGEventType, CGMouseButton) = {
+            switch button {
+            case "right": return (down ? .rightMouseDown : .rightMouseUp, .right)
+            case "middle": return (down ? .otherMouseDown : .otherMouseUp, .center)
+            default: return (down ? .leftMouseDown : .leftMouseUp, .left)
+            }
+        }()
+
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+            ev.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, clickCount)))
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    func scroll(dx: Double, dy: Double) {
+        let iy = Int32(max(-200, min(200, dy.rounded())))
+        let ix = Int32(max(-200, min(200, dx.rounded())))
+        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: iy, wheel2: ix, wheel3: 0) {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    func sendKey(key: String, down: Bool, modifiers: [String]) -> Bool {
+        guard let code = keyCodeMap[key.lowercased()] else { return false }
+        if let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) {
+            ev.flags = flagsFrom(modifiers)
+            ev.post(tap: .cghidEventTap)
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    func sendCombo(key: String, modifiers: [String]) -> Bool {
+        guard let code = keyCodeMap[key.lowercased()] else { return false }
+        let flags = flagsFrom(modifiers)
+        if let downEv = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
+            downEv.flags = flags
+            downEv.post(tap: .cghidEventTap)
+        }
+        if let upEv = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
+            upEv.flags = flags
+            upEv.post(tap: .cghidEventTap)
+        }
+        return true
+    }
+
+    func sendText(_ text: String) {
+        let utf16 = Array(text.utf16)
+        guard !utf16.isEmpty else { return }
+        // Send in small chunks so CGEventKeyboardSetUnicodeString handles long strings cleanly
+        var i = 0
+        while i < utf16.count {
+            let end = min(i + 16, utf16.count)
+            var slice = Array(utf16[i..<end])
+            if let downEv = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
+                downEv.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                downEv.post(tap: .cghidEventTap)
+            }
+            if let upEv = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+                upEv.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                upEv.post(tap: .cghidEventTap)
+            }
+            i = end
+        }
+    }
+
+    func getClipboard() -> String {
+        var out = ""
+        if Thread.isMainThread {
+            out = NSPasteboard.general.string(forType: .string) ?? ""
+        } else {
+            DispatchQueue.main.sync {
+                out = NSPasteboard.general.string(forType: .string) ?? ""
+            }
+        }
+        return out
+    }
+
+    func setClipboard(_ text: String) {
+        let work = {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.sync(execute: work) }
+    }
+
+    func wakeDisplay() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+        p.arguments = ["-u", "-t", "5"]
+        try? p.run()
+    }
+
+    func setKeepAwake(_ enabled: Bool) {
+        stateLock.lock()
+        if enabled {
+            if keepAwakeProc == nil || !(keepAwakeProc?.isRunning ?? false) {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+                p.arguments = ["-d", "-i"]
+                try? p.run()
+                keepAwakeProc = p
+            }
+            _keepAwakeActive = true
+        } else {
+            keepAwakeProc?.terminate()
+            keepAwakeProc = nil
+            _keepAwakeActive = false
+        }
+        stateLock.unlock()
+        onStateChanged?()
+    }
+
+    func setPrivacyCurtain(_ enabled: Bool) {
+        stateLock.lock()
+        _privacyCurtainActive = enabled
+        stateLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if enabled {
+                if self.curtainWindows.isEmpty {
+                    for screen in NSScreen.screens {
+                        let win = NSWindow(
+                            contentRect: screen.frame,
+                            styleMask: [.borderless],
+                            backing: .buffered,
+                            defer: false
+                        )
+                        win.backgroundColor = .black
+                        win.isOpaque = true
+                        win.level = .screenSaver
+                        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+                        win.ignoresMouseEvents = true
+                        // Exclude curtain from ScreenCaptureKit stream so remote client sees full desktop
+                        win.sharingType = .none
+                        win.orderFrontRegardless()
+                        self.curtainWindows.append(win)
+                    }
+                }
+            } else {
+                for w in self.curtainWindows {
+                    w.orderOut(nil)
+                }
+                self.curtainWindows.removeAll()
+            }
+            self.onStateChanged?()
+        }
+    }
+
+    /// Queries currently connected persistent screen IDs via `displayplacer list`.
+    func inspectDisplayplacer() -> [String: Any] {
+        let bin = BookCastConfigStore.shared.displayplacerPath()
+        guard !bin.isEmpty else {
+            return [
+                "installed": false,
+                "path": "",
+                "persistent_ids": [] as [String],
+                "configured_presets": Array(BookCastConfigStore.shared.displayPresets().keys).sorted(),
+            ]
+        }
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = ["list"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        var ids: [String] = []
+        var currentCommand = ""
+        do {
+            try p.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            if let out = String(data: data, encoding: .utf8) {
+                for rawLine in out.split(separator: "\n") {
+                    let line = String(rawLine)
+                    if let r = line.range(of: "Persistent screen id: ") {
+                        let id = String(line[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !id.isEmpty && !ids.contains(id) {
+                            ids.append(id)
+                        }
+                    } else if line.trimmingCharacters(in: .whitespaces).hasPrefix("displayplacer ") {
+                        currentCommand = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+            }
+        } catch {}
+
+        return [
+            "installed": true,
+            "path": bin,
+            "persistent_ids": ids,
+            "current_command": currentCommand,
+            "configured_presets": Array(BookCastConfigStore.shared.displayPresets().keys).sorted(),
+        ]
+    }
+
+    private func extractPersistentID(from arg: String) -> String? {
+        let trimmed = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("id:") else { return nil }
+        let rest = trimmed.dropFirst(3)
+        let id = rest.prefix(while: { !$0.isWhitespace })
+        return id.isEmpty ? nil : String(id)
+    }
+
+    private func normalizeOriginToZero(_ arg: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"origin:\([^)]+\)"#) else {
+            return arg
+        }
+        let range = NSRange(arg.startIndex..<arg.endIndex, in: arg)
+        return regex.stringByReplacingMatches(in: arg, options: [], range: range, withTemplate: "origin:(0,0)")
+    }
+
+    /// Applies a configured display preset from `~/.config/bookcast/config.json` (or explicit `customArgs`),
+    /// filtering automatically to currently attached persistent screen IDs across docked, undocked, and clamshell topologies.
+    func applyDisplayPreset(_ preset: String, customArgs: [String]? = nil) -> (Bool, String) {
+        let bin = BookCastConfigStore.shared.displayplacerPath()
+        guard !bin.isEmpty else {
+            return (false, "displayplacer not found (install via 'brew install displayplacer' or set displayplacer_path in ~/.config/bookcast/config.json)")
+        }
+
+        let normName = preset.trimmingCharacters(in: .whitespacesAndNewlines)
+        let presetKey = normName.isEmpty ? "desk" : normName
+
+        let info = inspectDisplayplacer()
+        let attachedList = (info["persistent_ids"] as? [String]) ?? []
+        let attached = Set(attachedList)
+
+        var rawArgs: [String] = []
+        if let custom = customArgs, !custom.isEmpty {
+            rawArgs = custom
+        } else {
+            let presets = BookCastConfigStore.shared.displayPresets()
+            if let entry = presets[presetKey] ?? presets[presetKey.lowercased()],
+               let arr = entry["args"] as? [String], !arr.isEmpty {
+                rawArgs = arr
+            }
+        }
+
+        // Filter configured args to currently attached displays so multi-monitor presets adapt cleanly when undocked
+        var args: [String] = []
+        if !rawArgs.isEmpty {
+            for a in rawArgs {
+                if let pid = extractPersistentID(from: a) {
+                    if attached.contains(pid) {
+                        args.append(a)
+                    }
+                } else {
+                    args.append(a)
+                }
+            }
+            if args.count == 1 && rawArgs.count > 1 {
+                args[0] = normalizeOriginToZero(args[0])
+            }
+        } else if presetKey.lowercased() == "phone", let primaryID = attachedList.first {
+            // Sensible zero-config mobile fallback for the primary attached display
+            args = [
+                "id:\(primaryID) res:1920x1080 hz:60 color_depth:8 enabled:true scaling:on origin:(0,0) degree:0"
+            ]
+        }
+
+        guard !args.isEmpty else {
+            let hintIds = attachedList.isEmpty
+                ? "No physical displays detected (use bookcast_virtual_display in clamshell/headless mode)."
+                : "Attached display IDs: \(attachedList.joined(separator: ", ")). Save custom display_presets['\(presetKey)'].args in ~/.config/bookcast/config.json (see `displayplacer list`)."
+            return (false, "No matching display preset arguments for '\(presetKey)'. \(hintIds)")
+        }
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let msg = String(data: data, encoding: .utf8) ?? ""
+            if p.terminationStatus == 0 {
+                stateLock.lock()
+                _activePreset = presetKey
+                stateLock.unlock()
+                onStateChanged?()
+                return (true, "Applied preset '\(presetKey)' (\(args.count) display\(args.count == 1 ? "" : "s"))")
+            }
+            return (false, "displayplacer exit \(p.terminationStatus): \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    func saveDisplayPreset(name: String, args: [String], description: String? = nil) -> (Bool, String) {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            return (false, "Preset name cannot be empty")
+        }
+        guard !args.isEmpty else {
+            return (false, "Preset args must be a non-empty array of displayplacer argument strings")
+        }
+        BookCastConfigStore.shared.update { cfg in
+            var presets = (cfg["display_presets"] as? [String: Any]) ?? [:]
+            var entry: [String: Any] = ["args": args]
+            if let desc = description, !desc.isEmpty {
+                entry["description"] = desc
+            }
+            presets[key] = entry
+            cfg["display_presets"] = presets
+        }
+        onStateChanged?()
+        return (true, "Saved display preset '\(key)' (\(args.count) display spec\(args.count == 1 ? "" : "s"))")
+    }
+
+    private func flagsFrom(_ mods: [String]) -> CGEventFlags {
+        var f: CGEventFlags = []
+        for m in mods {
+            switch m.lowercased() {
+            case "cmd", "meta", "command", "super": f.insert(.maskCommand)
+            case "opt", "alt", "option": f.insert(.maskAlternate)
+            case "ctrl", "control": f.insert(.maskControl)
+            case "shift": f.insert(.maskShift)
+            default: break
+            }
+        }
+        return f
+    }
+
+    private let keyCodeMap: [String: CGKeyCode] = [
+        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+        "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+        "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
+        "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "enter": 36, "return": 36,
+        "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
+        "m": 46, ".": 47, "tab": 48, " ": 49, "space": 49, "`": 50, "backspace": 51, "delete": 51,
+        "escape": 53, "esc": 53, "forwarddelete": 117,
+        "arrowleft": 123, "left": 123, "arrowright": 124, "right": 124,
+        "arrowdown": 125, "down": 125, "arrowup": 126, "up": 126,
+        "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+        "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+        "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+        "cmd": 55, "meta": 55, "shift": 56, "opt": 58, "alt": 58, "ctrl": 59, "control": 59,
+    ]
+}

@@ -1,0 +1,29 @@
+# Contributing to BookCast
+
+Thank you for contributing to **BookCast**!
+
+## Development Setup
+
+1. **Prerequisites (macOS Apple Silicon):**
+   - macOS 14+ with Xcode Command Line Tools (`swiftc`)
+   - Python 3.9+ (for `mcp/bookcast_mcp.py` & self-tests; zero pip dependencies)
+   - Node.js (optional, for `node --check Resources/app.js`)
+   - Optional: `brew install displayplacer` and Tailscale (`tailscale serve`)
+2. **Build locally:**
+   ```bash
+   BOOKCAST_SKIP_INSTALL=1 ./scripts/build.sh
+   ```
+3. **Run verification checks before opening a PR:**
+   ```bash
+   node --check Resources/app.js
+   python3 -m json.tool Resources/manifest.webmanifest > /dev/null
+   python3 -m py_compile mcp/bookcast_mcp.py
+   python3 mcp/bookcast_mcp.py --self-test
+   ```
+
+## Engineering Guidelines
+
+- **Zero External Runtime Dependencies:** Keep the Swift server pure macOS frameworks (`ScreenCaptureKit`, `VideoToolbox`, `CoreGraphics`, `Network`, `AppKit`, `CryptoKit`) and `mcp/bookcast_mcp.py` pure Python 3.9+ stdlib.
+- **Zero Personal Data / Secrets:** Never commit personal hostnames, private LAN/Tailscale IPs, display UUIDs, bundle IDs tied to private domains, or auth tokens. Runtime configuration belongs strictly in `~/.config/bookcast/config.json` (schema in `config/config.example.json`).
+- **Keep Embedded Swift MCP & Python MCP in 1:1 Parity:** Any new tool, resource, prompt, or safety guardrail added to `Sources/BookCastAgentServer.swift` should be mirrored in `mcp/bookcast_mcp.py`, `mcp/README.md`, `skills/bookcast/SKILL.md`, and `llms.txt`.
+- **Preserve Safety Guardrails:** Never relax browser `Origin:` rejection (`403`), `Cache-Control: no-store`, secret redaction, or the opt-in `agent_allow_input` + `confirm: true` input gate.

@@ -1,0 +1,895 @@
+import ApplicationServices
+import CoreGraphics
+import CryptoKit
+import Foundation
+import Network
+
+final class ClientSession: @unchecked Sendable {
+    let id = UUID().uuidString
+    let conn: NWConnection
+    var isWebSocket = false
+    var isSSE = false
+    var authenticated = false
+    var wantsAudio = false
+    private var recvBuffer = Data()
+    private let sendQueue = DispatchQueue(label: "\(BookCastConfigStore.defaultBundleID).ws.send", qos: .userInteractive)
+    private var pendingVideoFrames = 0
+    private let maxPendingFrames = 3
+    private let lock = NSLock()
+
+    init(conn: NWConnection) {
+        self.conn = conn
+    }
+
+    func appendRecv(_ data: Data) {
+        lock.lock()
+        recvBuffer.append(data)
+        lock.unlock()
+    }
+
+    func takeRecvBuffer() -> Data {
+        lock.lock()
+        let d = recvBuffer
+        recvBuffer.removeAll(keepingCapacity: true)
+        lock.unlock()
+        return d
+    }
+
+    func putBackRecv(_ data: Data) {
+        lock.lock()
+        recvBuffer = data
+        lock.unlock()
+    }
+
+    func sendVideoFrame(_ payload: Data, isKeyframe: Bool) {
+        lock.lock()
+        if pendingVideoFrames >= maxPendingFrames && !isKeyframe {
+            lock.unlock()
+            return // Drop delta frames under backpressure to maintain ultra-low latency
+        }
+        pendingVideoFrames += 1
+        lock.unlock()
+
+        let frame = WebSocketFraming.encodeFrame(opcode: 0x02, payload: payload)
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            self.conn.send(content: frame, completion: .contentProcessed { [weak self] _ in
+                guard let self else { return }
+                self.lock.lock()
+                self.pendingVideoFrames = max(0, self.pendingVideoFrames - 1)
+                self.lock.unlock()
+            })
+        }
+    }
+
+    func sendAudioFrame(_ payload: Data) {
+        guard wantsAudio else { return }
+        let frame = WebSocketFraming.encodeFrame(opcode: 0x02, payload: payload)
+        sendQueue.async { [weak self] in
+            self?.conn.send(content: frame, completion: .idempotent)
+        }
+    }
+
+    func sendText(_ text: String) {
+        let frame = WebSocketFraming.encodeFrame(opcode: 0x01, payload: Data(text.utf8))
+        sendQueue.async { [weak self] in
+            self?.conn.send(content: frame, completion: .idempotent)
+        }
+    }
+
+    func sendPong(_ payload: Data) {
+        let frame = WebSocketFraming.encodeFrame(opcode: 0x0A, payload: payload)
+        sendQueue.async { [weak self] in
+            self?.conn.send(content: frame, completion: .idempotent)
+        }
+    }
+
+    func sendSSEChunk(_ text: String) {
+        let data = Data(text.utf8)
+        sendQueue.async { [weak self] in
+            self?.conn.send(content: data, completion: .contentProcessed { [weak self] err in
+                if err != nil {
+                    self?.conn.cancel()
+                }
+            })
+        }
+    }
+
+    func sendRawHTTP(_ data: Data, closeAfter: Bool = true) {
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            self.conn.send(content: data, completion: .contentProcessed { _ in
+                if closeAfter {
+                    self.conn.cancel()
+                }
+            })
+        }
+    }
+}
+
+enum WebSocketFraming {
+    static func acceptKey(for clientKey: String) -> String {
+        let magic = clientKey.trimmingCharacters(in: .whitespacesAndNewlines) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        let digest = Insecure.SHA1.hash(data: Data(magic.utf8))
+        return Data(digest).base64EncodedString()
+    }
+
+    static func encodeFrame(opcode: UInt8, payload: Data) -> Data {
+        var out = Data()
+        out.reserveCapacity(payload.count + 10)
+        out.append(0x80 | (opcode & 0x0F))
+        let count = payload.count
+        if count < 126 {
+            out.append(UInt8(count))
+        } else if count <= 65535 {
+            out.append(126)
+            var len16 = UInt16(count).bigEndian
+            withUnsafeBytes(of: &len16) { out.append(contentsOf: $0) }
+        } else {
+            out.append(127)
+            var len64 = UInt64(count).bigEndian
+            withUnsafeBytes(of: &len64) { out.append(contentsOf: $0) }
+        }
+        out.append(payload)
+        return out
+    }
+
+    struct ParsedFrame {
+        let opcode: UInt8
+        let payload: Data
+        let bytesConsumed: Int
+    }
+
+    static func parseNextFrame(from data: Data) -> ParsedFrame? {
+        guard data.count >= 2 else { return nil }
+        let b0 = data[data.startIndex]
+        let b1 = data[data.startIndex + 1]
+        let opcode = b0 & 0x0F
+        let masked = (b1 & 0x80) != 0
+        var payloadLen = Int(b1 & 0x7F)
+        var offset = 2
+
+        if payloadLen == 126 {
+            guard data.count >= offset + 2 else { return nil }
+            payloadLen = (Int(data[data.startIndex + offset]) << 8) | Int(data[data.startIndex + offset + 1])
+            offset += 2
+        } else if payloadLen == 127 {
+            guard data.count >= offset + 8 else { return nil }
+            var v: UInt64 = 0
+            for i in 0..<8 {
+                v = (v << 8) | UInt64(data[data.startIndex + offset + i])
+            }
+            guard v <= 16 * 1024 * 1024 else { return nil }
+            payloadLen = Int(v)
+            offset += 8
+        }
+
+        var maskKey: [UInt8] = []
+        if masked {
+            guard data.count >= offset + 4 else { return nil }
+            maskKey = [
+                data[data.startIndex + offset],
+                data[data.startIndex + offset + 1],
+                data[data.startIndex + offset + 2],
+                data[data.startIndex + offset + 3],
+            ]
+            offset += 4
+        }
+
+        guard data.count >= offset + payloadLen else { return nil }
+        var payload = Data(data[(data.startIndex + offset)..<(data.startIndex + offset + payloadLen)])
+        if masked {
+            for i in 0..<payload.count {
+                payload[i] ^= maskKey[i & 3]
+            }
+        }
+        return ParsedFrame(opcode: opcode, payload: payload, bytesConsumed: offset + payloadLen)
+    }
+}
+
+final class BookCastServer: @unchecked Sendable {
+    private let port: UInt16
+    private let token: String
+    private let tokenSource: String
+    private let resourceDir: URL
+    private let capture: CaptureEngine
+    private let input: InputAndSystem
+    private let queue = DispatchQueue(label: "\(BookCastConfigStore.defaultBundleID).server", qos: .userInteractive)
+    private var listener: NWListener?
+    private var wsClients: [String: ClientSession] = [:]
+    private var sseClients: [String: ClientSession] = [:]
+    private let clientsLock = NSLock()
+    private let startedAt = Date()
+    private var sseTimer: DispatchSourceTimer?
+    private var agentServer: BookCastAgentServer!
+
+    init(
+        port: UInt16,
+        token: String,
+        tokenSource: String = "~/.config/bookcast/token",
+        resourceDir: URL,
+        capture: CaptureEngine,
+        input: InputAndSystem
+    ) {
+        self.port = port
+        self.token = token
+        self.tokenSource = tokenSource
+        self.resourceDir = resourceDir
+        self.capture = capture
+        self.input = input
+
+        self.agentServer = BookCastAgentServer(
+            port: port,
+            serverAuthToken: token,
+            tokenSource: tokenSource,
+            resourceDir: resourceDir,
+            capture: capture,
+            input: input,
+            startedAt: startedAt,
+            activeClientCountsProvider: { [weak self] in
+                guard let self else { return (0, 0) }
+                self.clientsLock.lock()
+                let counts = (self.wsClients.count, self.sseClients.count)
+                self.clientsLock.unlock()
+                return counts
+            },
+            virtualDisplayHandler: { [weak self] action in
+                guard let self else { return (false, "server unavailable") }
+                return self.handleVirtualDisplayAction(action)
+            },
+            stateBroadcastHandler: { [weak self] in
+                self?.broadcastStatus()
+            }
+        )
+
+        self.capture.onVideoPacket = { [weak self] packet in
+            self?.broadcastVideo(packet)
+        }
+        self.capture.onAudioPacket = { [weak self] packet in
+            self?.broadcastAudio(packet)
+        }
+        self.capture.onStateChanged = { [weak self] in
+            self?.broadcastStatus()
+        }
+        self.input.onStateChanged = { [weak self] in
+            self?.broadcastStatus()
+        }
+    }
+
+    func start() throws {
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port)!)
+        let l = try NWListener(using: params)
+        l.stateUpdateHandler = { state in
+            fputs("[BookCast] Listener state: \(state)\n", stderr)
+        }
+        l.newConnectionHandler = { [weak self] conn in
+            self?.accept(conn)
+        }
+        l.start(queue: queue)
+        self.listener = l
+
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 15, repeating: 15)
+        timer.setEventHandler { [weak self] in
+            self?.sendSSEKeepalives()
+        }
+        timer.resume()
+        self.sseTimer = timer
+    }
+
+    private func accept(_ conn: NWConnection) {
+        let session = ClientSession(conn: conn)
+        conn.stateUpdateHandler = { [weak self] state in
+            if case .failed = state {
+                self?.removeClient(session)
+            } else if case .cancelled = state {
+                self?.removeClient(session)
+            }
+        }
+        conn.start(queue: queue)
+        receiveLoop(session)
+    }
+
+    private func removeClient(_ session: ClientSession) {
+        clientsLock.lock()
+        let wsExisted = wsClients.removeValue(forKey: session.id) != nil
+        let sseExisted = sseClients.removeValue(forKey: session.id) != nil
+        let remainingWS = wsClients.count
+        clientsLock.unlock()
+
+        if wsExisted {
+            fputs("[BookCast] WS client disconnected (active=\(remainingWS))\n", stderr)
+            if remainingWS == 0 {
+                capture.stop()
+                input.setPrivacyCurtain(false)
+            }
+            broadcastStatus()
+        } else if sseExisted {
+            fputs("[BookCast] SSE client disconnected\n", stderr)
+        }
+    }
+
+    private func receiveLoop(_ session: ClientSession) {
+        session.conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                session.appendRecv(data)
+                if session.isWebSocket {
+                    self.drainWebSocketFrames(session)
+                } else if !session.isSSE {
+                    self.tryHandleHTTP(session)
+                }
+            }
+            if isComplete || error != nil {
+                self.removeClient(session)
+                session.conn.cancel()
+                return
+            }
+            self.receiveLoop(session)
+        }
+    }
+
+    private func remoteHostString(for conn: NWConnection) -> String {
+        switch conn.endpoint {
+        case .hostPort(let host, _):
+            switch host {
+            case .ipv4(let v4):
+                let s = "\(v4)"
+                return s.components(separatedBy: "%").first ?? s
+            case .ipv6(let v6):
+                let s = "\(v6)"
+                return s.components(separatedBy: "%").first ?? s
+            case .name(let name, _):
+                return name
+            @unknown default:
+                return ""
+            }
+        default:
+            return ""
+        }
+    }
+
+    private func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        BookCastAgentServer.constantTimeEquals(a, b)
+    }
+
+    private func extractToken(headers: [String: String], query: [String: String]) -> String {
+        if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
+            return String(auth.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let q = query["token"], !q.isEmpty {
+            return q
+        }
+        if let cookie = headers["cookie"] {
+            for part in cookie.split(separator: ";") {
+                let kv = part.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
+                if kv.count == 2 && kv[0] == "bookcast_token" {
+                    return String(kv[1])
+                }
+            }
+        }
+        return ""
+    }
+
+    private static func httpStatusString(_ code: Int) -> String {
+        switch code {
+        case 200: return "200 OK"
+        case 202: return "202 Accepted"
+        case 204: return "204 No Content"
+        case 400: return "400 Bad Request"
+        case 401: return "401 Unauthorized"
+        case 403: return "403 Forbidden"
+        case 404: return "404 Not Found"
+        case 405: return "405 Method Not Allowed"
+        case 500: return "500 Internal Server Error"
+        case 503: return "503 Service Unavailable"
+        default: return "\(code) Status"
+        }
+    }
+
+    private func tryHandleHTTP(_ session: ClientSession) {
+        let buf = session.takeRecvBuffer()
+        let sep = Data("\r\n\r\n".utf8)
+        guard let range = buf.range(of: sep) else {
+            session.putBackRecv(buf)
+            return
+        }
+        let headerData = buf[buf.startIndex..<range.lowerBound]
+        let remainder = Data(buf[range.upperBound..<buf.endIndex])
+        guard let headerStr = String(data: headerData, encoding: .utf8) else {
+            session.conn.cancel()
+            return
+        }
+
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let reqLine = lines.first else { session.conn.cancel(); return }
+        let parts = reqLine.split(separator: " ")
+        guard parts.count >= 2 else { session.conn.cancel(); return }
+        let method = String(parts[0]).uppercased()
+        let rawTarget = String(parts[1])
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+
+        let contentLen = Int(headers["content-length"] ?? "0") ?? 0
+        if contentLen < 0 || contentLen > 4 * 1024 * 1024 {
+            sendHTTP(session, status: "400 Bad Request", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"invalid_content_length\"}".utf8))
+            return
+        }
+        if remainder.count < contentLen {
+            session.putBackRecv(buf)
+            return
+        }
+        let bodyData = Data(remainder.prefix(contentLen))
+
+        let urlComps = URLComponents(string: "http://localhost" + rawTarget)
+        let path = urlComps?.path ?? "/"
+        var query: [String: String] = [:]
+        for item in urlComps?.queryItems ?? [] {
+            query[item.name] = item.value ?? ""
+        }
+
+        let remoteHost = remoteHostString(for: session.conn)
+        let routeKey = path.hasPrefix("/") ? String(path.dropFirst()) : path
+
+        // Live Server-Sent Events (SSE) endpoint for AI agents & monitors
+        if routeKey == "api/v1/events" {
+            let auth = agentServer.authorizeAgentRequest(remoteHost: remoteHost, headers: headers)
+            if !auth.allowed {
+                let errBody = BookCastAgentServer.encodeJSON(["ok": false, "error": auth.error, "hint": auth.hint], pretty: false)
+                sendHTTP(session, status: Self.httpStatusString(auth.status), contentType: "application/json", body: errBody, extraHeaders: ["Cache-Control": "no-store"])
+                return
+            }
+            guard BookCastConfigStore.shared.isAgentMcpEnabled() else {
+                sendHTTP(session, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"agent_mcp_disabled\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
+                return
+            }
+            guard method == "GET" else {
+                sendHTTP(session, status: "405 Method Not Allowed", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
+                return
+            }
+            session.isSSE = true
+            let sseHdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
+            session.sendRawHTTP(Data(sseHdr.utf8), closeAfter: false)
+
+            clientsLock.lock()
+            sseClients[session.id] = session
+            clientsLock.unlock()
+
+            let initial = "event: status\ndata: \(agentServer.buildSseStatusJSON())\n\n"
+            session.sendSSEChunk(initial)
+            return
+        }
+
+        // Embedded AI Agent MCP, OpenAPI 3.1, Agent Manifest, and REST API v1 routes
+        if routeKey == "mcp" || routeKey == "openapi.json" || routeKey == ".well-known/agent.json" || routeKey.hasPrefix("api/v1/") {
+            let res = agentServer.handleHTTP(
+                method: method,
+                routeKey: routeKey,
+                body: bodyData,
+                remoteHost: remoteHost,
+                headers: headers
+            )
+            var hdrs = res.extraHeaders
+            hdrs["Cache-Control"] = "no-store"
+            let respBody = (method == "HEAD") ? Data() : res.body
+            let ct = res.contentType.isEmpty ? "application/json" : res.contentType
+            sendHTTP(session, status: Self.httpStatusString(res.status), contentType: ct, body: respBody, extraHeaders: hdrs)
+            return
+        }
+
+        // WebSocket upgrade
+        if path == "/ws" && (headers["upgrade"]?.lowercased() == "websocket") {
+            let supplied = extractToken(headers: headers, query: query)
+            guard constantTimeEquals(supplied, token) else {
+                sendHTTP(session, status: "401 Unauthorized", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
+                return
+            }
+            guard let wsKey = headers["sec-websocket-key"] else {
+                sendHTTP(session, status: "400 Bad Request", contentType: "text/plain", body: Data("Missing Sec-WebSocket-Key".utf8))
+                return
+            }
+            let accept = WebSocketFraming.acceptKey(for: wsKey)
+            let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
+            session.isWebSocket = true
+            session.authenticated = true
+            session.sendRawHTTP(Data(upgrade.utf8), closeAfter: false)
+
+            clientsLock.lock()
+            let wasEmpty = wsClients.isEmpty
+            wsClients[session.id] = session
+            let count = wsClients.count
+            clientsLock.unlock()
+
+            fputs("[BookCast] WS client connected (active=\(count))\n", stderr)
+            if wasEmpty {
+                input.wakeDisplay()
+                capture.start()
+            } else {
+                capture.requestKeyframe()
+            }
+            sendStatusMessage(to: session)
+            broadcastStatus()
+            if remainder.count > contentLen {
+                session.appendRecv(Data(remainder.dropFirst(contentLen)))
+                drainWebSocketFrames(session)
+            }
+            return
+        }
+
+        // Public healthz & static PWA assets (no secrets exposed)
+        if method == "GET" && path == "/health" {
+            let body = try? JSONSerialization.data(withJSONObject: [
+                "ok": true,
+                "service": "BookCast",
+                "version": BookCastConfigStore.version,
+                "hostname": BookCastConfigStore.shared.resolvedHostName(),
+            ])
+            sendHTTP(session, status: "200 OK", contentType: "application/json", body: body ?? Data("{}".utf8), extraHeaders: ["Cache-Control": "no-store"])
+            return
+        }
+
+        if method == "GET" && (path == "/" || path == "/index.html") {
+            serveResource(session, filename: "index.html", contentType: "text/html; charset=utf-8")
+            return
+        }
+        if method == "GET" && path == "/app.js" {
+            serveResource(session, filename: "app.js", contentType: "application/javascript; charset=utf-8")
+            return
+        }
+        if method == "GET" && path == "/manifest.webmanifest" {
+            serveResource(session, filename: "manifest.webmanifest", contentType: "application/manifest+json; charset=utf-8")
+            return
+        }
+        if method == "GET" && path == "/icon.svg" {
+            serveResource(session, filename: "icon.svg", contentType: "image/svg+xml")
+            return
+        }
+
+        if method == "POST" && path == "/api/auth" {
+            let supplied: String
+            if let obj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any], let t = obj["token"] as? String {
+                supplied = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                supplied = extractToken(headers: headers, query: query)
+            }
+            guard constantTimeEquals(supplied, token) else {
+                sendHTTP(session, status: "401 Unauthorized", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"invalid token\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
+                return
+            }
+            let cookie = "bookcast_token=\(token); Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=2592000"
+            sendHTTP(session, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8), extraHeaders: ["Set-Cookie": cookie, "Cache-Control": "no-store"])
+            return
+        }
+
+        // Legacy authenticated REST endpoints (preserved for PWA & direct script compatibility)
+        let supplied = extractToken(headers: headers, query: query)
+        guard constantTimeEquals(supplied, token) else {
+            sendHTTP(session, status: "401 Unauthorized", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
+            return
+        }
+
+        if method == "GET" && path == "/api/status" {
+            let payload = buildStatusDict()
+            let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])) ?? Data("{}".utf8)
+            sendHTTP(session, status: "200 OK", contentType: "application/json", body: data, extraHeaders: ["Cache-Control": "no-store"])
+            return
+        }
+
+        if method == "POST" && path == "/api/display-preset" {
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            let preset = (obj["preset"] as? String) ?? "desk"
+            let (ok, msg) = input.applyDisplayPreset(preset)
+            if ok { capture.start() }
+            let data = (try? JSONSerialization.data(withJSONObject: ["ok": ok, "preset": input.activePreset, "detail": msg])) ?? Data("{}".utf8)
+            sendHTTP(session, status: ok ? "200 OK" : "500 Internal Server Error", contentType: "application/json", body: data, extraHeaders: ["Cache-Control": "no-store"])
+            return
+        }
+
+        if method == "POST" && path == "/api/wake" {
+            input.wakeDisplay()
+            sendHTTP(session, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true,\"action\":\"wake\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
+            return
+        }
+
+        if method == "POST" && path == "/api/virtual-display" {
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            let action = ((obj["action"] as? String) ?? "toggle").lowercased()
+            let (ok, msg) = handleVirtualDisplayAction(action)
+            let data = (try? JSONSerialization.data(withJSONObject: [
+                "ok": ok,
+                "virtualDisplayActive": input.virtualDisplay.isActive,
+                "virtualDisplayProfile": input.virtualDisplay.activeProfile,
+                "virtualDisplayID": input.virtualDisplay.displayID,
+                "detail": msg,
+            ])) ?? Data("{}".utf8)
+            sendHTTP(session, status: ok ? "200 OK" : "500 Internal Server Error", contentType: "application/json", body: data, extraHeaders: ["Cache-Control": "no-store"])
+            return
+        }
+
+        sendHTTP(session, status: "404 Not Found", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"not found\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
+    }
+
+    private func serveResource(_ session: ClientSession, filename: String, contentType: String) {
+        let url = resourceDir.appendingPathComponent(filename)
+        guard let data = try? Data(contentsOf: url) else {
+            sendHTTP(session, status: "404 Not Found", contentType: "text/plain", body: Data("Missing asset: \(filename)".utf8))
+            return
+        }
+        sendHTTP(session, status: "200 OK", contentType: contentType, body: data, extraHeaders: ["Cache-Control": "no-cache"])
+    }
+
+    private func sendHTTP(_ session: ClientSession, status: String, contentType: String, body: Data, extraHeaders: [String: String] = [:]) {
+        var hdr = "HTTP/1.1 \(status)\r\n"
+        if !body.isEmpty || status.hasPrefix("200") || status.hasPrefix("4") || status.hasPrefix("5") {
+            hdr += "Content-Type: \(contentType)\r\n"
+        }
+        hdr += "Content-Length: \(body.count)\r\nConnection: close\r\n"
+        for (k, v) in extraHeaders {
+            hdr += "\(k): \(v)\r\n"
+        }
+        hdr += "\r\n"
+        var out = Data(hdr.utf8)
+        out.append(body)
+        session.sendRawHTTP(out, closeAfter: true)
+    }
+
+    private func drainWebSocketFrames(_ session: ClientSession) {
+        var buf = session.takeRecvBuffer()
+        while let frame = WebSocketFraming.parseNextFrame(from: buf) {
+            buf.removeFirst(frame.bytesConsumed)
+            switch frame.opcode {
+            case 0x01: // Text JSON command
+                if let text = String(data: frame.payload, encoding: .utf8) {
+                    handleWSCommand(text, from: session)
+                }
+            case 0x08: // Close
+                removeClient(session)
+                session.conn.cancel()
+                return
+            case 0x09: // Ping
+                session.sendPong(frame.payload)
+            default:
+                break
+            }
+        }
+        if !buf.isEmpty {
+            session.putBackRecv(buf)
+        }
+    }
+
+    private func handleWSCommand(_ text: String, from session: ClientSession) {
+        guard let data = text.data(using: .utf8),
+              let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = msg["type"] as? String else { return }
+
+        let bounds = capture.getActiveBounds()
+
+        switch type {
+        case "ping":
+            let ts = msg["t"] ?? 0
+            if let d = try? JSONSerialization.data(withJSONObject: ["type": "pong", "t": ts]),
+               let s = String(data: d, encoding: .utf8) {
+                session.sendText(s)
+            }
+        case "mouse_move":
+            if let nx = msg["nx"] as? Double, let ny = msg["ny"] as? Double {
+                input.moveAbsolute(nx: nx, ny: ny, bounds: bounds)
+            } else if let dx = msg["dx"] as? Double, let dy = msg["dy"] as? Double {
+                input.moveRelative(dx: dx, dy: dy, bounds: bounds, draggingButton: msg["drag"] as? String)
+            }
+        case "mouse_down":
+            let btn = (msg["button"] as? String) ?? "left"
+            let clicks = (msg["clicks"] as? Int) ?? 1
+            input.mouseButton(button: btn, down: true, clickCount: clicks, nx: msg["nx"] as? Double, ny: msg["ny"] as? Double, bounds: bounds)
+        case "mouse_up":
+            let btn = (msg["button"] as? String) ?? "left"
+            let clicks = (msg["clicks"] as? Int) ?? 1
+            input.mouseButton(button: btn, down: false, clickCount: clicks, nx: msg["nx"] as? Double, ny: msg["ny"] as? Double, bounds: bounds)
+        case "mouse_click":
+            let btn = (msg["button"] as? String) ?? "left"
+            let clicks = (msg["clicks"] as? Int) ?? 1
+            let nx = msg["nx"] as? Double
+            let ny = msg["ny"] as? Double
+            input.mouseButton(button: btn, down: true, clickCount: clicks, nx: nx, ny: ny, bounds: bounds)
+            input.mouseButton(button: btn, down: false, clickCount: clicks, nx: nx, ny: ny, bounds: bounds)
+        case "scroll":
+            let dx = (msg["dx"] as? Double) ?? 0
+            let dy = (msg["dy"] as? Double) ?? 0
+            input.scroll(dx: dx, dy: dy)
+        case "key":
+            let key = (msg["key"] as? String) ?? ""
+            let down = (msg["down"] as? Bool) ?? true
+            let mods = (msg["mods"] as? [String]) ?? []
+            _ = input.sendKey(key: key, down: down, modifiers: mods)
+        case "combo":
+            let key = (msg["key"] as? String) ?? ""
+            let mods = (msg["mods"] as? [String]) ?? []
+            _ = input.sendCombo(key: key, modifiers: mods)
+        case "text":
+            if let s = msg["text"] as? String {
+                input.sendText(s)
+            }
+        case "clipboard_get":
+            let clip = input.getClipboard()
+            if let d = try? JSONSerialization.data(withJSONObject: ["type": "clipboard", "text": clip]),
+               let s = String(data: d, encoding: .utf8) {
+                session.sendText(s)
+            }
+        case "clipboard_set":
+            if let clip = msg["text"] as? String {
+                input.setClipboard(clip)
+                if let d = try? JSONSerialization.data(withJSONObject: ["type": "toast", "message": "Synced to Mac clipboard (\(clip.count) chars)"]),
+                   let s = String(data: d, encoding: .utf8) {
+                    session.sendText(s)
+                }
+            }
+        case "config":
+            var cfg = capture.getConfig()
+            if let d = msg["displayIndex"] as? Int { cfg.displayIndex = d }
+            if let w = msg["width"] as? Int { cfg.width = w }
+            if let h = msg["height"] as? Int { cfg.height = h }
+            if let f = msg["fps"] as? Int { cfg.fps = f }
+            if let b = msg["bitrateMbps"] as? Double { cfg.bitrateMbps = b }
+            if let c = msg["codec"] as? String { cfg.codec = c.lowercased() }
+            if let st = msg["sharpText"] as? Bool { cfg.sharpText = st }
+            if let a = msg["audioEnabled"] as? Bool {
+                cfg.audioEnabled = a
+                session.wantsAudio = a
+            }
+            capture.start(config: cfg)
+            broadcastStatus()
+        case "virtual_display":
+            let action = ((msg["action"] as? String) ?? "toggle").lowercased()
+            let (ok, detail) = handleVirtualDisplayAction(action)
+            if let d = try? JSONSerialization.data(withJSONObject: ["type": "toast", "message": ok ? detail : "Virtual display error: \(detail)"]),
+               let s = String(data: d, encoding: .utf8) {
+                session.sendText(s)
+            }
+            broadcastStatus()
+        case "display_preset":
+            let preset = (msg["preset"] as? String) ?? "desk"
+            let (ok, detail) = input.applyDisplayPreset(preset)
+            if ok { capture.start() }
+            if let d = try? JSONSerialization.data(withJSONObject: ["type": "toast", "message": ok ? detail : "Display preset error: \(detail)"]),
+               let s = String(data: d, encoding: .utf8) {
+                session.sendText(s)
+            }
+            broadcastStatus()
+        case "privacy_curtain":
+            let on = (msg["enabled"] as? Bool) ?? !input.privacyCurtainActive
+            input.setPrivacyCurtain(on)
+            broadcastStatus()
+        case "keep_awake":
+            let on = (msg["enabled"] as? Bool) ?? !input.keepAwakeActive
+            input.setKeepAwake(on)
+            broadcastStatus()
+        case "wake":
+            input.wakeDisplay()
+            capture.requestKeyframe()
+        case "request_keyframe":
+            capture.requestKeyframe()
+        default:
+            break
+        }
+    }
+
+    private func handleVirtualDisplayAction(_ action: String) -> (Bool, String) {
+        let low = action.lowercased()
+        let shouldDisable = (low == "off" || low == "disable") || (low == "toggle" && input.virtualDisplay.isActive)
+        if shouldDisable {
+            let (ok, msg) = input.virtualDisplay.disable()
+            capture.selectDisplay(byID: nil)
+            queue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                self?.broadcastStatus()
+            }
+            return (ok, msg)
+        } else {
+            let profile = VirtualDisplayManager.normalizeProfile(low)
+            let (ok, did, msg) = input.virtualDisplay.enable(profile: profile)
+            if ok && did != 0 {
+                // Allow WindowServer + ScreenCaptureKit ~450ms to register the new virtual display before switching stream
+                queue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                    self?.capture.selectDisplay(byID: did)
+                    self?.broadcastStatus()
+                }
+            }
+            return (ok, msg)
+        }
+    }
+
+    private func buildStatusDict() -> [String: Any] {
+        let displays = capture.listDisplays().map { d -> [String: Any] in
+            ["index": d.index, "id": d.id, "name": d.name, "width": d.width, "height": d.height, "isMain": d.isMain]
+        }
+        let cfg = capture.getConfig()
+        clientsLock.lock()
+        let activeClients = wsClients.count
+        clientsLock.unlock()
+        return [
+            "type": "status",
+            "ok": true,
+            "service": "BookCast",
+            "version": BookCastConfigStore.version,
+            "hostname": BookCastConfigStore.shared.resolvedHostName(),
+            "uptimeSeconds": Int(Date().timeIntervalSince(startedAt)),
+            "screenRecordingGranted": CGPreflightScreenCaptureAccess(),
+            "accessibilityGranted": AXIsProcessTrusted(),
+            "activeClients": activeClients,
+            "captureActive": capture.isCaptureRunning(),
+            "privacyCurtain": input.privacyCurtainActive,
+            "keepAwake": input.keepAwakeActive,
+            "activePreset": input.activePreset,
+            "virtualDisplayActive": input.virtualDisplay.isActive,
+            "virtualDisplayProfile": input.virtualDisplay.activeProfile,
+            "virtualDisplayID": input.virtualDisplay.displayID,
+            "displays": displays,
+            "config": [
+                "displayIndex": cfg.displayIndex,
+                "width": cfg.width,
+                "height": cfg.height,
+                "fps": cfg.fps,
+                "bitrateMbps": cfg.bitrateMbps,
+                "audioEnabled": cfg.audioEnabled,
+                "codec": capture.getActiveCodec(),
+                "sharpText": cfg.sharpText,
+            ],
+        ]
+    }
+
+    private func sendStatusMessage(to session: ClientSession) {
+        if let d = try? JSONSerialization.data(withJSONObject: buildStatusDict()),
+           let s = String(data: d, encoding: .utf8) {
+            session.sendText(s)
+        }
+    }
+
+    private func broadcastStatus() {
+        let wsText: String? = (try? JSONSerialization.data(withJSONObject: buildStatusDict())).flatMap { String(data: $0, encoding: .utf8) }
+        clientsLock.lock()
+        let wsList = Array(wsClients.values)
+        let sseList = Array(sseClients.values)
+        clientsLock.unlock()
+
+        if let s = wsText {
+            for c in wsList { c.sendText(s) }
+        }
+        if !sseList.isEmpty {
+            let sseFrame = "event: status\ndata: \(agentServer.buildSseStatusJSON())\n\n"
+            for c in sseList { c.sendSSEChunk(sseFrame) }
+        }
+    }
+
+    private func sendSSEKeepalives() {
+        clientsLock.lock()
+        let sseList = Array(sseClients.values)
+        clientsLock.unlock()
+        guard !sseList.isEmpty else { return }
+        for c in sseList {
+            c.sendSSEChunk(": keepalive\n\n")
+        }
+    }
+
+    private func broadcastVideo(_ packet: Data) {
+        let isKey = packet.count > 1 && packet[1] == 1
+        clientsLock.lock()
+        let clients = Array(wsClients.values)
+        clientsLock.unlock()
+        for c in clients { c.sendVideoFrame(packet, isKeyframe: isKey) }
+    }
+
+    private func broadcastAudio(_ packet: Data) {
+        clientsLock.lock()
+        let clients = Array(wsClients.values)
+        clientsLock.unlock()
+        for c in clients { c.sendAudioFrame(packet) }
+    }
+}

@@ -1,0 +1,36 @@
+---
+name: bookcast
+description: Control native Apple Silicon macOS remote desktop streaming (ScreenCaptureKit + VideoToolbox H.264/HEVC 120fps), CGVirtualDisplay (20:9 mobile / 16:9 HiDPI), displayplacer presets, NSWindow Privacy Curtain, caffeinate wake/keep-awake, clipboard, and opt-in input via embedded MCP (:18790/mcp), REST/SSE, or zero-dependency Python MCP.
+---
+
+# BookCast — Portable AI Agent Skill
+
+Use this skill whenever the user wants to inspect, prepare, optimize, or control a macOS BookCast remote desktop server, toggle a headless/clamshell virtual display, engage the Privacy Curtain, adjust VideoToolbox H.264/HEVC capture settings, sync clipboard text, or diagnose remote streaming quality.
+
+## Preferred Control Ladder
+
+1. **Embedded Streamable HTTP MCP (Fastest · Zero Dependencies):**
+   - Connect directly to `http://127.0.0.1:18790/mcp` whenever `BookCast.app` is running on macOS.
+   - Or connect via universal stdio MCP: `python3 mcp/bookcast_mcp.py` (automatically proxies live `:18790/mcp` and falls back cleanly to local `~/.config/bookcast/config.json` & diagnostics when offline).
+   - Call `bookcast_status` (or read `bookcast://status`) first whenever state is unknown.
+2. **Local REST API v1 & Real-Time SSE (Non-MCP Agents):**
+   - Inspect schema at `GET http://127.0.0.1:18790/openapi.json` and manifest at `GET http://127.0.0.1:18790/.well-known/agent.json`.
+   - Read live state via `GET http://127.0.0.1:18790/api/v1/status`, subscribe via `GET http://127.0.0.1:18790/api/v1/events`, or invoke any tool via `POST http://127.0.0.1:18790/api/v1/tool/<tool_name>`.
+
+## High-Signal Tool Selection
+
+- **Full state snapshot (read-only):** `bookcast_status`
+- **Permission, codec & Tailscale audit (read-only):** `bookcast_diagnostics`
+- **Prepare mobile / clamshell display:** `bookcast_virtual_display(action="enable", profile="phone")` (20:9 HiDPI `2992x1344@120Hz`) or `profile="16:9"` (`3840x2160@120Hz`)
+- **Switch physical monitor layout:** `bookcast_display_preset(action="apply", preset="phone" | "desk")` (or `action="list"` / `action="save"`)
+- **Tune VideoToolbox stream quality:** `bookcast_stream(action="set_encoder", codec="hevc", fps=120, bitrate_mbps=24, sharp_text_2x=true, audio_enabled=false)`
+- **Black out physical monitors privately:** `bookcast_privacy_curtain(action="enable")` (excluded from `ScreenCaptureKit` via `sharingType = .none`)
+- **Wake Mac / prevent sleep:** `bookcast_awake(action="wake" | "keep_awake_on" | "keep_awake_off")`
+- **Clipboard sync:** `bookcast_clipboard(action="get" | "set", text="...")`
+- **Read/update persistent defaults:** `bookcast_config(action="get" | "set", ...)`
+
+## Safety Guardrails
+
+- **Never inject synthetic input (`bookcast_input`) unless the user explicitly requested it.** `bookcast_input` is disabled by default (`agent_allow_input: false`) and always requires `confirm: true`. Do not silently flip `agent_allow_input` to `true` without explicit user approval.
+- **No Secrets Leakage:** Never echo or commit `~/.config/bookcast/token` or `agent_remote_token`. `bookcast://config` and `bookcast_config(action="get")` automatically redact all token/secret keys.
+- **Self-Recovery:** If `bookcast_status` reports `permissions.screen_recording == false` or `permissions.accessibility == false`, run `bookcast_diagnostics` and surface the exact macOS System Settings path to the user.

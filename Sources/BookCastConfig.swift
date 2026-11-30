@@ -1,0 +1,309 @@
+import Foundation
+import Security
+
+/// Thread-safe configuration, token resolution, and AI agent safety guardrails for BookCast.
+/// Reads and writes `~/.config/bookcast/config.json` (overridable via `BOOKCAST_CONFIG`).
+final class BookCastConfigStore: @unchecked Sendable {
+    static let shared = BookCastConfigStore()
+    static let version = "1.2.0"
+
+    private let lock = NSLock()
+    private var cached: [String: Any] = [:]
+    private var loaded = false
+
+    var configURL: URL {
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_CONFIG"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            return URL(fileURLWithPath: (env as NSString).expandingTildeInPath)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/bookcast/config.json")
+    }
+
+    static var defaultBundleID: String {
+        if let bid = Bundle.main.bundleIdentifier, !bid.isEmpty {
+            return bid
+        }
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_BUNDLE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            return env
+        }
+        let cfg = shared.loadRaw()
+        if let bid = cfg["bundle_id"] as? String, !bid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return bid.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return "dev.bookcast.app"
+    }
+
+    static var defaults: [String: Any] {
+        [
+            "host_name": "",
+            "bundle_id": "dev.bookcast.app",
+            "port": 18790,
+            "default_codec": "h264",
+            "default_width": 1600,
+            "default_height": 900,
+            "default_fps": 60,
+            "default_bitrate_mbps": 10.0,
+            "default_sharp_text": false,
+            "default_audio_enabled": false,
+            "default_virtual_display_profile": "phone",
+            "displayplacer_path": "",
+            "display_presets": [
+                "phone": [
+                    "description": "Mobile-friendly HiDPI 1080p @ 120Hz preset",
+                    "args": [] as [String],
+                ],
+                "desk": [
+                    "description": "Native desktop monitor layout preset",
+                    "args": [] as [String],
+                ],
+            ],
+            "agent_mcp_enabled": true,
+            "agent_allow_input": false,
+            "agent_remote_token": "",
+        ]
+    }
+
+    func loadRaw(forceReload: Bool = false) -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        if loaded && !forceReload {
+            return cached
+        }
+        var merged = Self.defaults
+        let url = configURL
+        if let data = try? Data(contentsOf: url),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            for (k, v) in obj {
+                merged[k] = v
+            }
+        }
+        cached = merged
+        loaded = true
+        return merged
+    }
+
+    @discardableResult
+    func update(_ mutate: (inout [String: Any]) -> Void) -> [String: Any] {
+        lock.lock()
+        var current = loaded ? cached : Self.defaults
+        if !loaded {
+            if let data = try? Data(contentsOf: configURL),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                for (k, v) in obj {
+                    current[k] = v
+                }
+            }
+        }
+        mutate(&current)
+        cached = current
+        loaded = true
+        let url = configURL
+        lock.unlock()
+
+        saveToDisk(current, at: url)
+        return current
+    }
+
+    private func saveToDisk(_ dict: [String: Any], at url: URL) {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
+            return
+        }
+        var out = data
+        out.append(0x0A)
+        try? out.write(to: url, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    func sanitizedConfig() -> [String: Any] {
+        let raw = loadRaw(forceReload: true)
+        return Self.redactSecrets(raw)
+    }
+
+    static func redactSecrets(_ obj: [String: Any]) -> [String: Any] {
+        var out: [String: Any] = [:]
+        for (k, v) in obj {
+            let lower = k.lowercased()
+            if lower.contains("token") || lower.contains("secret") || lower.contains("password") || lower.contains("api_key") {
+                if let s = v as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    out[k] = "***REDACTED***"
+                } else {
+                    out[k] = ""
+                }
+            } else if let nested = v as? [String: Any] {
+                out[k] = redactSecrets(nested)
+            } else {
+                out[k] = v
+            }
+        }
+        return out
+    }
+
+    // MARK: - Typed Accessors
+
+    func resolvedHostName() -> String {
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_HOST_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            return env
+        }
+        let cfg = loadRaw()
+        if let custom = (cfg["host_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        if let local = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines), !local.isEmpty {
+            return local
+        }
+        return "Mac"
+    }
+
+    func resolvedPort() -> UInt16 {
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let p = UInt16(env), p > 0 {
+            return p
+        }
+        let cfg = loadRaw()
+        if let p = cfg["port"] as? Int, p > 0, p <= 65535 {
+            return UInt16(p)
+        }
+        if let p = cfg["port"] as? Double, p > 0, p <= 65535 {
+            return UInt16(Int(p.rounded()))
+        }
+        return 18790
+    }
+
+    func isAgentMcpEnabled() -> Bool {
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_AGENT_MCP_ENABLED"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !env.isEmpty {
+            return env == "1" || env == "true" || env == "yes" || env == "on"
+        }
+        let cfg = loadRaw(forceReload: true)
+        return (cfg["agent_mcp_enabled"] as? Bool) ?? true
+    }
+
+    func isAgentInputAllowed() -> Bool {
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_AGENT_ALLOW_INPUT"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !env.isEmpty {
+            return env == "1" || env == "true" || env == "yes" || env == "on"
+        }
+        let cfg = loadRaw(forceReload: true)
+        return (cfg["agent_allow_input"] as? Bool) ?? false
+    }
+
+    func agentRemoteToken() -> String {
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_AGENT_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            return env
+        }
+        let cfg = loadRaw(forceReload: true)
+        return (cfg["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    func displayplacerPath() -> String {
+        if let env = ProcessInfo.processInfo.environment["DISPLAYPLACER_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty, FileManager.default.isExecutableFile(atPath: env) {
+            return env
+        }
+        let cfg = loadRaw()
+        if let configured = (cfg["displayplacer_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !configured.isEmpty {
+            let expanded = (configured as NSString).expandingTildeInPath
+            if FileManager.default.isExecutableFile(atPath: expanded) {
+                return expanded
+            }
+        }
+        let candidates = [
+            "/opt/homebrew/bin/displayplacer",
+            "/usr/local/bin/displayplacer",
+            "/usr/bin/displayplacer",
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        return ""
+    }
+
+    func displayPresets() -> [String: [String: Any]] {
+        let cfg = loadRaw(forceReload: true)
+        return (cfg["display_presets"] as? [String: [String: Any]]) ?? [:]
+    }
+
+    func defaultStreamConfig() -> StreamConfig {
+        let cfg = loadRaw()
+        var sc = StreamConfig()
+        if let c = (cfg["default_codec"] as? String)?.lowercased(), c == "h264" || c == "hevc" {
+            sc.codec = c
+        }
+        if let w = Self.intVal(cfg["default_width"]) {
+            sc.width = max(0, min(3840, w))
+        }
+        if let h = Self.intVal(cfg["default_height"]) {
+            sc.height = max(0, min(2160, h))
+        }
+        if let fps = Self.intVal(cfg["default_fps"]) {
+            sc.fps = max(15, min(120, fps))
+        }
+        if let br = Self.doubleVal(cfg["default_bitrate_mbps"]) {
+            sc.bitrateMbps = max(1.5, min(50.0, br))
+        }
+        if let st = cfg["default_sharp_text"] as? Bool {
+            sc.sharpText = st
+        }
+        if let au = cfg["default_audio_enabled"] as? Bool {
+            sc.audioEnabled = au
+        }
+        return sc
+    }
+
+    // MARK: - Token Resolution
+
+    struct ResolvedToken {
+        let value: String
+        let source: String
+    }
+
+    func loadOrCreateAuthToken() -> ResolvedToken {
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            return ResolvedToken(value: env, source: "env:BOOKCAST_TOKEN")
+        }
+
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let primaryURL = home.appendingPathComponent(".config/bookcast/token")
+        if let s = try? String(contentsOf: primaryURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+            return ResolvedToken(value: s, source: "~/.config/bookcast/token")
+        }
+
+        // Backward-compatible fallback for existing installations sharing a mesh token
+        let fallbackURL = home.appendingPathComponent(".config/antigravity-mesh/token")
+        if let s = try? String(contentsOf: fallbackURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+            return ResolvedToken(value: s, source: "~/.config/antigravity-mesh/token")
+        }
+
+        // First-run zero-friction secure token generation (32 random bytes -> 64 hex chars, 0600)
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let generated: String
+        if status == errSecSuccess {
+            generated = bytes.map { String(format: "%02x", $0) }.joined()
+        } else {
+            generated = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+        }
+        try? fm.createDirectory(at: primaryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? (generated + "\n").write(to: primaryURL, atomically: true, encoding: .utf8)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: primaryURL.path)
+        fputs("[BookCast] Generated new 256-bit auth token at ~/.config/bookcast/token (chmod 600)\n", stderr)
+        return ResolvedToken(value: generated, source: "~/.config/bookcast/token (auto-generated)")
+    }
+
+    static func intVal(_ any: Any?) -> Int? {
+        if let i = any as? Int { return i }
+        if let d = any as? Double { return Int(d.rounded()) }
+        if let s = any as? String, let i = Int(s.trimmingCharacters(in: .whitespaces)) { return i }
+        return nil
+    }
+
+    static func doubleVal(_ any: Any?) -> Double? {
+        if let d = any as? Double { return d }
+        if let i = any as? Int { return Double(i) }
+        if let s = any as? String, let d = Double(s.trimmingCharacters(in: .whitespaces)) { return d }
+        return nil
+    }
+}

@@ -1,0 +1,10 @@
+.DS_Store
+.build/
+*.xcodeproj
+DerivedData/
+__pycache__/
+*.pyc
+.pytest_cache/
+config/config.json
+token
+*.log

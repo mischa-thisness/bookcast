@@ -1,0 +1,27 @@
+{
+  "host_name": "studio-mac",
+  "bundle_id": "dev.bookcast.app",
+  "port": 18790,
+  "default_codec": "h264",
+  "default_width": 1600,
+  "default_height": 900,
+  "default_fps": 60,
+  "default_bitrate_mbps": 10.0,
+  "default_sharp_text": false,
+  "default_audio_enabled": false,
+  "default_virtual_display_profile": "phone",
+  "displayplacer_path": "",
+  "display_presets": {
+    "phone": {
+      "description": "Mobile-friendly HiDPI 1080p @ 120Hz preset (fill in your persistent screen IDs from `displayplacer list`)",
+      "args": []
+    },
+    "desk": {
+      "description": "Native desktop monitor layout preset (fill in your persistent screen IDs from `displayplacer list`)",
+      "args": []
+    }
+  },
+  "agent_mcp_enabled": true,
+  "agent_allow_input": false,
+  "agent_remote_token": ""
+}
