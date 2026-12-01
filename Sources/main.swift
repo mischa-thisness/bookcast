@@ -43,23 +43,36 @@ if cliArgs.contains("--help") || cliArgs.contains("-h") {
     Usage:
       BookCast                           Start HTTP/WebSocket + Embedded MCP server on 127.0.0.1:\(BookCastConfigStore.shared.resolvedPort())
       BookCast --mcp-config [client]     Print MCP client config JSON (http|stdio|claude|cursor|antigravity|codex|vscode)
+                                         Add --show-token to embed the real Bearer token instead of a placeholder
       BookCast --version                 Print version and exit
       BookCast --help                    Show this help message
 
     Environment Variables:
       BOOKCAST_PORT                      Listener port (default: 18790)
-      BOOKCAST_TOKEN                     PWA/WebSocket auth token (fallback: ~/.config/bookcast/token)
+      BOOKCAST_TOKEN                     PWA/WebSocket auth token, also the agent API Bearer token (fallback: ~/.config/bookcast/token)
       BOOKCAST_HOST_NAME                 Display hostname override (default: config host_name or macOS localizedName)
       BOOKCAST_CONFIG                    Path to config.json (default: ~/.config/bookcast/config.json)
       BOOKCAST_RESOURCES                 Path to PWA Resources directory
-      BOOKCAST_AGENT_TOKEN               Optional remote Bearer token for proxied/remote MCP calls
+      BOOKCAST_AGENT_TOKEN               Optional separate Bearer token for MCP and /api/v1/* (replaces BOOKCAST_TOKEN there)
     """)
     exit(0)
 }
 if let idx = cliArgs.firstIndex(of: "--mcp-config") {
-    let client = (idx + 1 < cliArgs.count) ? cliArgs[idx + 1] : "http"
+    var client = "http"
+    if idx + 1 < cliArgs.count, !cliArgs[idx + 1].hasPrefix("-") {
+        client = cliArgs[idx + 1]
+    }
     let p = BookCastConfigStore.shared.resolvedPort()
-    print(BookCastAgentServer.formatMcpClientConfig(client: client, port: p))
+    // The agent API requires a Bearer token on every request. The credential is only written to
+    // stdout when explicitly requested, so it does not end up in logs or shared terminals by accident.
+    var bearer: String? = nil
+    if cliArgs.contains("--show-token") {
+        let agentToken = BookCastConfigStore.shared.agentRemoteToken()
+        bearer = agentToken.isEmpty ? BookCastConfigStore.shared.loadOrCreateAuthToken().value : agentToken
+    } else {
+        fputs("[BookCast] Replace the placeholder with your token (or re-run with --show-token). Token file: ~/.config/bookcast/token\n", stderr)
+    }
+    print(BookCastAgentServer.formatMcpClientConfig(client: client, port: p, token: bearer))
     exit(0)
 }
 

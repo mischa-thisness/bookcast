@@ -72,64 +72,48 @@ final class BookCastAgentServer: @unchecked Sendable {
         return false
     }
 
-    static func isDirectLoopback(remoteHost: String, headers: [String: String]) -> Bool {
-        let h = remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isLoopAddr = (h == "127.0.0.1" || h == "::1" || h == "::ffff:127.0.0.1" || h == "localhost")
-        guard isLoopAddr else { return false }
-        // If proxied by Tailscale Serve or any reverse proxy over loopback, treat as remote!
-        let proxyHeaders = ["x-forwarded-for", "forwarded", "x-real-ip", "tailscale-user-login", "x-forwarded-host"]
-        for k in proxyHeaders {
-            if let v = headers[k], !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return false
-            }
-        }
-        return true
-    }
+    /// Placeholder printed by `--mcp-config` when the real credential is not requested.
+    static let tokenPlaceholder = "<contents of ~/.config/bookcast/token>"
 
+    /// Every agent route (MCP, REST v1, SSE, OpenAPI, manifest) requires a bearer credential,
+    /// including direct loopback callers: 127.0.0.1 is shared by every local user and process,
+    /// so the peer address is never treated as proof of identity.
+    /// Accepted credential: `agent_remote_token` / `BOOKCAST_AGENT_TOKEN` when configured,
+    /// otherwise the server token (`BOOKCAST_TOKEN` or `~/.config/bookcast/token`, mode 0600).
     func authorizeAgentRequest(remoteHost: String, headers: [String: String]) -> (allowed: Bool, status: Int, error: String, hint: String) {
         if Self.isBrowserOriginPresent(headers) {
             return (false, 403, "browser_origin_forbidden", "Browser Origin headers are rejected on MCP and /api/v1/* endpoints to prevent CSRF and DNS-rebinding.")
         }
 
-        let directLoop = Self.isDirectLoopback(remoteHost: remoteHost, headers: headers)
         let configuredRemoteToken = BookCastConfigStore.shared.agentRemoteToken()
+        let expected = configuredRemoteToken.isEmpty ? serverAuthToken : configuredRemoteToken
 
-        // Extract optional Authorization: Bearer <token>
         var suppliedBearer = ""
         if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
             suppliedBearer = String(auth.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // If caller explicitly supplied a Bearer token, always validate in constant time
-        if !suppliedBearer.isEmpty {
-            if !configuredRemoteToken.isEmpty {
-                if Self.constantTimeEquals(suppliedBearer, configuredRemoteToken) {
-                    return (true, 200, "", "")
-                }
-                return (false, 401, "invalid_bearer_token", "Authorization Bearer token does not match configured agent_remote_token.")
-            }
-            if Self.constantTimeEquals(suppliedBearer, serverAuthToken) {
-                return (true, 200, "", "")
-            }
+        guard !suppliedBearer.isEmpty else {
+            return (
+                false,
+                401,
+                "bearer_token_required",
+                "Every request needs Authorization: Bearer <token>, including local ones. Use agent_remote_token (or BOOKCAST_AGENT_TOKEN) when configured, otherwise the contents of ~/.config/bookcast/token."
+            )
+        }
+
+        // Constant-time comparison (also false when either side is empty)
+        guard Self.constantTimeEquals(suppliedBearer, expected) else {
             return (false, 401, "invalid_bearer_token", "Authorization Bearer token is invalid.")
         }
-
-        // Direct loopback without browser Origin is allowed out of the box for local MCP clients
-        if directLoop {
-            return (true, 200, "", "")
-        }
-
-        return (
-            false,
-            401,
-            "remote_auth_required",
-            "Remote or reverse-proxied requests require Authorization: Bearer <token> matching agent_remote_token (or BOOKCAST_TOKEN)."
-        )
+        return (true, 200, "", "")
     }
 
-    static func formatMcpClientConfig(client: String = "http", port: UInt16 = 18790) -> String {
+    /// Prints a ready-to-paste MCP client snippet. `token` nil emits a placeholder instead of the credential.
+    static func formatMcpClientConfig(client: String = "http", port: UInt16 = 18790, token: String? = nil) -> String {
         let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let url = "http://127.0.0.1:\(port)/mcp"
+        let authHeaders: [String: String] = ["Authorization": "Bearer \(token ?? tokenPlaceholder)"]
         let obj: [String: Any]
         switch c {
         case "vscode":
@@ -138,10 +122,12 @@ final class BookCastAgentServer: @unchecked Sendable {
                     "bookcast": [
                         "type": "http",
                         "url": url,
+                        "headers": authHeaders,
                     ]
                 ]
             ]
         case "stdio", "claude", "python":
+            // The stdio proxy reads the credential itself (env or ~/.config/bookcast/token)
             obj = [
                 "mcpServers": [
                     "bookcast": [
@@ -155,6 +141,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "mcpServers": [
                     "bookcast": [
                         "url": url,
+                        "headers": authHeaders,
                     ]
                 ]
             ]
@@ -173,7 +160,8 @@ final class BookCastAgentServer: @unchecked Sendable {
     ) -> (status: Int, contentType: String, body: Data, extraHeaders: [String: String]) {
         let auth = authorizeAgentRequest(remoteHost: remoteHost, headers: headers)
         if !auth.allowed {
-            return jsonResp(auth.status, ["ok": false, "error": auth.error, "hint": auth.hint])
+            let challenge: [String: String] = auth.status == 401 ? ["WWW-Authenticate": "Bearer realm=\"bookcast\""] : [:]
+            return jsonResp(auth.status, ["ok": false, "error": auth.error, "hint": auth.hint], extra: challenge)
         }
 
         if routeKey == ".well-known/agent.json" {
@@ -918,6 +906,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "agent_mcp_enabled": BookCastConfigStore.shared.isAgentMcpEnabled(),
                 "agent_allow_input": BookCastConfigStore.shared.isAgentInputAllowed(),
                 "remote_token_configured": !BookCastConfigStore.shared.agentRemoteToken().isEmpty,
+                "bearer_required": true,
                 "loopback_only_default": true,
                 "browser_origin_blocked": true,
             ],
@@ -1102,6 +1091,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
             ],
             "safety": [
+                "bearer_required": true,
                 "loopback_only_default": true,
                 "browser_origin_blocked": true,
                 "cache_control": "no-store",
@@ -1120,6 +1110,12 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "description": "Zero-cloud local HTTP REST v1, Server-Sent Events (SSE), and Streamable HTTP MCP API for native macOS ScreenCaptureKit + VideoToolbox remote desktop streaming.",
             ],
             "servers": [["url": "http://127.0.0.1:\(port)"]],
+            "components": [
+                "securitySchemes": [
+                    "bearerAuth": ["type": "http", "scheme": "bearer"]
+                ]
+            ],
+            "security": [["bearerAuth": [] as [String]]],
             "paths": [
                 "/mcp": [
                     "post": ["summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint"],

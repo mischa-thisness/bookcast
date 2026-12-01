@@ -53,7 +53,8 @@
     showToast._t = setTimeout(() => toastEl.classList.remove("show"), 2600);
   }
 
-  // Fetch dynamic host label from public /health endpoint (no secrets exposed)
+  // Optional host label from the public /health endpoint. Current servers no longer expose the
+  // host name before sign-in (it arrives with the authenticated status message instead).
   async function loadHostLabel() {
     try {
       const r = await fetch("/health", { cache: "no-store" });

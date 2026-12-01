@@ -4,8 +4,10 @@ bookcast_mcp.py — Universal Zero-Dependency MCP Server (Stdio + Streamable HTT
 
 Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, and Linux:
   1. Fast Path (Live BookCast.app): Proxies MCP JSON-RPC 2.0 directly to the embedded Streamable HTTP
-     MCP server inside BookCast.app at http://127.0.0.1:18790/mcp (override via BOOKCAST_URL and
-     optional BOOKCAST_AGENT_TOKEN / BOOKCAST_TOKEN for remote Tailscale hosts).
+     MCP server inside BookCast.app at http://127.0.0.1:18790/mcp. Every request carries
+     Authorization: Bearer <token>: BOOKCAST_AGENT_TOKEN / BOOKCAST_TOKEN when set, otherwise (local
+     app only) agent_remote_token or ~/.config/bookcast/token. For a remote host set BOOKCAST_URL
+     together with BOOKCAST_AGENT_TOKEN; the on-disk token is never sent to a BOOKCAST_URL host.
   2. Standalone Fallback (Headless / App Closed / Cross-Platform): Reads and writes
      ~/.config/bookcast/config.json (override via BOOKCAST_CONFIG), probes live BookCast health,
      displayplacer, and Tailscale Serve status, supports native macOS clipboard/awake/displayplacer
@@ -166,15 +168,61 @@ def is_agent_input_allowed(cfg: Optional[Dict[str, Any]] = None) -> bool:
     return bool(c.get("agent_allow_input", False))
 
 
-def configured_agent_token(cfg: Optional[Dict[str, Any]] = None) -> str:
+TOKEN_PLACEHOLDER = "<contents of ~/.config/bookcast/token>"
+
+
+def token_file_candidates() -> List[Path]:
+    """Token files written by BookCast.app, in the order the app itself reads them."""
+    return [
+        Path.home() / ".config" / "bookcast" / "token",
+        Path.home() / ".config" / "antigravity-mesh" / "token",
+    ]
+
+
+def read_token_file() -> str:
+    for candidate in token_file_candidates():
+        try:
+            value = candidate.read_text(encoding="utf-8").strip()
+        except Exception:
+            continue
+        if value:
+            return value
+    return ""
+
+
+def configured_agent_token(cfg: Optional[Dict[str, Any]] = None, allow_token_file: bool = True) -> str:
+    """Bearer credential for the agent API, resolved like BookCast.app does:
+    BOOKCAST_AGENT_TOKEN -> agent_remote_token -> BOOKCAST_TOKEN -> ~/.config/bookcast/token."""
     env = os.environ.get("BOOKCAST_AGENT_TOKEN", "").strip()
     if env:
         return env
     c = cfg if cfg is not None else load_config()
-    val = str(c.get("agent_remote_token", "")).strip()
+    val = str(c.get("agent_remote_token", "") or "").strip()
     if val:
         return val
-    return os.environ.get("BOOKCAST_TOKEN", "").strip()
+    env_token = os.environ.get("BOOKCAST_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    return read_token_file() if allow_token_file else ""
+
+
+def load_or_create_auth_token() -> str:
+    """Return the agent bearer credential, generating ~/.config/bookcast/token (0600) on first run
+    so the --http server never starts without one. Mirrors loadOrCreateAuthToken() in Swift."""
+    existing = configured_agent_token()
+    if existing:
+        return existing
+    target = token_file_candidates()[0]
+    generated = os.urandom(32).hex()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return read_token_file()
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(generated + "\n")
+    sys.stderr.write("[bookcast-mcp] Generated new 256-bit auth token at ~/.config/bookcast/token (chmod 600)\n")
+    return generated
 
 
 def constant_time_equals(a: str, b: str) -> bool:
@@ -234,6 +282,10 @@ def proxy_to_live_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
         return None
     base_url = live_base_url()
     token = os.environ.get("BOOKCAST_AGENT_TOKEN", "").strip() or os.environ.get("BOOKCAST_TOKEN", "").strip()
+    if not token and not os.environ.get("BOOKCAST_URL", "").strip():
+        # Local BookCast.app requires a bearer on loopback too. The on-disk credentials are only
+        # ever sent to the default loopback endpoint, never to a host named by BOOKCAST_URL.
+        token = configured_agent_token()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -701,7 +753,8 @@ def build_standalone_status() -> Dict[str, Any]:
         "agent_safety": {
             "agent_mcp_enabled": is_agent_mcp_enabled(cfg),
             "agent_allow_input": is_agent_input_allowed(cfg),
-            "remote_token_configured": bool(configured_agent_token(cfg)),
+            "remote_token_configured": bool(configured_agent_token(cfg, allow_token_file=False)),
+            "bearer_required": True,
             "loopback_only_default": True,
             "browser_origin_blocked": True,
         },
@@ -788,6 +841,7 @@ def build_agent_manifest(port: int) -> Dict[str, Any]:
             "events_sse": f"http://127.0.0.1:{port}/api/v1/events",
         },
         "safety": {
+            "bearer_required": True,
             "loopback_only_default": True,
             "browser_origin_blocked": True,
             "cache_control": "no-store",
@@ -806,6 +860,8 @@ def build_openapi_schema(port: int) -> Dict[str, Any]:
             "description": "Zero-cloud local HTTP REST v1, Server-Sent Events (SSE), and Streamable HTTP MCP API for BookCast.",
         },
         "servers": [{"url": f"http://127.0.0.1:{port}"}],
+        "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}},
+        "security": [{"bearerAuth": []}],
         "paths": {
             "/mcp": {
                 "post": {"summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint"},
@@ -1187,33 +1243,33 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                 self.wfile.write(body)
 
         def _authorize(self) -> Optional[Tuple[int, Dict[str, Any]]]:
+            # Every agent route needs a bearer credential, including direct loopback callers:
+            # 127.0.0.1 is shared by every local user and process, so the peer address is never
+            # treated as proof of identity.
             if self.headers.get("Origin"):
                 return 403, {
                     "ok": False,
                     "error": "browser_origin_forbidden",
                     "hint": "Browser Origin headers are rejected to prevent CSRF and DNS-rebinding.",
                 }
-            remote_ip = (self.client_address[0] or "").lower()
-            proxied = any(self.headers.get(h) for h in ("X-Forwarded-For", "Forwarded", "X-Real-IP", "Tailscale-User-Login", "X-Forwarded-Host"))
-            direct_loop = remote_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and not proxied
 
             auth_hdr = (self.headers.get("Authorization") or "").strip()
             supplied = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+            if not supplied:
+                return 401, {
+                    "ok": False,
+                    "error": "bearer_token_required",
+                    "hint": "Every request needs Authorization: Bearer <token>, including local ones. Use agent_remote_token (or BOOKCAST_AGENT_TOKEN) when configured, otherwise the contents of ~/.config/bookcast/token.",
+                }
+
             expected = configured_agent_token()
-
-            if supplied:
-                if expected and constant_time_equals(supplied, expected):
-                    return None
-                return 401, {"ok": False, "error": "invalid_bearer_token"}
-
-            if direct_loop:
+            if expected and constant_time_equals(supplied, expected):
                 return None
+            return 401, {"ok": False, "error": "invalid_bearer_token", "hint": "Authorization Bearer token is invalid."}
 
-            return 401, {
-                "ok": False,
-                "error": "remote_auth_required",
-                "hint": "Set agent_remote_token in ~/.config/bookcast/config.json and pass Authorization: Bearer <token>.",
-            }
+        def _send_auth_error(self, err: Tuple[int, Dict[str, Any]]) -> None:
+            extra = {"WWW-Authenticate": 'Bearer realm="bookcast"'} if err[0] == 401 else None
+            self._send_json(err[0], err[1], extra=extra)
 
         def _read_body(self) -> bytes:
             try:
@@ -1230,7 +1286,7 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
         def do_DELETE(self) -> None:
             err = self._authorize()
             if err:
-                self._send_json(err[0], err[1])
+                self._send_auth_error(err)
                 return
             path = urllib.parse.urlsplit(self.path).path
             if path == "/mcp":
@@ -1241,12 +1297,13 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
         def do_GET(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
             if path == "/health":
-                self._send_json(200, {"ok": True, "service": "BookCast", "version": SERVER_VERSION, "hostname": resolved_host_name()})
+                # Only unauthenticated route: liveness, no host name
+                self._send_json(200, {"ok": True, "service": "BookCast", "version": SERVER_VERSION})
                 return
 
             err = self._authorize()
             if err:
-                self._send_json(err[0], err[1])
+                self._send_auth_error(err)
                 return
 
             if path == "/.well-known/agent.json":
@@ -1313,7 +1370,7 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
         def do_POST(self) -> None:
             err = self._authorize()
             if err:
-                self._send_json(err[0], err[1])
+                self._send_auth_error(err)
                 return
 
             if not is_agent_mcp_enabled():
@@ -1376,6 +1433,11 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
 
 def serve_http(host: str, port: int) -> int:
     sid = "bookcast-py-" + uuid.uuid4().hex[:12]
+    # Fail closed: make sure a bearer credential exists before the first request is served
+    try:
+        load_or_create_auth_token()
+    except OSError as e:
+        sys.stderr.write(f"[bookcast-mcp] Cannot create ~/.config/bookcast/token ({e}); set BOOKCAST_AGENT_TOKEN. All requests will be rejected.\n")
     handler = make_http_handler(port, sid)
     httpd = http.server.ThreadingHTTPServer((host, port), handler)
     actual_port = httpd.server_address[1]
@@ -1397,16 +1459,25 @@ def serve_http(host: str, port: int) -> int:
 # Stdio Transport, Config Printer, and Isolated Self-Test
 # ---------------------------------------------------------------------------
 
-def print_client_config(client: str, port: int = DEFAULT_PORT) -> None:
+def print_client_config(client: str, port: int = DEFAULT_PORT, show_token: bool = False) -> None:
     script_path = str(Path(__file__).resolve())
     c = client.lower()
     url = f"http://127.0.0.1:{port}/mcp"
+    # The agent API requires a Bearer token on every request. The credential is only printed when
+    # explicitly requested (--show-token); otherwise a placeholder is emitted.
+    bearer = TOKEN_PLACEHOLDER
+    if show_token:
+        bearer = configured_agent_token() or TOKEN_PLACEHOLDER
+    headers = {"Authorization": f"Bearer {bearer}"}
     if c == "vscode":
-        out: Dict[str, Any] = {"servers": {"bookcast": {"type": "http", "url": url}}}
+        out: Dict[str, Any] = {"servers": {"bookcast": {"type": "http", "url": url, "headers": headers}}}
     elif c in ("claude", "stdio"):
+        # The stdio proxy reads the credential itself (env or ~/.config/bookcast/token)
         out = {"mcpServers": {"bookcast": {"command": "python3", "args": [script_path]}}}
     else:
-        out = {"mcpServers": {"bookcast": {"url": url}}}
+        out = {"mcpServers": {"bookcast": {"url": url, "headers": headers}}}
+    if c not in ("claude", "stdio") and bearer == TOKEN_PLACEHOLDER:
+        sys.stderr.write("[bookcast-mcp] Replace the placeholder with your token (or re-run with --show-token). Token file: ~/.config/bookcast/token\n")
     print(json.dumps(out, indent=2))
 
 
@@ -1588,80 +1659,138 @@ def run_self_test() -> int:
             t.start()
             try:
                 base = f"http://127.0.0.1:{ephemeral_port}"
+                good_auth = {"Authorization": "Bearer super-secret-test-token-12345"}
+
+                def _get(path: str, headers: Optional[Dict[str, str]] = None) -> Tuple[int, Dict[str, str], bytes]:
+                    request = urllib.request.Request(f"{base}{path}", headers=headers or {})
+                    try:
+                        with urllib.request.urlopen(request, timeout=3) as r:
+                            return r.status, dict(r.headers.items()), r.read()
+                    except urllib.error.HTTPError as e:
+                        return e.code, dict(e.headers.items()), e.read()
+
+                # Bearer is required on every agent route, including direct loopback callers
+                for path in ("/openapi.json", "/.well-known/agent.json", "/mcp", "/api/v1/status", "/api/v1/displays",
+                             "/api/v1/encoder", "/api/v1/config", "/api/v1/diagnostics", "/api/v1/events"):
+                    code, hdrs, raw_body = _get(path)
+                    _assert(
+                        code == 401 and json.loads(raw_body.decode("utf-8")).get("error") == "bearer_token_required"
+                        and hdrs.get("WWW-Authenticate", "").startswith("Bearer"),
+                        f"HTTP GET {path} without Bearer rejected with 401 on loopback",
+                    )
+                for path in ("/mcp", "/api/v1/config", "/api/v1/tool/bookcast_status", "/api/v1/clipboard"):
+                    unauth_post = urllib.request.Request(f"{base}{path}", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+                    post_code = 0
+                    try:
+                        urllib.request.urlopen(unauth_post, timeout=3)
+                    except urllib.error.HTTPError as e:
+                        post_code = e.code
+                    _assert(post_code == 401, f"HTTP POST {path} without Bearer rejected with 401 on loopback")
+                unauth_delete = urllib.request.Request(f"{base}/mcp", method="DELETE")
+                delete_code = 0
+                try:
+                    urllib.request.urlopen(unauth_delete, timeout=3)
+                except urllib.error.HTTPError as e:
+                    delete_code = e.code
+                _assert(delete_code == 401, "HTTP DELETE /mcp without Bearer rejected with 401 on loopback")
+
+                # /health stays public but exposes no host name
+                code, _hdrs, raw_body = _get("/health")
+                health = json.loads(raw_body.decode("utf-8"))
+                _assert(code == 200 and health.get("ok") is True and "hostname" not in health, "HTTP GET /health is public and omits hostname")
+
                 # Check /openapi.json + Cache-Control: no-store
-                with urllib.request.urlopen(f"{base}/openapi.json", timeout=3) as r:
-                    _assert(r.status == 200 and r.headers.get("Cache-Control") == "no-store", "HTTP GET /openapi.json + Cache-Control: no-store")
-                    oa = json.loads(r.read().decode("utf-8"))
-                    _assert(oa.get("openapi") == "3.1.0", "OpenAPI 3.1.0 schema valid")
+                code, hdrs, raw_body = _get("/openapi.json", good_auth)
+                _assert(code == 200 and hdrs.get("Cache-Control") == "no-store", "HTTP GET /openapi.json + Cache-Control: no-store")
+                oa = json.loads(raw_body.decode("utf-8"))
+                _assert(oa.get("openapi") == "3.1.0" and oa.get("security") == [{"bearerAuth": []}], "OpenAPI 3.1.0 schema valid and declares bearer auth")
 
-                with urllib.request.urlopen(f"{base}/.well-known/agent.json", timeout=3) as r:
-                    ag = json.loads(r.read().decode("utf-8"))
-                    _assert(r.status == 200 and ag["safety"]["browser_origin_blocked"] is True, "HTTP GET /.well-known/agent.json")
+                code, _hdrs, raw_body = _get("/.well-known/agent.json", good_auth)
+                ag = json.loads(raw_body.decode("utf-8"))
+                _assert(code == 200 and ag["safety"]["browser_origin_blocked"] is True and ag["safety"]["bearer_required"] is True, "HTTP GET /.well-known/agent.json")
 
-                with urllib.request.urlopen(f"{base}/api/v1/status", timeout=3) as r:
-                    st_http = json.loads(r.read().decode("utf-8"))
-                    _assert(r.status == 200 and st_http["ok"] is True, "HTTP GET /api/v1/status")
+                code, _hdrs, raw_body = _get("/api/v1/status", good_auth)
+                st_http = json.loads(raw_body.decode("utf-8"))
+                _assert(code == 200 and st_http["ok"] is True and st_http["agent_safety"]["bearer_required"] is True, "HTTP GET /api/v1/status")
 
                 # Check SSE /api/v1/events
-                with urllib.request.urlopen(f"{base}/api/v1/events", timeout=3) as r:
-                    sse_body = r.read().decode("utf-8")
-                    _assert("event: status" in sse_body and "data: " in sse_body, "HTTP GET /api/v1/events SSE stream")
+                code, _hdrs, raw_body = _get("/api/v1/events", good_auth)
+                sse_body = raw_body.decode("utf-8")
+                _assert(code == 200 and "event: status" in sse_body and "data: " in sse_body, "HTTP GET /api/v1/events SSE stream")
 
                 # Check POST /mcp initialize
                 req = urllib.request.Request(
                     f"{base}/mcp",
                     data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", **good_auth},
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=3) as r:
                     _assert(r.status == 200 and bool(r.headers.get("Mcp-Session-Id")), "HTTP POST /mcp initialize + Mcp-Session-Id")
 
-                # Check Origin CSRF rejection -> 403
-                origin_req = urllib.request.Request(f"{base}/api/v1/status", headers={"Origin": "https://evil.example"})
-                got_403 = False
-                try:
-                    urllib.request.urlopen(origin_req, timeout=3)
-                except urllib.error.HTTPError as e:
-                    got_403 = (e.code == 403)
-                _assert(got_403, "HTTP Origin header CSRF blocked with 403")
+                # Check Origin CSRF rejection -> 403 (even with a valid Bearer token)
+                code, _hdrs, _raw = _get("/api/v1/status", {"Origin": "https://evil.example", **good_auth})
+                _assert(code == 403, "HTTP Origin header CSRF blocked with 403")
 
                 # Check invalid Bearer token -> 401
-                bad_tok_req = urllib.request.Request(f"{base}/api/v1/status", headers={"Authorization": "Bearer wrong-token"})
-                got_401 = False
-                try:
-                    urllib.request.urlopen(bad_tok_req, timeout=3)
-                except urllib.error.HTTPError as e:
-                    got_401 = (e.code == 401)
-                _assert(got_401, "HTTP invalid Bearer token rejected with 401")
+                code, _hdrs, raw_body = _get("/api/v1/status", {"Authorization": "Bearer wrong-token"})
+                _assert(code == 401 and json.loads(raw_body.decode("utf-8")).get("error") == "invalid_bearer_token", "HTTP invalid Bearer token rejected with 401")
 
                 # Check valid Bearer token -> 200 (even with X-Forwarded-For simulating Tailscale Serve)
-                proxied_ok_req = urllib.request.Request(
-                    f"{base}/api/v1/status",
-                    headers={"X-Forwarded-For": "100.64.0.20", "Authorization": "Bearer super-secret-test-token-12345"},
-                )
-                with urllib.request.urlopen(proxied_ok_req, timeout=3) as r:
-                    _assert(r.status == 200, "HTTP proxied request with valid Bearer token authorized")
+                code, _hdrs, _raw = _get("/api/v1/status", {"X-Forwarded-For": "100.64.0.20", **good_auth})
+                _assert(code == 200, "HTTP proxied request with valid Bearer token authorized")
 
                 # Check proxied request WITHOUT Bearer token -> 401
-                proxied_no_tok = urllib.request.Request(f"{base}/api/v1/status", headers={"X-Forwarded-For": "100.64.0.20"})
-                got_proxy_401 = False
+                code, _hdrs, _raw = _get("/api/v1/status", {"X-Forwarded-For": "100.64.0.20"})
+                _assert(code == 401, "HTTP proxied request without Bearer token rejected with 401")
+
+                # Read-only config key over REST -> 403
+                ro_req = urllib.request.Request(
+                    f"{base}/api/v1/config",
+                    data=json.dumps({"action": "set", "displayplacer_path": "/bin/sh"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **good_auth},
+                    method="POST",
+                )
+                ro_code = 0
                 try:
-                    urllib.request.urlopen(proxied_no_tok, timeout=3)
+                    urllib.request.urlopen(ro_req, timeout=3)
                 except urllib.error.HTTPError as e:
-                    got_proxy_401 = (e.code == 401)
-                _assert(got_proxy_401, "HTTP proxied request without Bearer token rejected with 401")
+                    ro_code = e.code
+                _assert(ro_code == 403, "HTTP POST /api/v1/config with a read-only key returns 403")
+
+                # Token-file fallback: with no agent token configured, the server token file is the credential
+                global token_file_candidates
+                orig_candidates = token_file_candidates
+                orig_env_token = os.environ.pop("BOOKCAST_TOKEN", None)
+                try:
+                    file_cfg = load_config()
+                    file_cfg["agent_remote_token"] = ""
+                    save_config(file_cfg)
+                    tmp_token = Path(tmpdir) / "token"
+                    token_file_candidates = lambda: [tmp_token]  # noqa: E731
+                    code, _hdrs, _raw = _get("/api/v1/status", good_auth)
+                    _assert(code == 401, "HTTP request rejected while no credential exists at all (fail closed)")
+                    created = load_or_create_auth_token()
+                    _assert(len(created) == 64 and tmp_token.read_text(encoding="utf-8").strip() == created, "token file generated on first run (256-bit hex)")
+                    if os.name == "posix":
+                        _assert((tmp_token.stat().st_mode & 0o777) == 0o600, "generated token file has mode 0600")
+                    code, _hdrs, _raw = _get("/api/v1/status", {"Authorization": f"Bearer {created}"})
+                    _assert(code == 200, "HTTP request authorized with the token-file credential")
+                    code, _hdrs, _raw = _get("/api/v1/status", good_auth)
+                    _assert(code == 401, "HTTP stale credential rejected once the token file is the credential")
+                    file_cfg["agent_remote_token"] = "super-secret-test-token-12345"
+                    save_config(file_cfg)
+                finally:
+                    token_file_candidates = orig_candidates
+                    if orig_env_token is not None:
+                        os.environ["BOOKCAST_TOKEN"] = orig_env_token
 
                 # Check master kill switch agent_mcp_enabled=false -> 503
                 disabled_cfg = load_config()
                 disabled_cfg["agent_mcp_enabled"] = False
                 save_config(disabled_cfg)
-                got_503 = False
-                try:
-                    urllib.request.urlopen(f"{base}/api/v1/status", timeout=3)
-                except urllib.error.HTTPError as e:
-                    got_503 = (e.code == 503)
-                _assert(got_503, "HTTP kill switch agent_mcp_enabled=false returns 503")
+                code, _hdrs, _raw = _get("/api/v1/status", good_auth)
+                _assert(code == 503, "HTTP kill switch agent_mcp_enabled=false returns 503")
             finally:
                 httpd.shutdown()
                 httpd.server_close()
@@ -1695,12 +1824,13 @@ def main() -> None:
         choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"],
         help="Print ready-to-paste MCP client JSON snippet and exit",
     )
+    parser.add_argument("--show-token", action="store_true", help="With --print-config: embed the real Bearer token instead of a placeholder")
     parser.add_argument("--self-test", action="store_true", help="Run isolated self-test against temp config and exit")
     args = parser.parse_args()
 
     port = args.port if args.port > 0 else resolved_port()
     if args.print_config:
-        print_client_config(args.print_config, port=port)
+        print_client_config(args.print_config, port=port, show_token=args.show_token)
         return
     if args.self_test:
         sys.exit(run_self_test())

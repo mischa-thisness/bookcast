@@ -38,7 +38,7 @@ Licensed under the [MIT License](LICENSE).
   - **Universal Zero-Dependency Python MCP (`mcp/bookcast_mcp.py`):** Pure Python 3.9+ stdlib stdio & `--http` server (macOS / Windows / Linux) that proxies live `:18790/mcp` and falls back to `~/.config/bookcast/config.json` & diagnostics when the app is offline.
   - **10 Read & Write Tools + 4 Live Resources + 3 Prompts:** Full programmatic control over capture start/stop/codec/fps/bitrate/Sharp-Text, `CGVirtualDisplay` (`phone` 20:9 / `16:9`), `displayplacer` presets, `NSWindow` Privacy Curtain, `caffeinate` wake/keep-awake, `NSPasteboard` clipboard, opt-in `CGEvent` input, config, and TCC/VideoToolbox diagnostics.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus [llms.txt](llms.txt) and portable [skills/bookcast/SKILL.md](skills/bookcast/SKILL.md).
-  - **Strict Safety Guardrails:** Loopback-only (`127.0.0.1`) by default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, constant-time Bearer token auth for proxied/remote access, `agent_mcp_enabled` kill switch (`503`), secret redaction, and **opt-in** `agent_allow_input` (default `false`) + `confirm: true` gating synthetic input injection.
+  - **Strict Safety Guardrails:** Loopback-only (`127.0.0.1`) by default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, constant-time Bearer token auth on every agent request (local and remote), `agent_mcp_enabled` kill switch (`503`), secret redaction, and **opt-in** `agent_allow_input` (default `false`) + `confirm: true` gating synthetic input injection.
 
 - **Hardware-Accelerated Apple Silicon Capture & Encode (`Sources/CaptureEngine.swift`):**
   - Native `ScreenCaptureKit` (`SCStream`) + `VideoToolbox` real-time **H.264 High Profile** and **HEVC / H.265 Main Profile** Annex-B streaming up to **120 fps** with zero B-frame reordering latency and automatic keyframe parameter-set prepending.
@@ -69,12 +69,15 @@ Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents:
 {
   "mcpServers": {
     "bookcast": {
-      "url": "http://127.0.0.1:18790/mcp"
+      "url": "http://127.0.0.1:18790/mcp",
+      "headers": { "Authorization": "Bearer <contents of ~/.config/bookcast/token>" }
     }
   }
 }
 ```
-For **VS Code** (`.vscode/mcp.json`), use `"servers": { "bookcast": { "type": "http", "url": "http://127.0.0.1:18790/mcp" } }`.
+For **VS Code** (`.vscode/mcp.json`), use `"servers": { "bookcast": { "type": "http", "url": "http://127.0.0.1:18790/mcp", "headers": { "Authorization": "Bearer <token>" } } }`.
+
+Every MCP, REST, and SSE request must carry `Authorization: Bearer <token>`, including requests from the Mac itself. The token is the one in `~/.config/bookcast/token` (created on first launch, mode `0600`), or `agent_remote_token` / `BOOKCAST_AGENT_TOKEN` if you configured a separate agent credential.
 
 **Option B — Universal Stdio MCP (Claude Desktop / Offline Fallback / Cross-Platform):**
 ```json
@@ -88,10 +91,12 @@ For **VS Code** (`.vscode/mcp.json`), use `"servers": { "bookcast": { "type": "h
 }
 ```
 
-**Config Generators:**
+The stdio server needs no extra setup on the Mac: it reads the same token file and sends it for you.
+
+**Config Generators** (print a placeholder for the token; add `--show-token` to embed the real value):
 ```bash
-/Applications/BookCast.app/Contents/MacOS/BookCast --mcp-config http
-python3 mcp/bookcast_mcp.py --print-config [http|stdio|claude|cursor|antigravity|codex|vscode]
+/Applications/BookCast.app/Contents/MacOS/BookCast --mcp-config http [--show-token]
+python3 mcp/bookcast_mcp.py --print-config [http|stdio|claude|cursor|antigravity|codex|vscode] [--show-token]
 ```
 
 ### MCP Tools, Resources & Prompts
@@ -126,24 +131,28 @@ All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:
 - **Discovery & Read (`GET`):** `/.well-known/agent.json`, `/openapi.json` (OpenAPI 3.1.0), `/api/v1/status`, `/api/v1/displays`, `/api/v1/encoder`, `/api/v1/config`, `/api/v1/diagnostics`, `/api/v1/events` (`text/event-stream` SSE).
 - **Control (`POST`):** `/api/v1/tool/<name>`, `/api/v1/stream`, `/api/v1/virtual-display`, `/api/v1/display-preset`, `/api/v1/privacy-curtain`, `/api/v1/awake`, `/api/v1/clipboard`, `/api/v1/input`, `/api/v1/config`.
 
+Every request needs the Bearer token (only `GET /health` is public):
+
 ```bash
+AUTH="Authorization: Bearer $(cat ~/.config/bookcast/token)"
+
 # Inspect unified state
-curl -s http://127.0.0.1:18790/api/v1/status
+curl -s -H "$AUTH" http://127.0.0.1:18790/api/v1/status
 
 # Enable 20:9 HiDPI Virtual Display + HEVC 120fps Sharp Text 2x
 curl -s -X POST http://127.0.0.1:18790/api/v1/virtual-display \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"action":"enable","profile":"phone"}'
 
 curl -s -X POST http://127.0.0.1:18790/api/v1/stream \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"action":"set_encoder","codec":"hevc","fps":120,"sharp_text_2x":true,"bitrate_mbps":24}'
 
 # Subscribe to real-time state updates (SSE)
-curl -N http://127.0.0.1:18790/api/v1/events
+curl -N -H "$AUTH" http://127.0.0.1:18790/api/v1/events
 ```
 
-See [mcp/README.md](mcp/README.md) for full schemas, remote Bearer auth, and self-test instructions (`python3 mcp/bookcast_mcp.py --self-test`).
+See [mcp/README.md](mcp/README.md) for full schemas, Bearer auth details, and self-test instructions (`python3 mcp/bookcast_mcp.py --self-test`).
 
 ---
 
@@ -288,11 +297,11 @@ Preset arguments are validated before they are saved and again before they run: 
 | Variable | Default | Purpose |
 |---|---|---|
 | `BOOKCAST_PORT` | `18790` | Loopback HTTP/WS/MCP listener port |
-| `BOOKCAST_TOKEN` | `~/.config/bookcast/token` | PWA/WebSocket auth token (also falls back to `~/.config/antigravity-mesh/token` for legacy installs) |
+| `BOOKCAST_TOKEN` | `~/.config/bookcast/token` | PWA/WebSocket auth token and default Bearer token for MCP & `/api/v1/*` (also falls back to `~/.config/antigravity-mesh/token` for legacy installs) |
 | `BOOKCAST_HOST_NAME` | `host_name` or macOS localized name | Display name shown in PWA header, title, and status JSON |
 | `BOOKCAST_CONFIG` | `~/.config/bookcast/config.json` | Custom config file path |
 | `BOOKCAST_RESOURCES` | Bundle `Resources/` | Override PWA static asset directory |
-| `BOOKCAST_AGENT_TOKEN` | `agent_remote_token` in config | Optional Bearer token for proxied/remote MCP & `/api/v1/*` callers |
+| `BOOKCAST_AGENT_TOKEN` | `agent_remote_token` in config | Optional separate Bearer token for MCP & `/api/v1/*` callers; when set it replaces `BOOKCAST_TOKEN` on those routes |
 | `BOOKCAST_AGENT_MCP_ENABLED` | `true` | Override master kill switch for `/mcp` and `/api/v1/*` |
 | `BOOKCAST_AGENT_ALLOW_INPUT` | `false` | Override opt-in gate for `bookcast_input` |
 
@@ -303,7 +312,7 @@ Preset arguments are validated before they are saved and again before they run: 
 - **Zero Cloud, Loopback-First:** `BookCastServer` binds strictly to `127.0.0.1:18790`. Remote access is intended solely over encrypted private tunnels such as `tailscale serve`.
 - **Constant-Time Auth & HttpOnly Cookies:** WebSocket upgrades and `/api/*` compare tokens in constant time; `/api/auth` sets `HttpOnly; SameSite=Strict; Secure` session cookies.
 - **Browser CSRF & DNS-Rebinding Defense:** All `/mcp`, `/openapi.json`, `/.well-known/agent.json`, `/api/v1/*`, and `/api/v1/events` routes reject any browser `Origin:` header with `403 Forbidden` and emit `Cache-Control: no-store`.
-- **Reverse-Proxy Protection:** Requests forwarded through `tailscale serve` or any reverse proxy (`X-Forwarded-For`, `Tailscale-User-Login`, `Forwarded`, `X-Real-IP`) are never treated as local loopback and require constant-time `Authorization: Bearer <token>`.
+- **Bearer Token on Every Agent Request:** `/mcp`, `/openapi.json`, `/.well-known/agent.json`, `/api/v1/*`, and `/api/v1/events` require a constant-time-checked `Authorization: Bearer <token>` from every caller, whether it connects directly over loopback or through `tailscale serve` or another reverse proxy. Loopback is shared by all local users and processes, so it is not treated as trusted. Only `GET /health` is public, and it does not reveal the host name.
 - **Opt-In Input & Kill Switch:** `bookcast_input` is disabled by default (`agent_allow_input: false`) and always requires `confirm: true`; `agent_mcp_enabled: false` immediately disables all agent endpoints (`503`).
 
 See [SECURITY.md](SECURITY.md) for the complete security architecture.

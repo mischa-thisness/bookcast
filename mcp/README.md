@@ -21,11 +21,14 @@ Works directly with **Antigravity, Cursor, Claude Code, Codex, Windsurf, and Ope
 {
   "mcpServers": {
     "bookcast": {
-      "url": "http://127.0.0.1:18790/mcp"
+      "url": "http://127.0.0.1:18790/mcp",
+      "headers": { "Authorization": "Bearer <contents of ~/.config/bookcast/token>" }
     }
   }
 }
 ```
+
+> **Authentication is always required.** Every `/mcp`, `/api/v1/*`, `/openapi.json`, and `/.well-known/agent.json` request must send `Authorization: Bearer <token>`, including requests made on the Mac itself. Requests without it get `401` (`bearer_token_required`). The token is `agent_remote_token` / `BOOKCAST_AGENT_TOKEN` if you set one, otherwise the contents of `~/.config/bookcast/token` (or `BOOKCAST_TOKEN`).
 
 **VS Code (`.vscode/mcp.json`):**
 ```json
@@ -33,7 +36,8 @@ Works directly with **Antigravity, Cursor, Claude Code, Codex, Windsurf, and Ope
   "servers": {
     "bookcast": {
       "type": "http",
-      "url": "http://127.0.0.1:18790/mcp"
+      "url": "http://127.0.0.1:18790/mcp",
+      "headers": { "Authorization": "Bearer <contents of ~/.config/bookcast/token>" }
     }
   }
 }
@@ -53,10 +57,13 @@ Cross-platform Python 3.9+ stdlib (zero pip installs):
 }
 ```
 
-**Config generators:**
+When it talks to the local app, the stdio server reads `~/.config/bookcast/token` (or `agent_remote_token`) itself and attaches the Bearer header, so this snippet needs no token. The on-disk token is never sent to a host named by `BOOKCAST_URL`; set `BOOKCAST_AGENT_TOKEN` for that.
+
+**Config generators** (the token is printed as a placeholder unless you add `--show-token`):
 ```bash
 # Native binary (macOS)
 /Applications/BookCast.app/Contents/MacOS/BookCast --mcp-config http
+/Applications/BookCast.app/Contents/MacOS/BookCast --mcp-config http --show-token
 
 # Cross-platform Python server
 python3 mcp/bookcast_mcp.py --print-config http
@@ -65,7 +72,7 @@ python3 mcp/bookcast_mcp.py --print-config vscode
 ```
 
 **Remote Tailscale / LAN Agent Connection:**
-1. Set `"agent_remote_token"` to a strong random secret in `~/.config/bookcast/config.json` (or export `BOOKCAST_AGENT_TOKEN`).
+1. Optionally set `"agent_remote_token"` to a strong random secret in `~/.config/bookcast/config.json` (or export `BOOKCAST_AGENT_TOKEN`) so agents use a credential separate from the PWA token. Once set, it is the only Bearer token the agent routes accept.
 2. Point your stdio proxy at the remote host:
    ```bash
    BOOKCAST_URL="https://studio-mac.tailnet.ts.net:8444" \
@@ -115,27 +122,29 @@ All capabilities are also exposed over standard JSON HTTP on `http://127.0.0.1:1
 - **POST:** `/api/v1/tool/<tool_name>`, `/api/v1/stream`, `/api/v1/virtual-display`, `/api/v1/display-preset`, `/api/v1/privacy-curtain`, `/api/v1/awake`, `/api/v1/clipboard`, `/api/v1/input`, `/api/v1/config`
 
 ```bash
+AUTH="Authorization: Bearer $(cat ~/.config/bookcast/token)"
+
 # Unified status snapshot
-curl -s http://127.0.0.1:18790/api/v1/status
+curl -s -H "$AUTH" http://127.0.0.1:18790/api/v1/status
 
 # Enable 20:9 120Hz HiDPI virtual display + Privacy Curtain
 curl -s -X POST http://127.0.0.1:18790/api/v1/virtual-display \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"action":"enable","profile":"phone"}'
 
 curl -s -X POST http://127.0.0.1:18790/api/v1/privacy-curtain \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"action":"enable"}'
 
 # Stream real-time state updates via SSE
-curl -N http://127.0.0.1:18790/api/v1/events
+curl -N -H "$AUTH" http://127.0.0.1:18790/api/v1/events
 ```
 
 ---
 
 ## Safety & Security Guardrails
 
-- **Loopback-Only Default:** Binds strictly to `127.0.0.1:18790`. Requests carrying reverse-proxy forwarding headers (`X-Forwarded-For`, `Tailscale-User-Login`, `Forwarded`, `X-Real-IP`) require constant-time `Authorization: Bearer <token>`.
+- **Loopback-Only Listener, Bearer Always:** Binds strictly to `127.0.0.1:18790`. Every agent request requires a constant-time-checked `Authorization: Bearer <token>`, whether it arrives directly over loopback or through a reverse proxy; missing or wrong tokens get `401` (`bearer_token_required` / `invalid_bearer_token`). Only `GET /health` is public and it omits the host name. `python3 mcp/bookcast_mcp.py --http` enforces the same rule and creates `~/.config/bookcast/token` on first start if no credential exists.
 - **Browser CSRF / DNS-Rebinding Defense:** Any request carrying a browser `Origin:` header is immediately rejected with `403 Forbidden` (`browser_origin_forbidden`), and all responses carry `Cache-Control: no-store`.
 - **Master Kill Switch (`agent_mcp_enabled`):** Set `"agent_mcp_enabled": false` in `~/.config/bookcast/config.json` (or `BOOKCAST_AGENT_MCP_ENABLED=false`) to immediately disable `/mcp` and `/api/v1/*` (`503`).
 - **Opt-In Synthetic Input (`agent_allow_input`):** Disabled by default (`false`). `bookcast_input` requires BOTH `"agent_allow_input": true` in config AND `"confirm": true` on every call, plus macOS Accessibility permission.
@@ -144,7 +153,7 @@ curl -N http://127.0.0.1:18790/api/v1/events
 
 ## Self-Test
 
-Verify the full MCP JSON-RPC 2.0 handshake, all 10 tools, 4 resources, 3 prompts, secret redaction, CSRF 403 rejection, Bearer auth, kill switch, and SSE stream in an isolated temporary config directory (zero mutation to your real config):
+Verify the full MCP JSON-RPC 2.0 handshake, all 10 tools, 4 resources, 3 prompts, secret redaction, CSRF 403 rejection, mandatory Bearer auth on loopback, read-only config keys, display preset argument validation, kill switch, and SSE stream in an isolated temporary config directory (zero mutation to your real config):
 
 ```bash
 python3 mcp/bookcast_mcp.py --self-test

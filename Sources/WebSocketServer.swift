@@ -445,7 +445,9 @@ final class BookCastServer: @unchecked Sendable {
             let auth = agentServer.authorizeAgentRequest(remoteHost: remoteHost, headers: headers)
             if !auth.allowed {
                 let errBody = BookCastAgentServer.encodeJSON(["ok": false, "error": auth.error, "hint": auth.hint], pretty: false)
-                sendHTTP(session, status: Self.httpStatusString(auth.status), contentType: "application/json", body: errBody, extraHeaders: ["Cache-Control": "no-store"])
+                var errHeaders = ["Cache-Control": "no-store"]
+                if auth.status == 401 { errHeaders["WWW-Authenticate"] = "Bearer realm=\"bookcast\"" }
+                sendHTTP(session, status: Self.httpStatusString(auth.status), contentType: "application/json", body: errBody, extraHeaders: errHeaders)
                 return
             }
             guard BookCastConfigStore.shared.isAgentMcpEnabled() else {
@@ -525,13 +527,12 @@ final class BookCastServer: @unchecked Sendable {
             return
         }
 
-        // Public healthz & static PWA assets (no secrets exposed)
+        // Public healthz & static PWA assets (no secrets and no host name exposed without a credential)
         if method == "GET" && path == "/health" {
             let body = try? JSONSerialization.data(withJSONObject: [
                 "ok": true,
                 "service": "BookCast",
                 "version": BookCastConfigStore.version,
-                "hostname": BookCastConfigStore.shared.resolvedHostName(),
             ])
             sendHTTP(session, status: "200 OK", contentType: "application/json", body: body ?? Data("{}".utf8), extraHeaders: ["Cache-Control": "no-store"])
             return
