@@ -57,7 +57,20 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var frameCount: UInt64 = 0
     private var startMonotonic = DispatchTime.now().uptimeNanoseconds
 
+    /// A captured frame that was not encoded because every viewer was back-pressured.
+    /// Only the newest one is kept; it is encoded when a viewer drains (capture queue only).
+    private struct HeldFrame {
+        let imageBuffer: CVImageBuffer
+        let pts: CMTime
+        let duration: CMTime
+        let tsMs: UInt32
+    }
+    private var heldFrame: HeldFrame?
+
     var onVideoPacket: ((Data) -> Void)?
+    /// Asked on the capture queue before each frame is encoded. Returning false skips the
+    /// encode, so backpressure never removes a frame the encoder has already referenced.
+    var shouldEncodeVideoFrame: (() -> Bool)?
     var onAudioPacket: ((Data) -> Void)?
     var onStateChanged: (() -> Void)?
 
@@ -141,6 +154,18 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
+    /// Tells the engine a viewer has room again. If the newest captured frame was skipped
+    /// under backpressure it is encoded now, so a screen that has since gone static does not
+    /// leave viewers on a stale picture.
+    func videoBacklogDrained() {
+        queue.async { [weak self] in
+            guard let self, let held = self.heldFrame, self.isCaptureRunning() else { return }
+            if let gate = self.shouldEncodeVideoFrame, !gate() { return }
+            self.heldFrame = nil
+            self.encodeVideoFrame(held.imageBuffer, pts: held.pts, duration: held.duration, tsMs: held.tsMs)
+        }
+    }
+
     func updateConfig(_ mutate: (inout StreamConfig) -> Void, restartIfRunning: Bool = true) -> StreamConfig {
         stateLock.lock()
         mutate(&currentConfig)
@@ -221,6 +246,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.encodedWidth = 0
             self.encodedHeight = 0
             self.stateLock.unlock()
+            self.heldFrame = nil
 
             let st = self.stream
             self.stream = nil
@@ -265,6 +291,9 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         if let old = self.stream {
             try? await old.stopCapture()
             self.stream = nil
+        }
+        queue.async { [weak self] in
+            self?.heldFrame = nil
         }
         if let sess = self.compressionSession {
             VTCompressionSessionInvalidate(sess)
@@ -470,11 +499,27 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     private func handleVideoSample(_ sampleBuffer: CMSampleBuffer) {
-        guard let sess = compressionSession,
+        guard compressionSession != nil,
               let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let dur = CMSampleBufferGetDuration(sampleBuffer)
+        let tsMs = UInt32(truncatingIfNeeded: (DispatchTime.now().uptimeNanoseconds &- startMonotonic) / 1_000_000)
+
+        // Drop before encoding, not after: when every viewer is saturated the frame is held
+        // back un-encoded (a pending keyframe request stays pending) and replaced by the
+        // next capture, so the encoder never references a frame the viewers did not get.
+        if let gate = shouldEncodeVideoFrame, !gate() {
+            heldFrame = HeldFrame(imageBuffer: imageBuffer, pts: pts, duration: dur, tsMs: tsMs)
+            return
+        }
+        heldFrame = nil
+        encodeVideoFrame(imageBuffer, pts: pts, duration: dur, tsMs: tsMs)
+    }
+
+    /// Encodes one frame on the capture queue.
+    private func encodeVideoFrame(_ imageBuffer: CVImageBuffer, pts: CMTime, duration dur: CMTime, tsMs: UInt32) {
+        guard let sess = compressionSession else { return }
         var frameProps: CFDictionary?
         if forceNextKeyframe {
             forceNextKeyframe = false
@@ -483,7 +528,6 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
         let width = UInt16(CVPixelBufferGetWidth(imageBuffer))
         let height = UInt16(CVPixelBufferGetHeight(imageBuffer))
-        let tsMs = UInt32((DispatchTime.now().uptimeNanoseconds &- startMonotonic) / 1_000_000)
         let isHEVC = (getActiveCodec() == "hevc")
 
         VTCompressionSessionEncodeFrame(

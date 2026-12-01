@@ -34,6 +34,16 @@
   let trackpadSens = parseFloat(localStorage.getItem("bookcast_sens") || "1.3");
   let zoom = 1, panX = 0, panY = 0;
   let framesThisSec = 0, bytesThisSec = 0, rttMs = 0;
+  let hevcErrorTimes = [];
+
+  // One HEVC decode error is usually a lost reference, which a keyframe repairs. Only give
+  // up on HEVC (and make the Mac switch encoder) after three errors within ten seconds.
+  function hevcKeepsFailing() {
+    const now = performance.now();
+    hevcErrorTimes = hevcErrorTimes.filter((t) => now - t < 10000);
+    hevcErrorTimes.push(now);
+    return hevcErrorTimes.length >= 3;
+  }
 
   // Initialize sensitivity slider
   const rngSens = document.getElementById("rngSens");
@@ -137,7 +147,8 @@
       error: (e) => {
         console.error("VideoDecoder error:", e);
         configured = false;
-        if (codecKind === "hevc") {
+        if (codecKind === "hevc" && hevcKeepsFailing()) {
+          hevcErrorTimes = [];
           showToast("HEVC decode fallback -> H.264");
           document.getElementById("selCodec").value = "h264";
           pushConfig();
