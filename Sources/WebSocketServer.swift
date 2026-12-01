@@ -4,6 +4,42 @@ import CryptoKit
 import Foundation
 import Network
 
+/// Per-viewer video backpressure state. Pure logic with no I/O so it can be unit-tested.
+///
+/// The encoder runs without frame reordering, so every delta frame references the frame
+/// before it. Once one delta is withheld from a viewer, every later delta is undecodable
+/// for that viewer until the next keyframe, so the gate withholds them all and reports
+/// that a keyframe is wanted as soon as the viewer has room to receive it.
+struct VideoSendGate {
+    let maxPendingFrames: Int
+    private(set) var pendingFrames = 0
+    private(set) var awaitingKeyframe = false
+
+    init(maxPendingFrames: Int = 3) {
+        self.maxPendingFrames = max(1, maxPendingFrames)
+    }
+
+    /// Decides what to do with the next encoded frame. `send` tells the caller to queue it
+    /// (and later call `completed()`); `needsKeyframe` asks for a fresh keyframe because
+    /// this viewer is resynchronising and has room for one.
+    mutating func offer(isKeyframe: Bool) -> (send: Bool, needsKeyframe: Bool) {
+        if isKeyframe {
+            awaitingKeyframe = false
+        } else if awaitingKeyframe {
+            return (false, pendingFrames < maxPendingFrames)
+        } else if pendingFrames >= maxPendingFrames {
+            awaitingKeyframe = true
+            return (false, false)
+        }
+        pendingFrames += 1
+        return (true, false)
+    }
+
+    mutating func completed() {
+        pendingFrames = max(0, pendingFrames - 1)
+    }
+}
+
 final class ClientSession: @unchecked Sendable {
     let id = UUID().uuidString
     let conn: NWConnection
@@ -13,8 +49,7 @@ final class ClientSession: @unchecked Sendable {
     var wantsAudio = false
     private var recvBuffer = Data()
     private let sendQueue = DispatchQueue(label: "\(BookCastConfigStore.defaultBundleID).ws.send", qos: .userInteractive)
-    private var pendingVideoFrames = 0
-    private let maxPendingFrames = 3
+    private var videoGate = VideoSendGate()
     private let lock = NSLock()
 
     init(conn: NWConnection) {
@@ -41,14 +76,16 @@ final class ClientSession: @unchecked Sendable {
         lock.unlock()
     }
 
-    func sendVideoFrame(_ payload: Data, isKeyframe: Bool) {
+    /// Queues one encoded video frame unless this viewer is back-pressured. A dropped delta
+    /// frame puts the session into "awaiting keyframe": later deltas are withheld too (they
+    /// would reference a frame the viewer never got) until a keyframe goes out.
+    /// Returns true when the caller should ask the encoder for a keyframe for this viewer.
+    @discardableResult
+    func sendVideoFrame(_ payload: Data, isKeyframe: Bool) -> Bool {
         lock.lock()
-        if pendingVideoFrames >= maxPendingFrames && !isKeyframe {
-            lock.unlock()
-            return // Drop delta frames under backpressure to maintain ultra-low latency
-        }
-        pendingVideoFrames += 1
+        let verdict = videoGate.offer(isKeyframe: isKeyframe)
         lock.unlock()
+        guard verdict.send else { return verdict.needsKeyframe }
 
         let frame = WebSocketFraming.encodeFrame(opcode: 0x02, payload: payload)
         sendQueue.async { [weak self] in
@@ -56,10 +93,11 @@ final class ClientSession: @unchecked Sendable {
             self.conn.send(content: frame, completion: .contentProcessed { [weak self] _ in
                 guard let self else { return }
                 self.lock.lock()
-                self.pendingVideoFrames = max(0, self.pendingVideoFrames - 1)
+                self.videoGate.completed()
                 self.lock.unlock()
             })
         }
+        return false
     }
 
     func sendAudioFrame(_ payload: Data) {
@@ -201,6 +239,9 @@ final class BookCastServer: @unchecked Sendable {
     private let clientsLock = NSLock()
     private let startedAt = Date()
     private var sseTimer: DispatchSourceTimer?
+    /// Uptime (ns) of the last keyframe requested to resynchronise a back-pressured viewer.
+    private var lastRecoveryKeyframeNanos: UInt64 = 0
+    private static let recoveryKeyframeIntervalNanos: UInt64 = 500_000_000
     private var agentServer: BookCastAgentServer!
 
     init(
@@ -884,7 +925,23 @@ final class BookCastServer: @unchecked Sendable {
         clientsLock.lock()
         let clients = Array(wsClients.values)
         clientsLock.unlock()
-        for c in clients { c.sendVideoFrame(packet, isKeyframe: isKey) }
+        var needsKeyframe = false
+        for c in clients {
+            if c.sendVideoFrame(packet, isKeyframe: isKey) { needsKeyframe = true }
+        }
+        if needsKeyframe { requestRecoveryKeyframe() }
+    }
+
+    /// Asks the encoder for a keyframe so a viewer that lost delta frames can resynchronise.
+    /// Rate-limited so a persistently slow viewer cannot turn the stream into all keyframes.
+    private func requestRecoveryKeyframe() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        clientsLock.lock()
+        let due = lastRecoveryKeyframeNanos == 0
+            || now &- lastRecoveryKeyframeNanos >= Self.recoveryKeyframeIntervalNanos
+        if due { lastRecoveryKeyframeNanos = now }
+        clientsLock.unlock()
+        if due { capture.requestKeyframe() }
     }
 
     private func broadcastAudio(_ packet: Data) {
