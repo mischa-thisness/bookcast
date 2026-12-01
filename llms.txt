@@ -21,8 +21,8 @@
 - `bookcast_privacy_curtain`: Enable, disable, toggle, or inspect native borderless black `NSWindow` (`sharingType = .none`) Privacy Curtain
 - `bookcast_awake`: Wake display (`caffeinate -u -t 5`) or toggle persistent keep-awake (`caffeinate -d -i`)
 - `bookcast_clipboard`: Read (`get`) or write (`set`) host macOS `NSPasteboard` clipboard text
-- `bookcast_input`: Opt-in synthetic `CGEvent` cursor/click/scroll/key/combo/Unicode text injection (strictly gated by `agent_allow_input: true` [default `false`] AND `confirm: true`)
-- `bookcast_config`: Read (`get`, all secrets redacted) or update (`set`) `~/.config/bookcast/config.json` host label, default encoder settings, and guardrails (`displayplacer_path` is read-only)
+- `bookcast_input`: Opt-in synthetic `CGEvent` cursor/click/scroll/key/combo/Unicode text injection (disabled unless the owner sets `agent_allow_input: true` on the Mac [default `false`, read-only through the API]; `confirm: true` is a per-call acknowledgement)
+- `bookcast_config`: Read (`get`, all secrets redacted) or update (`set`) `~/.config/bookcast/config.json` host label and default encoder settings (`agent_allow_input`, `agent_mcp_enabled`, `agent_remote_token`, and `displayplacer_path` are read-only)
 - `bookcast_diagnostics` (read-only): Verify Screen Recording & Accessibility permissions, VideoToolbox H.264/HEVC hardware support, `CGVirtualDisplay`, `displayplacer`, and `tailscale serve`
 
 ## MCP Resources (4)
@@ -44,4 +44,4 @@
 - [mcp/README.md](mcp/README.md): MCP client configs, full REST/SSE API reference, and safety guardrails
 - [skills/bookcast/SKILL.md](skills/bookcast/SKILL.md): Portable cross-agent skill instructions
 - [config/config.example.json](config/config.example.json): `~/.config/bookcast/config.json` schema
-- [SECURITY.md](SECURITY.md): Loopback-first threat model, mandatory Bearer auth, CSRF protection, and opt-in input guardrails
+- [SECURITY.md](SECURITY.md): Loopback-first threat model, mandatory Bearer auth, CSRF protection, and owner-controlled input guardrails

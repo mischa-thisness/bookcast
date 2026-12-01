@@ -12,7 +12,7 @@ Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, a
      ~/.config/bookcast/config.json (override via BOOKCAST_CONFIG), probes live BookCast health,
      displayplacer, and Tailscale Serve status, supports native macOS clipboard/awake/displayplacer
      actions, and enforces identical security guardrails (agent_mcp_enabled kill switch, secret
-     redaction, and agent_allow_input + confirm=true gating).
+     redaction, and the agent_allow_input opt-in, none of which can be changed through the API).
   3. Built-in Streamable HTTP + REST v1 + OpenAPI 3.1 + SSE Server (--http): Runs a full loopback
      HTTP server exposing /mcp, /openapi.json, /.well-known/agent.json, /api/v1/*, and /api/v1/events.
 
@@ -629,10 +629,10 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "bookcast_input",
         "Inject Synthetic Mouse or Keyboard Input (Opt-In)",
-        "Inject CGEvent cursor move, click, scroll, key, key combo, or Unicode text on the host Mac. STRICTLY GATED: requires agent_allow_input=true in ~/.config/bookcast/config.json (default false) AND confirm=true on every call.",
+        "Inject CGEvent cursor move, click, scroll, key, key combo, or Unicode text on the host Mac. Disabled unless the Mac's owner has set agent_allow_input=true in ~/.config/bookcast/config.json (default false); that flag cannot be changed through this API. confirm=true must be passed on every call as an acknowledgement; it is not a security control.",
         {
             "action": _prop("string", "Input action to inject.", ["move", "click", "mouse_down", "mouse_up", "scroll", "key", "combo", "text"]),
-            "confirm": _prop("boolean", "REQUIRED safety confirmation (must be true to inject input)."),
+            "confirm": _prop("boolean", "Required acknowledgement (must be true to inject input). A caller-supplied flag, not a human approval."),
             "nx": _prop("number", "Normalized absolute X coordinate (0.0 to 1.0) within active captured display."),
             "ny": _prop("number", "Normalized absolute Y coordinate (0.0 to 1.0) within active captured display."),
             "dx": _prop("number", "Relative X delta (pixels) for move or scroll."),
@@ -653,7 +653,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "bookcast_config",
         "Read or Update BookCast Config",
-        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name, default encoder parameters, and safety guardrails. displayplacer_path is read-only here (edit the config file on the Mac).",
+        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. agent_allow_input, agent_mcp_enabled, agent_remote_token and displayplacer_path are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
         {
             "action": _prop("string", "Config operation (default: get).", ["get", "set"]),
             "host_name": _prop("string", "Custom display hostname shown in PWA & status (blank = OS hostname)."),
@@ -665,9 +665,6 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "default_sharp_text": _prop("boolean", "Enable Sharp Text 2x by default."),
             "default_audio_enabled": _prop("boolean", "Enable system audio capture by default."),
             "default_virtual_display_profile": _prop("string", "Default virtual display profile.", ["phone", "16:9"]),
-            "agent_mcp_enabled": _prop("boolean", "Master enable/disable kill switch for MCP/REST agent endpoints."),
-            "agent_allow_input": _prop("boolean", "Opt-in flag allowing bookcast_input (requires confirm=true when enabling)."),
-            "confirm": _prop("boolean", "Required true when enabling agent_allow_input."),
         },
         read_only=False,
         destructive=False,
@@ -755,6 +752,7 @@ def build_standalone_status() -> Dict[str, Any]:
             "agent_allow_input": is_agent_input_allowed(cfg),
             "remote_token_configured": bool(configured_agent_token(cfg, allow_token_file=False)),
             "bearer_required": True,
+            "guardrail_settings_api_writable": False,
             "loopback_only_default": True,
             "browser_origin_blocked": True,
         },
@@ -847,6 +845,7 @@ def build_agent_manifest(port: int) -> Dict[str, Any]:
             "cache_control": "no-store",
             "agent_allow_input": is_agent_input_allowed(cfg),
             "input_requires_confirm": True,
+            "guardrail_settings_api_writable": False,
         },
     }
 
@@ -875,7 +874,7 @@ def build_openapi_schema(port: int) -> Dict[str, Any]:
             "/api/v1/encoder": {"get": {"summary": "Encoder and stream configuration"}},
             "/api/v1/config": {
                 "get": {"summary": "Sanitized ~/.config/bookcast/config.json (tokens redacted)"},
-                "post": {"summary": "Update non-secret BookCast config fields and guardrails"},
+                "post": {"summary": "Update host name and default encoder settings (guardrail keys and displayplacer_path are read-only)"},
             },
             "/api/v1/diagnostics": {"get": {"summary": "Verify permissions, VideoToolbox, displayplacer, and Tailscale Serve"}},
             "/api/v1/events": {"get": {"summary": "Real-time Server-Sent Events (SSE) status stream"}},
@@ -885,7 +884,7 @@ def build_openapi_schema(port: int) -> Dict[str, Any]:
             "/api/v1/privacy-curtain": {"post": {"summary": "Enable/disable/toggle native Privacy Curtain"}},
             "/api/v1/awake": {"post": {"summary": "Wake display or toggle caffeinate keep-awake"}},
             "/api/v1/clipboard": {"post": {"summary": "Read or write macOS clipboard"}},
-            "/api/v1/input": {"post": {"summary": "Inject synthetic input (requires agent_allow_input=true and confirm=true)"}},
+            "/api/v1/input": {"post": {"summary": "Inject synthetic input (requires agent_allow_input=true, set on the Mac only, plus confirm=true)"}},
             "/api/v1/tool/{name}": {"post": {"summary": "Invoke any BookCast MCP tool over REST"}},
         },
     }
@@ -924,7 +923,16 @@ def get_prompt_payload(name: str, args: Dict[str, Any]) -> Optional[Dict[str, An
 
 
 # Config keys the agent API (MCP tools and REST) may read but never write.
-READ_ONLY_CONFIG_KEYS: Tuple[str, ...] = ("displayplacer_path",)
+# displayplacer_path selects what BookCast executes; the other three are the controls that restrain
+# API callers (input opt-in, kill switch, credential), so the caller being restrained must not be
+# able to change them. They are set on the Mac only: by editing the config file or through the
+# BOOKCAST_AGENT_* environment variables.
+READ_ONLY_CONFIG_KEYS: Tuple[str, ...] = (
+    "displayplacer_path",
+    "agent_allow_input",
+    "agent_mcp_enabled",
+    "agent_remote_token",
+)
 
 
 def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
@@ -954,22 +962,14 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
         if action != "set":
             return False, {"ok": False, "error": "invalid_action", "action": action, "supported": ["get", "set"]}
 
-        # Keys that select what BookCast executes are never writable through the agent API
-        rejected = [k for k in READ_ONLY_CONFIG_KEYS if args.get(k) is not None]
+        # Executable selection and the guardrail settings are never writable through the agent API
+        rejected = [k for k in READ_ONLY_CONFIG_KEYS if k in args]
         if rejected:
             return False, {
                 "ok": False,
                 "error": "read_only_config_key",
                 "keys": rejected,
-                "hint": "These keys cannot be changed through MCP/REST. Edit ~/.config/bookcast/config.json on the Mac instead.",
-            }
-
-        allow_in = _bool_arg(args, "agent_allow_input")
-        if allow_in is True and _bool_arg(args, "confirm") is not True:
-            return False, {
-                "ok": False,
-                "error": "confirmation_required",
-                "hint": "Pass confirm=true explicitly to enable agent_allow_input.",
+                "hint": "These keys cannot be changed through MCP/REST, with or without confirm. Edit ~/.config/bookcast/config.json on the Mac instead.",
             }
 
         updated: List[str] = []
@@ -1001,12 +1001,6 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             v = args["default_virtual_display_profile"].strip().lower()
             cfg["default_virtual_display_profile"] = "16:9" if v in ("16:9", "16x9") else "phone"
             updated.append("default_virtual_display_profile")
-        if (mcp_on := _bool_arg(args, "agent_mcp_enabled")) is not None:
-            cfg["agent_mcp_enabled"] = mcp_on
-            updated.append("agent_mcp_enabled")
-        if allow_in is not None:
-            cfg["agent_allow_input"] = allow_in
-            updated.append("agent_allow_input")
 
         save_config(cfg)
         return True, {"ok": True, "action": "set", "updated": updated, "config": redact_secrets(cfg)}
@@ -1017,13 +1011,15 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
                 "ok": False,
                 "error": "agent_input_disabled",
                 "agent_allow_input": False,
-                "hint": "Synthetic input injection is disabled by default. Set \"agent_allow_input\": true in ~/.config/bookcast/config.json to opt in.",
+                "hint": "Synthetic input injection is disabled by default and cannot be enabled through MCP/REST. The Mac's owner opts in by setting \"agent_allow_input\": true in ~/.config/bookcast/config.json.",
             }
+        # `confirm` is supplied by the caller itself: a UX hint against accidental calls, not a
+        # security control or a human approval.
         if _bool_arg(args, "confirm") is not True:
             return False, {
                 "ok": False,
                 "error": "confirmation_required",
-                "hint": "Pass confirm=true explicitly to execute synthetic mouse or keyboard input on the host Mac.",
+                "hint": "Pass confirm=true to acknowledge that this call injects synthetic mouse or keyboard input on the host Mac.",
             }
         return False, {
             "ok": False,
@@ -1177,7 +1173,9 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "instructions": (
                     "Controls BookCast native macOS ScreenCaptureKit + VideoToolbox remote desktop streaming, "
                     "CGVirtualDisplay, displayplacer presets, Privacy Curtain, caffeinate awake state, clipboard, "
-                    "and opt-in synthetic input. Call bookcast_status first when state is unknown."
+                    "and opt-in synthetic input. Call bookcast_status first when state is unknown. "
+                    "Never invoke bookcast_input without explicit user intent. Guardrail settings "
+                    "(agent_allow_input, agent_mcp_enabled) can only be changed on the Mac, not through this API."
                 ),
             },
         }
@@ -1587,8 +1585,36 @@ def run_self_test() -> int:
             inp_blocked = handle_standalone_rpc({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "bookcast_input", "arguments": {"action": "click", "confirm": True}}})
             _assert(inp_blocked["result"]["isError"] and inp_blocked["result"]["structuredContent"]["error"] == "agent_input_disabled", "bookcast_input blocked when agent_allow_input=false")
 
-            enable_no_confirm = handle_standalone_rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "bookcast_config", "arguments": {"action": "set", "agent_allow_input": True}}})
-            _assert(enable_no_confirm["result"]["isError"] and enable_no_confirm["result"]["structuredContent"]["error"] == "confirmation_required", "enabling agent_allow_input requires confirm=true")
+            # Guardrail settings are read-only through the API, with or without confirm
+            guardrail_attempts = [
+                {"agent_allow_input": True},
+                {"agent_allow_input": True, "confirm": True},
+                {"agent_allow_input": "true", "confirm": "true"},
+                {"agent_mcp_enabled": False},
+                {"agent_mcp_enabled": False, "confirm": True},
+                {"agent_remote_token": "attacker-chosen", "confirm": True},
+                {"default_fps": 30, "agent_allow_input": True, "confirm": True},
+            ]
+            for attempt in guardrail_attempts:
+                before = load_config()
+                gr = handle_standalone_rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "bookcast_config", "arguments": dict(attempt, action="set")}})
+                _assert(
+                    gr["result"]["isError"] and gr["result"]["structuredContent"]["error"] == "read_only_config_key" and load_config() == before,
+                    f"bookcast_config set {sorted(attempt)} rejected as read-only, config unchanged",
+                )
+            cfg_schema_props = next(t for t in tools if t["name"] == "bookcast_config")["inputSchema"]["properties"]
+            _assert(not ({"agent_allow_input", "agent_mcp_enabled", "agent_remote_token", "confirm"} & set(cfg_schema_props)), "bookcast_config schema offers no guardrail keys")
+            still_blocked = handle_standalone_rpc({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "bookcast_input", "arguments": {"action": "click", "confirm": True}}})
+            _assert(still_blocked["result"]["structuredContent"]["error"] == "agent_input_disabled", "bookcast_input stays disabled after API attempts to enable it")
+
+            # The owner can still opt in on the machine by editing the config file
+            owner_cfg = load_config()
+            owner_cfg["agent_allow_input"] = True
+            save_config(owner_cfg)
+            owner_on = handle_standalone_rpc({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "bookcast_input", "arguments": {"action": "click"}}})
+            _assert(owner_on["result"]["structuredContent"]["error"] == "confirmation_required", "file-set agent_allow_input is honoured (confirm acknowledgement still requested)")
+            owner_cfg["agent_allow_input"] = False
+            save_config(owner_cfg)
 
             # 3b. Helper-execution hardening: read-only executable path, validated preset arguments
             def _call(tool: str, arguments: Dict[str, Any]) -> Dict[str, Any]:

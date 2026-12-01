@@ -28,10 +28,10 @@ Use this skill whenever the user wants to inspect, prepare, optimize, or control
 - **Black out physical monitors privately:** `bookcast_privacy_curtain(action="enable")` (excluded from `ScreenCaptureKit` via `sharingType = .none`)
 - **Wake Mac / prevent sleep:** `bookcast_awake(action="wake" | "keep_awake_on" | "keep_awake_off")`
 - **Clipboard sync:** `bookcast_clipboard(action="get" | "set", text="...")`
-- **Read/update persistent defaults:** `bookcast_config(action="get" | "set", ...)`
+- **Read/update persistent defaults:** `bookcast_config(action="get" | "set", ...)` (host name and default encoder settings only; guardrail keys and `displayplacer_path` are read-only)
 
 ## Safety Guardrails
 
-- **Never inject synthetic input (`bookcast_input`) unless the user explicitly requested it.** `bookcast_input` is disabled by default (`agent_allow_input: false`) and always requires `confirm: true`. Do not silently flip `agent_allow_input` to `true` without explicit user approval.
+- **Never inject synthetic input (`bookcast_input`) unless the user explicitly requested it.** `bookcast_input` is disabled by default (`agent_allow_input: false`). You cannot enable it: `agent_allow_input`, `agent_mcp_enabled`, and `agent_remote_token` are read-only through MCP/REST (`read_only_config_key`). If the user wants synthetic input, tell them to set `"agent_allow_input": true` in `~/.config/bookcast/config.json` on the Mac themselves. `confirm: true` on each call is an acknowledgement, not a substitute for the user's request.
 - **No Secrets Leakage:** Never echo or commit `~/.config/bookcast/token` or `agent_remote_token`. `bookcast://config` and `bookcast_config(action="get")` automatically redact all token/secret keys.
 - **Self-Recovery:** If `bookcast_status` reports `permissions.screen_recording == false` or `permissions.accessibility == false`, run `bookcast_diagnostics` and surface the exact macOS System Settings path to the user.
