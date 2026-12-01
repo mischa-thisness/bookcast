@@ -22,7 +22,7 @@ Use this skill whenever the user wants to inspect, prepare, optimize, or control
 - **Full state snapshot (read-only):** `bookcast_status`
 - **Permission, codec & Tailscale audit (read-only):** `bookcast_diagnostics`
 - **Prepare mobile / clamshell display:** `bookcast_virtual_display(action="enable", profile="phone")` (20:9 HiDPI `2992x1344@120Hz`) or `profile="16:9"` (`3840x2160@120Hz`)
-- **Switch physical monitor layout:** `bookcast_display_preset(action="apply", preset="phone" | "desk")` (or `action="list"` / `action="save"`)
+- **Switch physical monitor layout:** `bookcast_display_preset(action="apply", preset="phone" | "desk")` runs a saved preset by name (or `action="list"` / `action="save"` with validated `displayplacer` display specs; `apply` takes no inline `args`)
 - **Tune VideoToolbox stream quality:** `bookcast_stream(action="set_encoder", codec="hevc", fps=120, bitrate_mbps=24, sharp_text_2x=true, audio_enabled=false)`
 - **Black out physical monitors privately:** `bookcast_privacy_curtain(action="enable")` (excluded from `ScreenCaptureKit` via `sharingType = .none`)
 - **Wake Mac / prevent sleep:** `bookcast_awake(action="wake" | "keep_awake_on" | "keep_awake_off")`

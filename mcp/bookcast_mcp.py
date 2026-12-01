@@ -28,6 +28,7 @@ import http.server
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -271,30 +272,114 @@ def probe_live_health(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 # Local Tool & System Probes (Standalone Fallback)
 # ---------------------------------------------------------------------------
 
-def find_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> str:
+# Fixed allow-list of locations the displayplacer helper may be launched from (Homebrew arm64 /
+# Intel, MacPorts, system). A free-form path is never executed: DISPLAYPLACER_BIN and the
+# displayplacer_path config key can only pick one of these entries, and neither is writable
+# through the agent API. Mirrors BookCastConfigStore.displayplacerAllowedPaths in Swift.
+DISPLAYPLACER_ALLOWED_PATHS: Tuple[str, ...] = (
+    "/opt/homebrew/bin/displayplacer",
+    "/usr/local/bin/displayplacer",
+    "/opt/local/bin/displayplacer",
+    "/usr/bin/displayplacer",
+)
+
+MAX_DISPLAY_PRESET_ARGS = 16
+MAX_DISPLAY_PRESET_ARG_LENGTH = 512
+
+# One space-separated token of a displayplacer display spec, e.g. "res:1920x1080".
+_DISPLAYPLACER_TOKEN_RE = re.compile(
+    r"(?:id:[A-Za-z0-9-]{1,64}(?:\+[A-Za-z0-9-]{1,64}){0,15}"
+    r"|res:[0-9]{3,5}x[0-9]{3,5}"
+    r"|hz:[0-9]{1,3}(?:\.[0-9]{1,3})?"
+    r"|color_depth:[0-9]{1,2}"
+    r"|enabled:(?:true|false)"
+    r"|scaling:(?:on|off)"
+    r"|origin:\(-?[0-9]{1,6},-?[0-9]{1,6}\)"
+    r"|degree:(?:0|90|180|270)"
+    r"|mode:[0-9]{1,4}"
+    r"|quiet:(?:true|false))"
+)
+_PRESET_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,47}")
+
+
+def is_valid_display_preset_name(name: Any) -> bool:
+    return isinstance(name, str) and _PRESET_NAME_RE.fullmatch(name) is not None
+
+
+def validate_displayplacer_args(args: Any) -> Optional[str]:
+    """Validate preset arguments against the displayplacer display-spec grammar.
+
+    Every argument must be one spec that starts with ``id:`` and consists only of the known
+    ``key:value`` tokens, so nothing that looks like an option (leading ``-``), a path or a
+    shell fragment can reach the child process. Returns None when valid, else a reason.
+    """
+    if not isinstance(args, list) or not args:
+        return "Preset args must be a non-empty array of displayplacer display specs."
+    if len(args) > MAX_DISPLAY_PRESET_ARGS:
+        return f"Too many display specs (maximum {MAX_DISPLAY_PRESET_ARGS})."
+    for i, arg in enumerate(args):
+        label = f"args[{i}]"
+        if not isinstance(arg, str):
+            return f"{label} must be a string."
+        if not arg or len(arg.encode("utf-8")) > MAX_DISPLAY_PRESET_ARG_LENGTH:
+            return f"{label} must be 1-{MAX_DISPLAY_PRESET_ARG_LENGTH} bytes long."
+        tokens = [t for t in arg.split(" ") if t]
+        if not tokens or not tokens[0].startswith("id:"):
+            return f"{label} must start with 'id:<screen id>'."
+        seen = set()
+        for token in tokens:
+            if _DISPLAYPLACER_TOKEN_RE.fullmatch(token) is None:
+                return f"{label} contains an unsupported token (allowed: id, res, hz, color_depth, enabled, scaling, origin, degree, mode, quiet)."
+            key = token.split(":", 1)[0]
+            if key in seen:
+                return f"{label} repeats the '{key}:' token."
+            seen.add(key)
+    return None
+
+
+def resolve_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, bool]:
+    """Return (path, ignored_custom_path). Only allow-listed locations are ever returned."""
+    requested: List[str] = []
     env = os.environ.get("DISPLAYPLACER_BIN", "").strip()
-    if env and os.path.isfile(env) and os.access(env, os.X_OK):
-        return env
+    if env:
+        requested.append(env)
     c = cfg if cfg is not None else load_config()
-    custom = str(c.get("displayplacer_path", "")).strip()
+    custom = str(c.get("displayplacer_path", "") or "").strip()
     if custom:
-        expanded = os.path.expanduser(custom)
-        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
-            return expanded
-    for candidate in ("/opt/homebrew/bin/displayplacer", "/usr/local/bin/displayplacer", shutil.which("displayplacer") or ""):
-        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return ""
+        requested.append(os.path.expanduser(custom))
+
+    def _usable(path: str) -> bool:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+
+    ignored = False
+    resolved = ""
+    for candidate in requested:
+        if candidate not in DISPLAYPLACER_ALLOWED_PATHS:
+            ignored = True
+            continue
+        if not resolved and _usable(candidate):
+            resolved = candidate
+    if not resolved:
+        for candidate in DISPLAYPLACER_ALLOWED_PATHS:
+            if _usable(candidate):
+                resolved = candidate
+                break
+    return resolved, ignored
+
+
+def find_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> str:
+    return resolve_displayplacer(cfg)[0]
 
 
 def inspect_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     c = cfg if cfg is not None else load_config()
     presets = c.get("display_presets") if isinstance(c.get("display_presets"), dict) else {}
-    bin_path = find_displayplacer(c)
+    bin_path, ignored_custom = resolve_displayplacer(c)
     if not bin_path:
         return {
             "installed": False,
             "path": "",
+            "custom_path_ignored": ignored_custom,
             "persistent_ids": [],
             "configured_presets": sorted(presets.keys()),
         }
@@ -314,6 +399,7 @@ def inspect_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     return {
         "installed": True,
         "path": bin_path,
+        "custom_path_ignored": ignored_custom,
         "persistent_ids": ids,
         "current_command": current_cmd,
         "configured_presets": sorted(presets.keys()),
@@ -440,15 +526,15 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "bookcast_display_preset",
         "Manage Displayplacer Display Presets",
-        "Apply, list, or save physical display resolution/layout presets via displayplacer ('phone', 'desk', or custom named presets in ~/.config/bookcast/config.json).",
+        "Apply, list, or save physical display resolution/layout presets via displayplacer ('phone', 'desk', or custom named presets in ~/.config/bookcast/config.json). 'apply' changes the Mac's display resolution and arrangement and runs saved presets only; 'save' accepts validated displayplacer display specs only.",
         {
             "action": _prop("string", "Preset action (default: apply).", ["apply", "list", "save"]),
             "preset": _prop("string", "Preset name (e.g. 'phone', 'desk', or custom name)."),
-            "args": {"type": "array", "items": {"type": "string"}, "description": "Optional displayplacer argument strings (required for action='save'; optional inline override for 'apply')."},
+            "args": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "displayplacer display specs for action='save' only (each 'id:<screen id> res:<w>x<h> hz:<n> color_depth:<n> enabled:<true|false> scaling:<on|off> origin:(<x>,<y>) degree:<0|90|180|270>'). Not accepted for 'apply'."},
             "description": _prop("string", "Optional human-readable preset description (for action='save')."),
         },
         read_only=False,
-        destructive=False,
+        destructive=True,
         idempotent=True,
     ),
     _tool(
@@ -515,7 +601,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "bookcast_config",
         "Read or Update BookCast Config",
-        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name, default encoder parameters, displayplacer path, and safety guardrails.",
+        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name, default encoder parameters, and safety guardrails. displayplacer_path is read-only here (edit the config file on the Mac).",
         {
             "action": _prop("string", "Config operation (default: get).", ["get", "set"]),
             "host_name": _prop("string", "Custom display hostname shown in PWA & status (blank = OS hostname)."),
@@ -527,7 +613,6 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "default_sharp_text": _prop("boolean", "Enable Sharp Text 2x by default."),
             "default_audio_enabled": _prop("boolean", "Enable system audio capture by default."),
             "default_virtual_display_profile": _prop("string", "Default virtual display profile.", ["phone", "16:9"]),
-            "displayplacer_path": _prop("string", "Optional custom path to displayplacer binary."),
             "agent_mcp_enabled": _prop("boolean", "Master enable/disable kill switch for MCP/REST agent endpoints."),
             "agent_allow_input": _prop("boolean", "Opt-in flag allowing bookcast_input (requires confirm=true when enabling)."),
             "confirm": _prop("boolean", "Required true when enabling agent_allow_input."),
@@ -782,6 +867,10 @@ def get_prompt_payload(name: str, args: Dict[str, Any]) -> Optional[Dict[str, An
     }
 
 
+# Config keys the agent API (MCP tools and REST) may read but never write.
+READ_ONLY_CONFIG_KEYS: Tuple[str, ...] = ("displayplacer_path",)
+
+
 def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config()
     if not is_agent_mcp_enabled(cfg):
@@ -808,6 +897,16 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             }
         if action != "set":
             return False, {"ok": False, "error": "invalid_action", "action": action, "supported": ["get", "set"]}
+
+        # Keys that select what BookCast executes are never writable through the agent API
+        rejected = [k for k in READ_ONLY_CONFIG_KEYS if args.get(k) is not None]
+        if rejected:
+            return False, {
+                "ok": False,
+                "error": "read_only_config_key",
+                "keys": rejected,
+                "hint": "These keys cannot be changed through MCP/REST. Edit ~/.config/bookcast/config.json on the Mac instead.",
+            }
 
         allow_in = _bool_arg(args, "agent_allow_input")
         if allow_in is True and _bool_arg(args, "confirm") is not True:
@@ -846,9 +945,6 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             v = args["default_virtual_display_profile"].strip().lower()
             cfg["default_virtual_display_profile"] = "16:9" if v in ("16:9", "16x9") else "phone"
             updated.append("default_virtual_display_profile")
-        if "displayplacer_path" in args and isinstance(args["displayplacer_path"], str):
-            cfg["displayplacer_path"] = args["displayplacer_path"].strip()
-            updated.append("displayplacer_path")
         if (mcp_on := _bool_arg(args, "agent_mcp_enabled")) is not None:
             cfg["agent_mcp_enabled"] = mcp_on
             updated.append("agent_mcp_enabled")
@@ -893,24 +989,52 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
         if action == "save":
             raw_args = args.get("args")
             if not isinstance(raw_args, list) or not raw_args or not all(isinstance(x, str) for x in raw_args):
-                return False, {"ok": False, "error": "missing_args", "hint": "Provide non-empty string list 'args'."}
+                return False, {"ok": False, "error": "missing_args", "hint": "Provide non-empty string list 'args' (displayplacer display specs, each starting with 'id:')."}
+            if not is_valid_display_preset_name(preset):
+                return False, {"ok": False, "error": "invalid_preset_name", "hint": "Preset names are 1-48 characters: letters, digits, space, '_', '.', '-' (starting with a letter or digit)."}
+            cleaned = [x.strip() for x in raw_args]
+            problem = validate_displayplacer_args(cleaned)
+            if problem:
+                return False, {
+                    "ok": False,
+                    "error": "invalid_preset_args",
+                    "detail": problem,
+                    "hint": "Each entry must be one displayplacer display spec such as 'id:<screen id> res:1920x1080 hz:60 color_depth:8 enabled:true scaling:on origin:(0,0) degree:0' (see `displayplacer list`).",
+                }
             presets = cfg.get("display_presets") if isinstance(cfg.get("display_presets"), dict) else {}
-            entry: Dict[str, Any] = {"args": raw_args}
+            entry: Dict[str, Any] = {"args": cleaned}
             if isinstance(args.get("description"), str) and args["description"].strip():
-                entry["description"] = args["description"].strip()
+                entry["description"] = args["description"].strip()[:200]
             presets[preset] = entry
             cfg["display_presets"] = presets
             save_config(cfg)
-            return True, {"ok": True, "preset": preset, "detail": f"Saved display preset '{preset}' ({len(raw_args)} specs)"}
+            return True, {"ok": True, "preset": preset, "detail": f"Saved display preset '{preset}' ({len(cleaned)} specs)"}
+        if action == "apply" and args.get("args") is not None:
+            # Only saved, validated presets run; an inline argument override is not accepted.
+            return False, {
+                "ok": False,
+                "error": "inline_args_not_supported",
+                "hint": "action='apply' runs a saved preset by name only. Store display specs first with action='save', then apply the preset.",
+            }
         if action == "apply" and platform.system() == "Darwin":
             bin_path = find_displayplacer(cfg)
             if not bin_path:
-                return False, {"ok": False, "error": "displayplacer_not_found", "hint": "Install via 'brew install displayplacer'."}
+                return False, {"ok": False, "error": "displayplacer_not_found", "hint": "Install via 'brew install displayplacer' (supported locations: " + ", ".join(DISPLAYPLACER_ALLOWED_PATHS) + ")."}
             presets = cfg.get("display_presets") if isinstance(cfg.get("display_presets"), dict) else {}
-            custom = args.get("args") if isinstance(args.get("args"), list) else None
-            use_args = custom or (presets.get(preset, {}).get("args") if isinstance(presets.get(preset), dict) else [])
-            if not use_args:
+            entry_cfg = presets.get(preset) if isinstance(presets.get(preset), dict) else {}
+            stored = entry_cfg.get("args")
+            if not stored:
                 return False, {"ok": False, "error": "preset_not_configured", "preset": preset}
+            use_args = [x.strip() if isinstance(x, str) else x for x in stored] if isinstance(stored, list) else stored
+            problem = validate_displayplacer_args(use_args)
+            if problem:
+                return False, {
+                    "ok": False,
+                    "error": "invalid_preset_args",
+                    "preset": preset,
+                    "detail": problem,
+                    "hint": "Fix display_presets in ~/.config/bookcast/config.json.",
+                }
             proc = subprocess.run([bin_path, *use_args], capture_output=True, text=True, timeout=8)
             ok = proc.returncode == 0
             return ok, {"ok": ok, "preset": preset, "detail": (proc.stdout or proc.stderr).strip()}
@@ -1241,7 +1365,7 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                         self._send_json(400, {"ok": False, "error": "invalid_json"})
                         return
                 ok, payload = execute_standalone_tool(tool_name, args)
-                code = 200 if ok else (403 if payload.get("error") == "agent_input_disabled" else 400)
+                code = 200 if ok else (403 if payload.get("error") in ("agent_input_disabled", "read_only_config_key") else 400)
                 self._send_json(code, payload)
                 return
 
@@ -1394,6 +1518,65 @@ def run_self_test() -> int:
 
             enable_no_confirm = handle_standalone_rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "bookcast_config", "arguments": {"action": "set", "agent_allow_input": True}}})
             _assert(enable_no_confirm["result"]["isError"] and enable_no_confirm["result"]["structuredContent"]["error"] == "confirmation_required", "enabling agent_allow_input requires confirm=true")
+
+            # 3b. Helper-execution hardening: read-only executable path, validated preset arguments
+            def _call(tool: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+                resp = handle_standalone_rpc({"jsonrpc": "2.0", "id": 30, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+                return resp["result"]
+
+            dp_set = _call("bookcast_config", {"action": "set", "displayplacer_path": "/bin/sh", "host_name": "changed-by-rejected-call"})
+            _assert(dp_set["isError"] and dp_set["structuredContent"]["error"] == "read_only_config_key", "bookcast_config set displayplacer_path rejected as read-only")
+            after_reject = load_config()
+            _assert(after_reject.get("displayplacer_path") == "" and after_reject.get("host_name") == "studio-mac", "rejected config call changes nothing")
+            _assert(
+                "displayplacer_path" not in next(t for t in tools if t["name"] == "bookcast_config")["inputSchema"]["properties"],
+                "bookcast_config schema does not offer displayplacer_path",
+            )
+            _assert(next(t for t in tools if t["name"] == "bookcast_display_preset")["annotations"]["destructiveHint"] is True, "bookcast_display_preset is annotated destructive")
+
+            good_spec = "id:SCREEN-" + uuid.uuid4().hex[:12].upper() + " res:1920x1080 hz:60 color_depth:8 enabled:true scaling:on origin:(0,0) degree:0"
+            for good in ([good_spec], ["id:1 mode:42 origin:(-1920,0) degree:90"], ["id:s4251086178+2 res:2560x1440 hz:59.94"]):
+                _assert(validate_displayplacer_args(good) is None, f"valid displayplacer spec accepted: {good[0][:28]}...")
+            bad_cases = [
+                ["-c", "echo pwned"],
+                ["--help"],
+                ["list"],
+                ["id:1 res:1920x1080; echo pwned"],
+                ["id:1 $(id)"],
+                ["id:1 res:1920x1080\nid:2"],
+                ["res:1920x1080 id:1"],
+                ["id:1 id:2"],
+                ["id:1 origin:(0,0) extra"],
+                ["id:../../bin/sh"],
+                [""],
+                [],
+                ["id:1"] * (MAX_DISPLAY_PRESET_ARGS + 1),
+                [42],
+                "id:1",
+            ]
+            for bad in bad_cases:
+                _assert(validate_displayplacer_args(bad) is not None, f"invalid displayplacer args rejected: {str(bad)[:40]!r}")
+
+            save_bad = _call("bookcast_display_preset", {"action": "save", "preset": "desk", "args": ["-c", "echo pwned"]})
+            _assert(save_bad["isError"] and save_bad["structuredContent"]["error"] == "invalid_preset_args", "bookcast_display_preset save rejects non-displayplacer args")
+            save_bad_name = _call("bookcast_display_preset", {"action": "save", "preset": "../x", "args": [good_spec]})
+            _assert(save_bad_name["isError"] and save_bad_name["structuredContent"]["error"] == "invalid_preset_name", "bookcast_display_preset save rejects bad preset name")
+            _assert(load_config()["display_presets"]["desk"]["args"] == [], "rejected preset save leaves config untouched")
+            save_ok = _call("bookcast_display_preset", {"action": "save", "preset": "desk", "args": ["  " + good_spec + " "]})
+            _assert(not save_ok["isError"] and load_config()["display_presets"]["desk"]["args"] == [good_spec], "bookcast_display_preset save stores validated, trimmed specs")
+            apply_inline = _call("bookcast_display_preset", {"action": "apply", "preset": "desk", "args": ["-c", "echo pwned"]})
+            _assert(apply_inline["isError"] and apply_inline["structuredContent"]["error"] == "inline_args_not_supported", "bookcast_display_preset apply refuses inline args")
+
+            orig_dp_env = os.environ.get("DISPLAYPLACER_BIN")
+            try:
+                os.environ["DISPLAYPLACER_BIN"] = sys.executable
+                dp_path, dp_ignored = resolve_displayplacer({"displayplacer_path": sys.executable})
+                _assert(dp_ignored and (dp_path == "" or dp_path in DISPLAYPLACER_ALLOWED_PATHS), "displayplacer path outside the allow-list is never resolved")
+            finally:
+                if orig_dp_env is None:
+                    os.environ.pop("DISPLAYPLACER_BIN", None)
+                else:
+                    os.environ["DISPLAYPLACER_BIN"] = orig_dp_env
 
             # 4. Ephemeral Streamable HTTP server smoke test (port 0)
             sid = "selftest-" + uuid.uuid4().hex[:8]

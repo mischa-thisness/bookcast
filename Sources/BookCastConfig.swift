@@ -196,28 +196,53 @@ final class BookCastConfigStore: @unchecked Sendable {
         return (cfg["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    func displayplacerPath() -> String {
+    /// Fixed allow-list of locations the `displayplacer` helper may be launched from
+    /// (Homebrew arm64 / Intel, MacPorts, system). BookCast never executes a free-form path:
+    /// `DISPLAYPLACER_BIN` and the `displayplacer_path` config key can only pick one of these
+    /// entries, and neither is writable through the agent API.
+    static let displayplacerAllowedPaths: [String] = [
+        "/opt/homebrew/bin/displayplacer",
+        "/usr/local/bin/displayplacer",
+        "/opt/local/bin/displayplacer",
+        "/usr/bin/displayplacer",
+    ]
+
+    /// Resolves the displayplacer binary. `ignoredCustomPath` is true when `DISPLAYPLACER_BIN`
+    /// or `displayplacer_path` names a location outside the allow-list (it is then not used).
+    func resolveDisplayplacer() -> (path: String, ignoredCustomPath: Bool) {
+        let fm = FileManager.default
+        var requested: [String] = []
         if let env = ProcessInfo.processInfo.environment["DISPLAYPLACER_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !env.isEmpty, FileManager.default.isExecutableFile(atPath: env) {
-            return env
+           !env.isEmpty {
+            requested.append(env)
         }
         let cfg = loadRaw()
         if let configured = (cfg["displayplacer_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !configured.isEmpty {
-            let expanded = (configured as NSString).expandingTildeInPath
-            if FileManager.default.isExecutableFile(atPath: expanded) {
-                return expanded
+            requested.append((configured as NSString).expandingTildeInPath)
+        }
+        var ignored = false
+        var resolved = ""
+        for candidate in requested {
+            guard Self.displayplacerAllowedPaths.contains(candidate) else {
+                ignored = true
+                continue
+            }
+            if resolved.isEmpty, fm.isExecutableFile(atPath: candidate) {
+                resolved = candidate
             }
         }
-        let candidates = [
-            "/opt/homebrew/bin/displayplacer",
-            "/usr/local/bin/displayplacer",
-            "/usr/bin/displayplacer",
-        ]
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
-            return path
+        if resolved.isEmpty {
+            for path in Self.displayplacerAllowedPaths where fm.isExecutableFile(atPath: path) {
+                resolved = path
+                break
+            }
         }
-        return ""
+        return (resolved, ignored)
+    }
+
+    func displayplacerPath() -> String {
+        resolveDisplayplacer().path
     }
 
     func displayPresets() -> [String: [String: Any]] {

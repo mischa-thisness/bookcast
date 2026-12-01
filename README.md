@@ -101,12 +101,12 @@ python3 mcp/bookcast_mcp.py --print-config [http|stdio|claude|cursor|antigravity
 | `bookcast_status` | Yes | Port, WS/SSE clients, capture state, codec/fps/bitrate/sharp-text, displays, virtual display, curtain, awake, TCC permissions, guardrails |
 | `bookcast_stream` | No | `start`, `stop`, `restart`, `set_encoder`, `request_keyframe`, `status` (`h264`/`hevc`, `15`–`120` fps, bitrate Mbps, `sharp_text_2x`, `audio_enabled`) |
 | `bookcast_virtual_display` | No | `enable` (`phone`/`pixel` 20:9 or `16:9` 120Hz HiDPI), `disable`, `toggle`, `status` via `CGVirtualDisplay` |
-| `bookcast_display_preset` | No | `apply`, `list`, or `save` physical display presets (`phone`, `desk`, or custom `displayplacer` specs) |
+| `bookcast_display_preset` | No *(Destructive)* | `apply` a saved preset by name, `list`, or `save` physical display presets (`phone`, `desk`, or custom validated `displayplacer` display specs; no inline arguments on `apply`) |
 | `bookcast_privacy_curtain` | No | `enable`, `disable`, `toggle`, `status` for native `NSWindow` (`sharingType = .none`) Privacy Curtain |
 | `bookcast_awake` | No | `wake` (`caffeinate -u -t 5`), `keep_awake_on`, `keep_awake_off` (`caffeinate -d -i`), `status` |
 | `bookcast_clipboard` | No | `get` or `set` host macOS `NSPasteboard` clipboard text |
 | `bookcast_input` | No *(Opt-In)* | Inject `move`, `click`, `scroll`, `key`, `combo`, `text` via `CGEvent` — **gated by `agent_allow_input: true` (default `false`) + `confirm: true`** |
-| `bookcast_config` | No | `get` (tokens redacted) or `set` host name, default codec/fps/bitrate, displayplacer path, and safety guardrails |
+| `bookcast_config` | No | `get` (tokens redacted) or `set` host name, default codec/fps/bitrate, and safety guardrails (`displayplacer_path` is read-only through the API) |
 | `bookcast_diagnostics` | Yes | Verify Screen Recording, Accessibility, VideoToolbox H.264/HEVC, `CGVirtualDisplay`, `displayplacer`, and `tailscale serve` |
 
 - **4 Live Resources (`resources/read`):** `bookcast://status`, `bookcast://displays`, `bookcast://encoder`, `bookcast://config` *(tokens redacted)*.
@@ -278,6 +278,10 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/book
 ### Setting Up Custom `displayplacer` Presets
 
 Run `displayplacer list` on your Mac to inspect your persistent screen IDs and current layout command, then paste the display spec arguments into `display_presets.phone.args` and `display_presets.desk.args` (or save them via `bookcast_display_preset(action="save", ...)`). BookCast automatically filters presets to whichever monitors are currently connected across docked, undocked, and clamshell states.
+
+Preset arguments are validated before they are saved and again before they run: each entry must be a single display spec that starts with `id:` and contains only the `displayplacer` tokens `id`, `res`, `hz`, `color_depth`, `enabled`, `scaling`, `origin`, `degree`, `mode`, and `quiet`. Anything else is rejected (`invalid_preset_args`), and `apply` runs saved presets only.
+
+`displayplacer` itself is launched only from a fixed list of install locations: `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`, or `/usr/bin`. The `displayplacer_path` key (and the `DISPLAYPLACER_BIN` environment variable) can select one of these locations but cannot point anywhere else, and the key cannot be changed through MCP or REST.
 
 ### Environment Variables
 

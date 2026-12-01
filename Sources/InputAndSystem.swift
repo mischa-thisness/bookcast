@@ -252,13 +252,82 @@ final class InputAndSystem: @unchecked Sendable {
         }
     }
 
+    // MARK: - displayplacer presets (validated arguments, allow-listed binary)
+
+    static let maxDisplayPresetArgs = 16
+    static let maxDisplayPresetArgLength = 512
+
+    /// One whitespace-separated token of a displayplacer display spec, e.g. `res:1920x1080`.
+    private static let displayplacerTokenRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\A(?:id:[A-Za-z0-9-]{1,64}(?:\+[A-Za-z0-9-]{1,64}){0,15}"#
+            + #"|res:[0-9]{3,5}x[0-9]{3,5}"#
+            + #"|hz:[0-9]{1,3}(?:\.[0-9]{1,3})?"#
+            + #"|color_depth:[0-9]{1,2}"#
+            + #"|enabled:(?:true|false)"#
+            + #"|scaling:(?:on|off)"#
+            + #"|origin:\(-?[0-9]{1,6},-?[0-9]{1,6}\)"#
+            + #"|degree:(?:0|90|180|270)"#
+            + #"|mode:[0-9]{1,4}"#
+            + #"|quiet:(?:true|false))\z"#
+    )
+
+    private static let presetNameRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\A[A-Za-z0-9][A-Za-z0-9 _.-]{0,47}\z"#
+    )
+
+    private static func fullyMatches(_ regex: NSRegularExpression?, _ text: String) -> Bool {
+        guard let regex = regex else { return false }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
+
+    static func isValidDisplayPresetName(_ name: String) -> Bool {
+        fullyMatches(presetNameRegex, name)
+    }
+
+    /// Validates preset arguments against the displayplacer display-spec grammar. Every argument
+    /// must be one spec that starts with `id:` and consists only of the known `key:value` tokens,
+    /// so nothing that looks like an option (leading `-`), a path or a shell fragment can reach
+    /// the child process. Returns nil when valid, otherwise a human-readable reason.
+    static func validateDisplayplacerArgs(_ args: [String]) -> String? {
+        guard !args.isEmpty else {
+            return "Preset args must be a non-empty array of displayplacer display specs."
+        }
+        guard args.count <= maxDisplayPresetArgs else {
+            return "Too many display specs (maximum \(maxDisplayPresetArgs))."
+        }
+        for (i, arg) in args.enumerated() {
+            let label = "args[\(i)]"
+            guard !arg.isEmpty, arg.utf8.count <= maxDisplayPresetArgLength else {
+                return "\(label) must be 1-\(maxDisplayPresetArgLength) bytes long."
+            }
+            let tokens = arg.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+            guard let first = tokens.first, first.hasPrefix("id:") else {
+                return "\(label) must start with 'id:<screen id>'."
+            }
+            var seenKeys = Set<String>()
+            for token in tokens {
+                guard fullyMatches(displayplacerTokenRegex, token) else {
+                    return "\(label) contains an unsupported token (allowed: id, res, hz, color_depth, enabled, scaling, origin, degree, mode, quiet)."
+                }
+                let key = String(token.prefix(while: { $0 != ":" }))
+                guard seenKeys.insert(key).inserted else {
+                    return "\(label) repeats the '\(key):' token."
+                }
+            }
+        }
+        return nil
+    }
+
     /// Queries currently connected persistent screen IDs via `displayplacer list`.
     func inspectDisplayplacer() -> [String: Any] {
-        let bin = BookCastConfigStore.shared.displayplacerPath()
+        let resolution = BookCastConfigStore.shared.resolveDisplayplacer()
+        let bin = resolution.path
         guard !bin.isEmpty else {
             return [
                 "installed": false,
                 "path": "",
+                "custom_path_ignored": resolution.ignoredCustomPath,
                 "persistent_ids": [] as [String],
                 "configured_presets": Array(BookCastConfigStore.shared.displayPresets().keys).sorted(),
             ]
@@ -294,6 +363,7 @@ final class InputAndSystem: @unchecked Sendable {
         return [
             "installed": true,
             "path": bin,
+            "custom_path_ignored": resolution.ignoredCustomPath,
             "persistent_ids": ids,
             "current_command": currentCommand,
             "configured_presets": Array(BookCastConfigStore.shared.displayPresets().keys).sorted(),
@@ -316,12 +386,14 @@ final class InputAndSystem: @unchecked Sendable {
         return regex.stringByReplacingMatches(in: arg, options: [], range: range, withTemplate: "origin:(0,0)")
     }
 
-    /// Applies a configured display preset from `~/.config/bookcast/config.json` (or explicit `customArgs`),
-    /// filtering automatically to currently attached persistent screen IDs across docked, undocked, and clamshell topologies.
-    func applyDisplayPreset(_ preset: String, customArgs: [String]? = nil) -> (Bool, String) {
+    /// Applies a saved display preset from `~/.config/bookcast/config.json`, filtering automatically to
+    /// currently attached persistent screen IDs across docked, undocked, and clamshell topologies.
+    /// Only saved presets run: there is no caller-supplied argument override, and stored arguments are
+    /// re-validated against the displayplacer grammar before anything is executed.
+    func applyDisplayPreset(_ preset: String) -> (Bool, String) {
         let bin = BookCastConfigStore.shared.displayplacerPath()
         guard !bin.isEmpty else {
-            return (false, "displayplacer not found (install via 'brew install displayplacer' or set displayplacer_path in ~/.config/bookcast/config.json)")
+            return (false, "displayplacer not found in a supported location (\(BookCastConfigStore.displayplacerAllowedPaths.joined(separator: ", "))); install via 'brew install displayplacer'")
         }
 
         let normName = preset.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -332,13 +404,12 @@ final class InputAndSystem: @unchecked Sendable {
         let attached = Set(attachedList)
 
         var rawArgs: [String] = []
-        if let custom = customArgs, !custom.isEmpty {
-            rawArgs = custom
-        } else {
-            let presets = BookCastConfigStore.shared.displayPresets()
-            if let entry = presets[presetKey] ?? presets[presetKey.lowercased()],
-               let arr = entry["args"] as? [String], !arr.isEmpty {
-                rawArgs = arr
+        let presets = BookCastConfigStore.shared.displayPresets()
+        if let entry = presets[presetKey] ?? presets[presetKey.lowercased()],
+           let arr = entry["args"] as? [String], !arr.isEmpty {
+            rawArgs = arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let problem = Self.validateDisplayplacerArgs(rawArgs) {
+                return (false, "Display preset '\(presetKey)' was not applied: \(problem) Fix display_presets in ~/.config/bookcast/config.json.")
             }
         }
 
@@ -371,6 +442,11 @@ final class InputAndSystem: @unchecked Sendable {
             return (false, "No matching display preset arguments for '\(presetKey)'. \(hintIds)")
         }
 
+        // Final gate on exactly what is handed to the child process (also covers the built-in fallback)
+        if let problem = Self.validateDisplayplacerArgs(args) {
+            return (false, "Display preset '\(presetKey)' was not applied: \(problem)")
+        }
+
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
         p.arguments = args
@@ -397,23 +473,24 @@ final class InputAndSystem: @unchecked Sendable {
 
     func saveDisplayPreset(name: String, args: [String], description: String? = nil) -> (Bool, String) {
         let key = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            return (false, "Preset name cannot be empty")
+        guard Self.isValidDisplayPresetName(key) else {
+            return (false, "Preset name must be 1-48 characters: letters, digits, space, '_', '.', '-' (starting with a letter or digit)")
         }
-        guard !args.isEmpty else {
-            return (false, "Preset args must be a non-empty array of displayplacer argument strings")
+        let cleaned = args.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let problem = Self.validateDisplayplacerArgs(cleaned) {
+            return (false, problem)
         }
         BookCastConfigStore.shared.update { cfg in
             var presets = (cfg["display_presets"] as? [String: Any]) ?? [:]
-            var entry: [String: Any] = ["args": args]
-            if let desc = description, !desc.isEmpty {
-                entry["description"] = desc
+            var entry: [String: Any] = ["args": cleaned]
+            if let desc = description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+                entry["description"] = String(desc.prefix(200))
             }
             presets[key] = entry
             cfg["display_presets"] = presets
         }
         onStateChanged?()
-        return (true, "Saved display preset '\(key)' (\(args.count) display spec\(args.count == 1 ? "" : "s"))")
+        return (true, "Saved display preset '\(key)' (\(cleaned.count) display spec\(cleaned.count == 1 ? "" : "s"))")
     }
 
     private func flagsFrom(_ mods: [String]) -> CGEventFlags {

@@ -84,12 +84,12 @@ python3 mcp/bookcast_mcp.py --print-config vscode
 | `bookcast_status` | Yes | No | Unified live snapshot: port, WS/SSE clients, capture state, encoder, displays, virtual display, Privacy Curtain, keep-awake, TCC permissions, safety flags |
 | `bookcast_stream` | No | No | `start`, `stop`, `restart`, `set_encoder`, `request_keyframe`, `status` — codec (`h264`/`hevc`), fps (`15`–`120`), bitrate Mbps, resolution, `sharp_text_2x`, `audio_enabled`, `display_index` |
 | `bookcast_virtual_display` | No | No | `enable` (`phone`/`pixel` 20:9 HiDPI `2992x1344@120Hz` or `16:9` `3840x2160@120Hz`), `disable`, `toggle`, `status` via `CGVirtualDisplay` |
-| `bookcast_display_preset` | No | No | `apply`, `list`, or `save` physical display layout presets (`phone`, `desk`, or custom `displayplacer` specs) |
+| `bookcast_display_preset` | No | **Yes** | `apply` a saved preset by name (changes display resolution and arrangement), `list`, or `save` physical display layout presets (`phone`, `desk`, or custom validated `displayplacer` display specs; `apply` takes no inline `args`) |
 | `bookcast_privacy_curtain` | No | No | `enable`, `disable`, `toggle`, `status` on native borderless black `NSWindow` (`sharingType = .none`) Privacy Curtain |
 | `bookcast_awake` | No | No | `wake` (`caffeinate -u -t 5`), `keep_awake_on`, `keep_awake_off` (`caffeinate -d -i`), `status` |
 | `bookcast_clipboard` | No | No | `get` or `set` macOS `NSPasteboard` clipboard text |
 | `bookcast_input` | No | **Yes (Opt-In)** | Inject `move`, `click`, `mouse_down`, `mouse_up`, `scroll`, `key`, `combo`, `text` via `CGEvent` — **strictly gated by `agent_allow_input: true` (default `false`) AND `confirm: true`** |
-| `bookcast_config` | No | No | `get` (tokens redacted) or `set` host display name, default codec/fps/bitrate, displayplacer path, and safety guardrails in `~/.config/bookcast/config.json` |
+| `bookcast_config` | No | No | `get` (tokens redacted) or `set` host display name, default codec/fps/bitrate, and safety guardrails in `~/.config/bookcast/config.json` (`displayplacer_path` is read-only: `read_only_config_key`, HTTP `403`) |
 | `bookcast_diagnostics` | Yes | No | Verify Screen Recording & Accessibility TCC trust, VideoToolbox H.264/HEVC hardware support, `CGVirtualDisplay`, `displayplacer`, and `tailscale serve` |
 
 ### 4 Live Resources (`resources/read`)
@@ -139,6 +139,7 @@ curl -N http://127.0.0.1:18790/api/v1/events
 - **Browser CSRF / DNS-Rebinding Defense:** Any request carrying a browser `Origin:` header is immediately rejected with `403 Forbidden` (`browser_origin_forbidden`), and all responses carry `Cache-Control: no-store`.
 - **Master Kill Switch (`agent_mcp_enabled`):** Set `"agent_mcp_enabled": false` in `~/.config/bookcast/config.json` (or `BOOKCAST_AGENT_MCP_ENABLED=false`) to immediately disable `/mcp` and `/api/v1/*` (`503`).
 - **Opt-In Synthetic Input (`agent_allow_input`):** Disabled by default (`false`). `bookcast_input` requires BOTH `"agent_allow_input": true` in config AND `"confirm": true` on every call, plus macOS Accessibility permission.
+- **Fixed Helper Binary & Validated Preset Arguments:** `displayplacer` is launched only from `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`, or `/usr/bin`; `displayplacer_path` / `DISPLAYPLACER_BIN` can only select one of those and cannot be set through the API. `bookcast_display_preset` accepts only `displayplacer` display specs (`id:` first, then `res`/`hz`/`color_depth`/`enabled`/`scaling`/`origin`/`degree`/`mode`/`quiet` tokens) on `save`, re-validates stored presets before running them, and rejects inline `args` on `apply` (`inline_args_not_supported`).
 - **Secret Redaction:** `bookcast://config`, `GET /api/v1/config`, and `bookcast_config(action="get")` automatically redact any `*token*`, `*secret*`, `*password*`, or `*api_key*` field.
 
 ## Self-Test

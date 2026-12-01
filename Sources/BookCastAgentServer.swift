@@ -273,7 +273,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 let code: Int
                 if ok {
                     code = 200
-                } else if (payload["error"] as? String) == "agent_input_disabled" {
+                } else if let err = payload["error"] as? String, err == "agent_input_disabled" || err == "read_only_config_key" {
                     code = 403
                 } else {
                     code = 400
@@ -547,14 +547,33 @@ final class BookCastAgentServer: @unchecked Sendable {
             ])
         case "save":
             guard let rawArgs = args["args"] as? [String], !rawArgs.isEmpty else {
-                return (false, ["ok": false, "error": "missing_args", "hint": "Provide non-empty string array 'args' (displayplacer spec arguments)."])
+                return (false, ["ok": false, "error": "missing_args", "hint": "Provide non-empty string array 'args' (displayplacer display specs, each starting with 'id:')."])
+            }
+            guard InputAndSystem.isValidDisplayPresetName(preset) else {
+                return (false, ["ok": false, "error": "invalid_preset_name", "hint": "Preset names are 1-48 characters: letters, digits, space, '_', '.', '-' (starting with a letter or digit)."])
+            }
+            let cleanedArgs = rawArgs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let problem = InputAndSystem.validateDisplayplacerArgs(cleanedArgs) {
+                return (false, [
+                    "ok": false,
+                    "error": "invalid_preset_args",
+                    "detail": problem,
+                    "hint": "Each entry must be one displayplacer display spec such as 'id:<screen id> res:1920x1080 hz:60 color_depth:8 enabled:true scaling:on origin:(0,0) degree:0' (see `displayplacer list`).",
+                ])
             }
             let desc = args["description"] as? String
-            let (ok, msg) = input.saveDisplayPreset(name: preset, args: rawArgs, description: desc)
+            let (ok, msg) = input.saveDisplayPreset(name: preset, args: cleanedArgs, description: desc)
             return (ok, ["ok": ok, "preset": preset, "detail": msg])
         case "apply":
-            let customArgs = args["args"] as? [String]
-            let (ok, msg) = input.applyDisplayPreset(preset, customArgs: customArgs)
+            // Only saved, validated presets run; an inline argument override is not accepted.
+            if args["args"] != nil {
+                return (false, [
+                    "ok": false,
+                    "error": "inline_args_not_supported",
+                    "hint": "action='apply' runs a saved preset by name only. Store display specs first with action='save', then apply the preset.",
+                ])
+            }
+            let (ok, msg) = input.applyDisplayPreset(preset)
             if ok && capture.isCaptureRunning() {
                 capture.restart()
             }
@@ -734,6 +753,9 @@ final class BookCastAgentServer: @unchecked Sendable {
         }
     }
 
+    /// Config keys the agent API (MCP tools and REST) may read but never write.
+    static let readOnlyConfigKeys: [String] = ["displayplacer_path"]
+
     private func executeConfig(_ args: [String: Any]) -> (Bool, [String: Any]) {
         let action = ((args["action"] as? String) ?? "get").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if action == "get" {
@@ -746,6 +768,17 @@ final class BookCastAgentServer: @unchecked Sendable {
         }
         guard action == "set" else {
             return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["get", "set"]])
+        }
+
+        // Keys that select what BookCast executes are never writable through the agent API
+        let rejected = Self.readOnlyConfigKeys.filter { args[$0] != nil }
+        if !rejected.isEmpty {
+            return (false, [
+                "ok": false,
+                "error": "read_only_config_key",
+                "keys": rejected,
+                "hint": "These keys cannot be changed through MCP/REST. Edit ~/.config/bookcast/config.json on the Mac instead.",
+            ])
         }
 
         // Security guardrail: require explicit confirm=true when enabling synthetic input or disabling MCP
@@ -794,10 +827,6 @@ final class BookCastAgentServer: @unchecked Sendable {
             if let vdp = args["default_virtual_display_profile"] as? String {
                 cfg["default_virtual_display_profile"] = VirtualDisplayManager.normalizeProfile(vdp)
                 updatedKeys.append("default_virtual_display_profile")
-            }
-            if let dp = args["displayplacer_path"] as? String {
-                cfg["displayplacer_path"] = dp.trimmingCharacters(in: .whitespacesAndNewlines)
-                updatedKeys.append("displayplacer_path")
             }
             if let mcpOn = Self.boolArg(args, "agent_mcp_enabled") {
                 cfg["agent_mcp_enabled"] = mcpOn
@@ -1222,15 +1251,15 @@ final class BookCastAgentServer: @unchecked Sendable {
         makeTool(
             "bookcast_display_preset",
             title: "Manage Displayplacer Display Presets",
-            description: "Apply, list, or save physical display resolution/layout presets via displayplacer ('phone', 'desk', or custom named presets in ~/.config/bookcast/config.json).",
+            description: "Apply, list, or save physical display resolution/layout presets via displayplacer ('phone', 'desk', or custom named presets in ~/.config/bookcast/config.json). 'apply' changes the Mac's display resolution and arrangement and runs saved presets only; 'save' accepts validated displayplacer display specs only.",
             properties: [
                 "action": prop("string", "Preset action (default: apply).", enumVals: ["apply", "list", "save"]),
                 "preset": prop("string", "Preset name (e.g. 'phone', 'desk', or custom name)."),
-                "args": ["type": "array", "items": ["type": "string"], "description": "Optional displayplacer argument strings (required for action='save'; optional inline override for 'apply')."],
+                "args": ["type": "array", "items": ["type": "string"], "maxItems": 16, "description": "displayplacer display specs for action='save' only (each 'id:<screen id> res:<w>x<h> hz:<n> color_depth:<n> enabled:<true|false> scaling:<on|off> origin:(<x>,<y>) degree:<0|90|180|270>'). Not accepted for 'apply'."],
                 "description": prop("string", "Optional human-readable preset description (for action='save')."),
             ],
             readOnly: false,
-            destructive: false,
+            destructive: true,
             idempotent: true
         ),
         makeTool(
@@ -1297,7 +1326,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         makeTool(
             "bookcast_config",
             title: "Read or Update BookCast Config",
-            description: "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name, default encoder parameters, displayplacer path, and safety guardrails.",
+            description: "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name, default encoder parameters, and safety guardrails. displayplacer_path is read-only here (edit the config file on the Mac).",
             properties: [
                 "action": prop("string", "Config operation (default: get).", enumVals: ["get", "set"]),
                 "host_name": prop("string", "Custom display hostname shown in PWA & status (blank = macOS localizedName)."),
@@ -1309,7 +1338,6 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "default_sharp_text": prop("boolean", "Enable Sharp Text 2x by default."),
                 "default_audio_enabled": prop("boolean", "Enable system audio capture by default."),
                 "default_virtual_display_profile": prop("string", "Default virtual display profile.", enumVals: ["phone", "16:9"]),
-                "displayplacer_path": prop("string", "Optional custom path to displayplacer binary."),
                 "agent_mcp_enabled": prop("boolean", "Master enable/disable kill switch for MCP/REST agent endpoints."),
                 "agent_allow_input": prop("boolean", "Opt-in flag allowing bookcast_input (requires confirm=true when enabling)."),
                 "confirm": prop("boolean", "Required true when enabling agent_allow_input."),
