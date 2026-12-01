@@ -85,3 +85,6 @@ jobs:
           ./.build/BookCast --version
           ./.build/BookCast --mcp-config http
           ./.build/BookCast --mcp-config vscode
+
+      - name: Build SwiftPM package and run Swift unit tests
+        run: swift test

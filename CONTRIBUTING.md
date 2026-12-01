@@ -13,12 +13,14 @@ Thank you for contributing to **BookCast**!
    ```bash
    BOOKCAST_SKIP_INSTALL=1 ./scripts/build.sh
    ```
+   The repository is also a dependency-free Swift package (`Package.swift`): `swift build` compiles the same `Sources/*.swift`, `swift test` runs the unit tests in `Tests/BookCastTests/` (XCTest needs a full Xcode install, not only the Command Line Tools), and Xcode or SourceKit-LSP can open the folder directly for indexing. `BOOKCAST_USE_SWIFTPM=1 ./scripts/build.sh` builds the release binary through SwiftPM instead of the direct `swiftc` call. Both builds compile every file in `Sources/`, so a new source file needs no build-script change.
 3. **Run verification checks before opening a PR:**
    ```bash
    node --check Resources/app.js
    python3 -m json.tool Resources/manifest.webmanifest > /dev/null
    python3 -m py_compile mcp/bookcast_mcp.py
    python3 mcp/bookcast_mcp.py --self-test
+   swift test    # macOS with Xcode
    ```
 
 ## Engineering Guidelines

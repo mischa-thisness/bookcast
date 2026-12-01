@@ -181,6 +181,9 @@ bookcast/
 │   ├── InputAndSystem.swift         # CGEvent input, NSPasteboard, Privacy Curtain, caffeinate, displayplacer
 │   ├── WebSocketServer.swift        # Pure Network.framework HTTP/1.1 + RFC 6455 WebSocket + SSE listener
 │   └── main.swift                   # Entry point, resource lookup & CLI flags (--mcp-config, --version)
+├── Tests/
+│   └── BookCastTests/               # XCTest unit tests for the Swift server (`swift test`)
+├── Package.swift                    # Dependency-free SwiftPM package (build, test, IDE indexing)
 ├── Resources/
 │   ├── index.html                   # Installable dark mobile WebCodecs PWA UI
 │   ├── app.js                       # WebCodecs H.264/HEVC decoder, Web Audio, multi-touch trackpad engine
@@ -199,7 +202,7 @@ bookcast/
 │       └── dev.bookcast.app.plist   # Optional user LaunchAgent template
 ├── config/
 │   └── config.example.json          # ~/.config/bookcast/config.json schema
-├── .github/workflows/ci.yml         # macOS Swift build + PWA JS check + Python MCP self-test + hygiene
+├── .github/workflows/ci.yml         # macOS Swift build + unit tests, PWA JS check, Python MCP self-test, hygiene
 ├── llms.txt                         # Machine-readable AI discovery index
 ├── AGENTS.md                        # Developer / coding-agent quick context
 ├── SECURITY.md                      # Threat model & security architecture
