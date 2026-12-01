@@ -45,6 +45,7 @@ final class BookCastConfigStore: @unchecked Sendable {
             "default_bitrate_mbps": 10.0,
             "default_sharp_text": false,
             "default_audio_enabled": false,
+            "adaptive_bitrate": true,
             "default_virtual_display_profile": "phone",
             "displayplacer_path": "",
             "display_presets": [
@@ -186,6 +187,16 @@ final class BookCastConfigStore: @unchecked Sendable {
         }
         let cfg = loadRaw(forceReload: true)
         return (cfg["agent_allow_input"] as? Bool) ?? false
+    }
+
+    /// Whether the encoder bitrate follows viewer congestion feedback (default on). When off
+    /// the encoder stays at the configured bitrate.
+    func isAdaptiveBitrateEnabled() -> Bool {
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_ADAPTIVE_BITRATE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !env.isEmpty {
+            return env == "1" || env == "true" || env == "yes" || env == "on"
+        }
+        let cfg = loadRaw(forceReload: true)
+        return (cfg["adaptive_bitrate"] as? Bool) ?? true
     }
 
     func agentRemoteToken() -> String {

@@ -114,6 +114,37 @@
   }
   let token = localStorage.getItem("bookcast_token") || "";
 
+  // Arrival lag: how much later than its best case a frame reached this device. Every video
+  // frame carries the Mac's capture clock (tsMs); "now - tsMs" is a constant offset plus
+  // whatever time the frame spent queued on the way, so subtracting the smallest offset
+  // seen recently leaves the queueing delay. The Mac lowers its bitrate when this grows.
+  let lagBaseCur = Infinity, lagBasePrev = Infinity, lagBaseRotatedAt = 0;
+  let lastFrameTsMs = -1, lagWindowMin = Infinity;
+
+  function resetLagBaseline() {
+    lagBaseCur = Infinity;
+    lagBasePrev = Infinity;
+    lagWindowMin = Infinity;
+    lastFrameTsMs = -1;
+  }
+
+  function noteFrameArrival(tsMs) {
+    const now = performance.now();
+    if (tsMs < lastFrameTsMs) resetLagBaseline(); // capture restarted: new clock origin
+    lastFrameTsMs = tsMs;
+    if (now - lagBaseRotatedAt > 60000) {
+      // Two rolling one-minute buckets keep the baseline fresh despite clock drift.
+      lagBasePrev = lagBaseCur;
+      lagBaseCur = Infinity;
+      lagBaseRotatedAt = now;
+    }
+    const offset = now - tsMs;
+    if (offset < lagBaseCur) lagBaseCur = offset;
+    const lag = offset - Math.min(lagBaseCur, lagBasePrev);
+    // Report the best frame of each interval so one late keyframe is not read as congestion.
+    if (lag < lagWindowMin) lagWindowMin = lag;
+  }
+
   function sendJSON(obj) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(obj));
@@ -218,6 +249,7 @@
       const w = view.getUint16(6, false);
       const h = view.getUint16(8, false);
       const payload = new Uint8Array(buf, 10);
+      noteFrameArrival(tsMs);
       if (!decoder || !configured || w !== videoW || h !== videoH || codecKind !== activeDecoderCodec) {
         if (!isKey) {
           sendJSON({ type: "request_keyframe" });
@@ -315,6 +347,7 @@
     ws.onopen = () => {
       dot.className = "dot live";
       statsEl.textContent = "Live";
+      resetLagBaseline();
       sendJSON({ type: "request_keyframe" });
     };
     ws.onmessage = (ev) => {
@@ -341,9 +374,21 @@
     };
   }
 
+  // Ping four times a second: measures round-trip time and carries congestion feedback
+  // (arrival lag and decoder queue depth) for the Mac's adaptive bitrate.
+  setInterval(() => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const msg = { type: "ping", t: performance.now() };
+    if (Number.isFinite(lagWindowMin)) {
+      msg.lagMs = Math.round(lagWindowMin);
+      if (decoder && configured) msg.decodeQueue = decoder.decodeQueueSize;
+    }
+    lagWindowMin = Infinity;
+    sendJSON(msg);
+  }, 250);
+
   setInterval(() => {
     if (ws && ws.readyState === WebSocket.OPEN) {
-      sendJSON({ type: "ping", t: performance.now() });
       const mbps = ((bytesThisSec * 8) / 1e6).toFixed(1);
       const tag = activeDecoderCodec === "hevc" ? "H265" : "H264";
       statsEl.textContent = `${framesThisSec}fps · ${rttMs}ms · ${mbps}M · ${tag}`;

@@ -79,6 +79,70 @@ struct StreamConfigChange: Equatable {
     var needsStreamUpdate: Bool { dimensions || fps || audio }
 }
 
+/// Congestion controller for the encoder bitrate (additive increase, multiplicative
+/// decrease). The user-selected bitrate is a ceiling, not a target: congestion reports cut
+/// the live bitrate by 30% (at most once a second), and after a few clean seconds it climbs
+/// back in steps of 10% of the ceiling. Pure logic with an injected clock so it can be
+/// unit-tested.
+struct AdaptiveBitrateController {
+    /// A frame arriving this much later than the viewer's best case counts as congestion.
+    static let lagThresholdMs = 150.0
+    /// So does a viewer whose decoder has this many frames queued.
+    static let decodeQueueThreshold = 6
+    static let decreaseFactor = 0.7
+    static let decreaseHoldSeconds = 1.0
+    static let cleanSecondsBeforeIncrease = 4.0
+    static let increaseIntervalSeconds = 2.0
+    static let minimumBps = 750_000
+
+    private(set) var ceilingBps: Int
+    private(set) var targetBps: Int
+    private var lastCongestion: Double?
+    private var lastDecrease: Double?
+    private var lastIncrease: Double?
+
+    init(ceilingBps: Int) {
+        let ceiling = max(1, ceilingBps)
+        self.ceilingBps = ceiling
+        self.targetBps = ceiling
+    }
+
+    var floorBps: Int { min(ceilingBps, Self.minimumBps) }
+
+    /// The user picked a new bitrate. A stream that was not being held back follows it at
+    /// once; one that was stays at its reduced rate (capped by the new ceiling) and climbs.
+    mutating func setCeiling(_ bps: Int) {
+        let newCeiling = max(1, bps)
+        if targetBps >= ceilingBps {
+            targetBps = newCeiling
+        } else {
+            targetBps = min(targetBps, newCeiling)
+        }
+        ceilingBps = newCeiling
+    }
+
+    /// Returns true when the target bitrate changed.
+    mutating func noteCongestion(now: Double) -> Bool {
+        lastCongestion = now
+        if let last = lastDecrease, now - last < Self.decreaseHoldSeconds { return false }
+        let next = max(floorBps, Int(Double(targetBps) * Self.decreaseFactor))
+        guard next < targetBps else { return false }
+        targetBps = next
+        lastDecrease = now
+        return true
+    }
+
+    /// Returns true when the target bitrate changed.
+    mutating func noteClean(now: Double) -> Bool {
+        guard targetBps < ceilingBps else { return false }
+        if let last = lastCongestion, now - last < Self.cleanSecondsBeforeIncrease { return false }
+        if let last = lastIncrease, now - last < Self.increaseIntervalSeconds { return false }
+        targetBps = min(ceilingBps, targetBps + max(ceilingBps / 10, 100_000))
+        lastIncrease = now
+        return true
+    }
+}
+
 struct CaptureSnapshot {
     let isRunning: Bool
     let activeCodec: String
@@ -88,6 +152,9 @@ struct CaptureSnapshot {
     let encodedHeight: Int
     let frameCount: UInt64
     let config: StreamConfig
+    /// Bitrate the encoder is running at right now (at or below the configured one).
+    let liveBitrateMbps: Double
+    let adaptiveBitrate: Bool
 }
 
 final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
@@ -110,6 +177,12 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var activeDisplayWidth = 0
     private var activeDisplayHeight = 0
     private var audioOutputAttached = false
+    /// Congestion controller; nil while stopped or when `adaptive_bitrate` is off
+    /// (capture queue only).
+    private var bitrateController: AdaptiveBitrateController?
+    /// Mirror of the encoder's current bitrate for status output (stateLock).
+    private var liveBitrateBps = 0
+    private var adaptiveBitrateActive = false
     /// Tail of the serial chain of reconfiguration steps (capture queue only).
     private var reconfigureTail: Task<Void, Never>?
     private var encodedWidth: Int = 0
@@ -182,8 +255,18 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             encodedWidth: encodedWidth,
             encodedHeight: encodedHeight,
             frameCount: frameCount,
-            config: currentConfig
+            config: currentConfig,
+            liveBitrateMbps: liveBitrateBps > 0 ? Double(liveBitrateBps) / 1_000_000 : currentConfig.effectiveBitrateMbps,
+            adaptiveBitrate: adaptiveBitrateActive
         )
+    }
+
+    /// Bitrate (bits per second) the encoder is running at, or the configured one before
+    /// the first start.
+    func getLiveBitrateBps() -> Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return liveBitrateBps > 0 ? liveBitrateBps : Int(currentConfig.effectiveBitrateMbps * 1_000_000)
     }
 
     func getActiveBounds() -> CGRect {
@@ -230,6 +313,54 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// Changes the stream configuration. While capture is running the change is applied to
     /// the live stream where possible (see `reconcile`); nothing is rebuilt for a no-op.
+    /// Feeds one viewer report into the bitrate controller: how late frames arrived compared
+    /// with that viewer's best case, and how many frames its decoder has queued.
+    func reportViewerFeedback(lagMs: Double?, decodeQueue: Int?) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let congested = (lagMs ?? 0) > AdaptiveBitrateController.lagThresholdMs
+                || (decodeQueue ?? 0) >= AdaptiveBitrateController.decodeQueueThreshold
+            self.noteCongestionSignal(congested: congested)
+        }
+    }
+
+    /// Capture queue only. Steps the controller and, when its target moved, sets the new
+    /// bitrate on the live compression session (no stream or encoder restart).
+    private func noteCongestionSignal(congested: Bool) {
+        guard var controller = bitrateController, let sess = compressionSession else { return }
+        let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+        let before = controller.targetBps
+        let changed = congested ? controller.noteCongestion(now: now) : controller.noteClean(now: now)
+        bitrateController = controller
+        guard changed else { return }
+        CaptureEngine.applyBitrate(to: sess, bitrateBps: controller.targetBps)
+        publishLiveBitrate(controller.targetBps, adaptive: true)
+        fputs("[BookCast] Adaptive bitrate: \(before / 1000) -> \(controller.targetBps / 1000) kbps (ceiling \(controller.ceilingBps / 1000))\n", stderr)
+    }
+
+    /// Capture queue only. Returns the bitrate the encoder should run at for a configured
+    /// ceiling: the controller's current target, or the ceiling itself when adaptation is off.
+    private func resolveTargetBitrate(ceilingMbps: Double) -> Int {
+        let ceilingBps = Int(max(1.5, min(50.0, ceilingMbps)) * 1_000_000)
+        guard BookCastConfigStore.shared.isAdaptiveBitrateEnabled() else {
+            bitrateController = nil
+            publishLiveBitrate(ceilingBps, adaptive: false)
+            return ceilingBps
+        }
+        var controller = bitrateController ?? AdaptiveBitrateController(ceilingBps: ceilingBps)
+        controller.setCeiling(ceilingBps)
+        bitrateController = controller
+        publishLiveBitrate(controller.targetBps, adaptive: true)
+        return controller.targetBps
+    }
+
+    private func publishLiveBitrate(_ bps: Int, adaptive: Bool) {
+        stateLock.lock()
+        liveBitrateBps = bps
+        adaptiveBitrateActive = adaptive
+        stateLock.unlock()
+    }
+
     func updateConfig(_ mutate: (inout StreamConfig) -> Void, restartIfRunning: Bool = true) -> StreamConfig {
         stateLock.lock()
         mutate(&currentConfig)
@@ -301,8 +432,11 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.encodedHeight = 0
             self.appliedConfig = nil
             self.appliedPreferredDisplayID = nil
+            self.liveBitrateBps = 0
             self.stateLock.unlock()
             self.heldFrame = nil
+            // The next session starts from the configured bitrate again.
+            self.bitrateController = nil
 
             let st = self.stream
             self.stream = nil
@@ -428,6 +562,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                     VTCompressionSessionInvalidate(old)
                 }
                 self.compressionSession = encoder.session
+                CaptureEngine.applyBitrate(to: encoder.session, bitrateBps: self.resolveTargetBitrate(ceilingMbps: plan.bitrateMbps))
                 self.forceNextKeyframe = true
                 self.heldFrame = nil
                 self.stateLock.lock()
@@ -439,8 +574,11 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         } else if change.fps || change.bitrate {
             await onCaptureQueue { [weak self] in
                 guard let self, let sess = self.compressionSession else { return }
-                if change.fps { Self.applyFrameRate(to: sess, fps: plan.fps) }
-                if change.bitrate { Self.applyBitrate(to: sess, bitrateMbps: plan.bitrateMbps) }
+                if change.fps { CaptureEngine.applyFrameRate(to: sess, fps: plan.fps) }
+                if change.bitrate {
+                    // The configured bitrate is the controller's ceiling, not its target.
+                    CaptureEngine.applyBitrate(to: sess, bitrateBps: self.resolveTargetBitrate(ceilingMbps: plan.bitrateMbps))
+                }
             }
         }
 
@@ -593,6 +731,8 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             await onCaptureQueue { [weak self] in
                 guard let self else { return }
                 self.compressionSession = encoder.session
+                // Keep a bitrate the controller already backed off to across a rebuild.
+                CaptureEngine.applyBitrate(to: encoder.session, bitrateBps: self.resolveTargetBitrate(ceilingMbps: effectiveBitrate))
                 self.forceNextKeyframe = true
                 self.stateLock.lock()
                 self.activeCodec = encoder.codec
@@ -687,11 +827,11 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         } else {
             VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         }
-        Self.applyFrameRate(to: sess, fps: fps)
+        CaptureEngine.applyFrameRate(to: sess, fps: fps)
         if sharpText {
             VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: 0.85))
         }
-        Self.applyBitrate(to: sess, bitrateMbps: bitrateMbps)
+        CaptureEngine.applyBitrate(to: sess, bitrateBps: Int(max(1.5, min(50.0, bitrateMbps)) * 1_000_000))
         VTCompressionSessionPrepareToEncodeFrames(sess)
         return (sess, resolvedCodec)
     }
@@ -705,10 +845,10 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// Average bitrate and the matching one-second hard cap; safe to set on a session that
     /// is encoding, so a bitrate change needs no stream or encoder restart.
-    private static func applyBitrate(to sess: VTCompressionSession, bitrateMbps: Double) {
-        let bitrateBps = Int(max(1.5, min(50.0, bitrateMbps)) * 1_000_000)
+    private static func applyBitrate(to sess: VTCompressionSession, bitrateBps requestedBps: Int) {
+        let bitrateBps = max(250_000, min(50_000_000, requestedBps))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
-        let byteLimit = max(300_000, (bitrateBps / 8) * 3 / 2)
+        let byteLimit = max(48_000, (bitrateBps / 8) * 3 / 2)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: byteLimit), NSNumber(value: 1.0)] as CFArray)
     }
 
@@ -742,6 +882,8 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // next capture, so the encoder never references a frame the viewers did not get.
         if let gate = shouldEncodeVideoFrame, !gate() {
             heldFrame = HeldFrame(imageBuffer: imageBuffer, pts: pts, duration: dur, tsMs: tsMs)
+            // Every viewer's socket is full: the link is slower than the encoder.
+            noteCongestionSignal(congested: true)
             return
         }
         heldFrame = nil

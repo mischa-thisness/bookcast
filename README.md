@@ -45,6 +45,7 @@ Licensed under the [MIT License](LICENSE).
   - **Retina Sharp Text 2x Mode:** Full-range NV12 (`420YpCbCr8BiPlanarFullRange`) native 2x Retina pixel capture for razor-sharp dark-mode terminals and IDEs on high-DPI mobile OLED screens.
   - Optional `48 kHz` stereo PCM16 system audio capture over the same WebSocket connection.
   - **Live reconfiguration:** bitrate, frame rate and the audio toggle are applied to the running stream; a resolution or codec change swaps only the encoder. The stream is rebuilt only when the display or Sharp Text mode changes.
+  - **Adaptive bitrate:** the PWA reports how late frames arrive and how deep its decoder queue is four times a second; on congestion the Mac cuts the live encoder bitrate by 30% and climbs back after a few clean seconds. The bitrate you pick is the ceiling. Set `"adaptive_bitrate": false` to hold a fixed bitrate.
   - **Backpressure without corruption:** when a viewer cannot keep up, frames are skipped before encoding (never mid-GOP), and a viewer that did miss frames is resynchronised with a keyframe.
 
 - **Headless / Clamshell Virtual Displays & System Controls (`Sources/VirtualDisplayManager.swift`, `Sources/InputAndSystem.swift`):**
@@ -268,6 +269,7 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/book
   "default_bitrate_mbps": 10.0,
   "default_sharp_text": false,
   "default_audio_enabled": false,
+  "adaptive_bitrate": true,
   "default_virtual_display_profile": "phone",
   "displayplacer_path": "",
   "display_presets": {
@@ -303,6 +305,7 @@ Preset arguments are validated before they are saved and again before they run: 
 | `BOOKCAST_HOST_NAME` | `host_name` or macOS localized name | Display name shown in PWA header, title, and status JSON |
 | `BOOKCAST_CONFIG` | `~/.config/bookcast/config.json` | Custom config file path |
 | `BOOKCAST_RESOURCES` | Bundle `Resources/` | Override PWA static asset directory |
+| `BOOKCAST_ADAPTIVE_BITRATE` | `adaptive_bitrate` in config (`true`) | Set to `false` to keep the encoder at the configured bitrate instead of following viewer congestion feedback |
 | `BOOKCAST_AGENT_TOKEN` | `agent_remote_token` in config | Optional separate Bearer token for MCP & `/api/v1/*` callers; when set it replaces `BOOKCAST_TOKEN` on those routes |
 | `BOOKCAST_AGENT_MCP_ENABLED` | `true` | Override master kill switch for `/mcp` and `/api/v1/*` |
 | `BOOKCAST_AGENT_ALLOW_INPUT` | `false` | Override opt-in gate for `bookcast_input` (set on the Mac; not changeable through the API) |

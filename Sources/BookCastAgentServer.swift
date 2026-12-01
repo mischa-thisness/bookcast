@@ -952,6 +952,8 @@ final class BookCastAgentServer: @unchecked Sendable {
             "requested_codec": snap.config.codec,
             "fps": snap.config.fps,
             "bitrate_mbps": snap.config.bitrateMbps,
+            "live_bitrate_mbps": snap.liveBitrateMbps,
+            "adaptive_bitrate": snap.adaptiveBitrate,
             "sharp_text_2x": snap.config.sharpText,
             "audio_enabled": snap.config.audioEnabled,
             "display_index": snap.config.displayIndex,

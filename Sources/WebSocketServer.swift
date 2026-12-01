@@ -825,6 +825,19 @@ final class BookCastServer: @unchecked Sendable {
                let s = String(data: d, encoding: .utf8) {
                 session.sendText(s)
             }
+            // Congestion feedback rides on the ping: how late frames reached this viewer and
+            // how deep its decoder queue is. It drives the encoder's adaptive bitrate.
+            var lagMs: Double?
+            if let lag = msg["lagMs"] as? Double, lag.isFinite {
+                lagMs = max(0, min(60_000, lag))
+            }
+            var decodeQueue: Int?
+            if let depth = msg["decodeQueue"] as? Int {
+                decodeQueue = max(0, min(10_000, depth))
+            }
+            if lagMs != nil || decodeQueue != nil {
+                capture.reportViewerFeedback(lagMs: lagMs, decodeQueue: decodeQueue)
+            }
         case "mouse_move":
             if let nx = msg["nx"] as? Double, let ny = msg["ny"] as? Double {
                 input.moveAbsolute(nx: nx, ny: ny, bounds: bounds)
@@ -984,6 +997,7 @@ final class BookCastServer: @unchecked Sendable {
                 "height": cfg.height,
                 "fps": cfg.fps,
                 "bitrateMbps": cfg.bitrateMbps,
+                "liveBitrateMbps": Double(capture.getLiveBitrateBps()) / 1_000_000,
                 "audioEnabled": cfg.audioEnabled,
                 "codec": capture.getActiveCodec(),
                 "sharpText": cfg.sharpText,
@@ -1037,10 +1051,9 @@ final class BookCastServer: @unchecked Sendable {
         if needsKeyframe { requestRecoveryKeyframe() }
     }
 
-    /// Per-viewer backlog limit: about 100 ms of video at the configured bitrate.
+    /// Per-viewer backlog limit: about 100 ms of video at the encoder's current bitrate.
     private func videoHighWaterBytes() -> Int {
-        let bytesPerSecond = capture.getConfig().bitrateMbps * 1_000_000 / 8
-        return max(48_000, Int(bytesPerSecond * 0.1))
+        max(48_000, capture.getLiveBitrateBps() / 80)
     }
 
     /// Asked by the capture engine before each frame is encoded. When every viewer is

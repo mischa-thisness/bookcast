@@ -9,6 +9,7 @@
   "default_bitrate_mbps": 10.0,
   "default_sharp_text": false,
   "default_audio_enabled": false,
+  "adaptive_bitrate": true,
   "default_virtual_display_profile": "phone",
   "displayplacer_path": "",
   "display_presets": {
