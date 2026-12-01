@@ -890,7 +890,8 @@ final class BookCastServer: @unchecked Sendable {
                 cfg.audioEnabled = a
                 session.wantsAudio = a
             }
-            capture.start(config: cfg)
+            // Applies only what changed: bitrate, fps and audio update the live stream.
+            capture.applyConfig(cfg)
             broadcastStatus()
         case "virtual_display":
             let action = ((msg["action"] as? String) ?? "toggle").lowercased()

@@ -44,6 +44,8 @@ Licensed under the [MIT License](LICENSE).
   - Native `ScreenCaptureKit` (`SCStream`) + `VideoToolbox` real-time **H.264 High Profile** and **HEVC / H.265 Main Profile** Annex-B streaming up to **120 fps** with zero B-frame reordering latency and automatic keyframe parameter-set prepending.
   - **Retina Sharp Text 2x Mode:** Full-range NV12 (`420YpCbCr8BiPlanarFullRange`) native 2x Retina pixel capture for razor-sharp dark-mode terminals and IDEs on high-DPI mobile OLED screens.
   - Optional `48 kHz` stereo PCM16 system audio capture over the same WebSocket connection.
+  - **Live reconfiguration:** bitrate, frame rate and the audio toggle are applied to the running stream; a resolution or codec change swaps only the encoder. The stream is rebuilt only when the display or Sharp Text mode changes.
+  - **Backpressure without corruption:** when a viewer cannot keep up, frames are skipped before encoding (never mid-GOP), and a viewer that did miss frames is resynchronised with a keyframe.
 
 - **Headless / Clamshell Virtual Displays & System Controls (`Sources/VirtualDisplayManager.swift`, `Sources/InputAndSystem.swift`):**
   - Zero-dependency native `CGVirtualDisplay` creating 120Hz HiDPI virtual screens on demand: **20:9 Mobile OLED** (`1496×672 @2x = 2992×1344 @120Hz`) and **16:9 Desktop** (`1920×1080 @2x = 3840×2160 @120Hz`).
