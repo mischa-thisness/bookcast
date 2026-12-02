@@ -311,8 +311,6 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
-    /// Changes the stream configuration. While capture is running the change is applied to
-    /// the live stream where possible (see `reconcile`); nothing is rebuilt for a no-op.
     /// Feeds one viewer report into the bitrate controller: how late frames arrived compared
     /// with that viewer's best case, and how many frames its decoder has queued.
     func reportViewerFeedback(lagMs: Double?, decodeQueue: Int?) {
@@ -361,6 +359,8 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         stateLock.unlock()
     }
 
+    /// Changes the stream configuration. While capture is running the change is applied to
+    /// the live stream where possible (see `reconcile`); nothing is rebuilt for a no-op.
     func updateConfig(_ mutate: (inout StreamConfig) -> Void, restartIfRunning: Bool = true) -> StreamConfig {
         stateLock.lock()
         mutate(&currentConfig)
@@ -925,14 +925,26 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             isKeyframe = !notSync
         }
 
+        // Report the size the encoder actually produced. Right after a live encoder swap
+        // (size change) a frame captured at the old size can be encoded by the new session.
+        var outWidth = width
+        var outHeight = height
+        if let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            let dims = CMVideoFormatDescriptionGetDimensions(fmt)
+            if dims.width > 0, dims.height > 0, dims.width <= Int32(UInt16.max), dims.height <= Int32(UInt16.max) {
+                outWidth = UInt16(dims.width)
+                outHeight = UInt16(dims.height)
+            }
+        }
+
         var packet = Data()
         packet.reserveCapacity(32768)
         // Binary header: [0x01=H264 | 0x03=HEVC][isKey:u8][tsMs:u32BE][width:u16BE][height:u16BE]
         packet.append(isHEVC ? 0x03 : 0x01)
         packet.append(isKeyframe ? 1 : 0)
         var tsBE = tsMs.bigEndian
-        var wBE = width.bigEndian
-        var hBE = height.bigEndian
+        var wBE = outWidth.bigEndian
+        var hBE = outHeight.bigEndian
         withUnsafeBytes(of: &tsBE) { packet.append(contentsOf: $0) }
         withUnsafeBytes(of: &wBE) { packet.append(contentsOf: $0) }
         withUnsafeBytes(of: &hBE) { packet.append(contentsOf: $0) }
