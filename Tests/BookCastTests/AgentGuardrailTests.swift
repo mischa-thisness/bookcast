@@ -224,6 +224,30 @@ final class AgentGuardrailTests: XCTestCase {
         XCTAssertEqual(broadcastCount, 0)
     }
 
+    // MARK: - Display presets (helper arguments)
+
+    func testDisplayPresetRefusesHelperArgumentsFromTheCaller() throws {
+        // Both refusals happen before displayplacer is resolved or run
+        let badSave = try call("POST", "api/v1/tool/bookcast_display_preset", body: [
+            "action": "save", "preset": "desk", "args": ["-c", "echo pwned"],
+        ])
+        XCTAssertEqual(badSave.status, 400)
+        XCTAssertEqual(badSave.json["error"] as? String, "invalid_preset_args")
+
+        let badName = try call("POST", "api/v1/tool/bookcast_display_preset", body: [
+            "action": "save", "preset": "../x", "args": ["id:1 res:1920x1080"],
+        ])
+        XCTAssertEqual(badName.json["error"] as? String, "invalid_preset_name")
+
+        let inlineApply = try call("POST", "api/v1/display-preset", body: [
+            "action": "apply", "preset": "desk", "args": ["-c", "echo pwned"],
+        ])
+        XCTAssertEqual(inlineApply.status, 400)
+        XCTAssertEqual(inlineApply.json["error"] as? String, "inline_args_not_supported")
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: configURL.path), "a refused preset call must not write the config file")
+    }
+
     func testAllowedConfigKeyIsSavedOwnerOnlyAndBroadcast() throws {
         let response = try call("POST", "api/v1/config", body: ["action": "set", "host_name": "  Studio Mac  ", "default_fps": 500])
         XCTAssertEqual(response.status, 200)
