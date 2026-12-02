@@ -4,13 +4,15 @@ bookcast_mcp.py — Universal Zero-Dependency MCP Server (Stdio + Streamable HTT
 
 Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, and Linux:
   1. Fast Path (Live BookCast.app): Proxies MCP JSON-RPC 2.0 directly to the embedded Streamable HTTP
-     MCP server inside BookCast.app at http://127.0.0.1:18790/mcp (override via BOOKCAST_URL and
-     optional BOOKCAST_AGENT_TOKEN / BOOKCAST_TOKEN for remote Tailscale hosts).
+     MCP server inside BookCast.app at http://127.0.0.1:18790/mcp. Every request carries
+     Authorization: Bearer <token>: BOOKCAST_AGENT_TOKEN / BOOKCAST_TOKEN when set, otherwise (local
+     app only) agent_remote_token or ~/.config/bookcast/token. For a remote host set BOOKCAST_URL
+     together with BOOKCAST_AGENT_TOKEN; the on-disk token is never sent to a BOOKCAST_URL host.
   2. Standalone Fallback (Headless / App Closed / Cross-Platform): Reads and writes
      ~/.config/bookcast/config.json (override via BOOKCAST_CONFIG), probes live BookCast health,
      displayplacer, and Tailscale Serve status, supports native macOS clipboard/awake/displayplacer
      actions, and enforces identical security guardrails (agent_mcp_enabled kill switch, secret
-     redaction, and agent_allow_input + confirm=true gating).
+     redaction, and the agent_allow_input opt-in, none of which can be changed through the API).
   3. Built-in Streamable HTTP + REST v1 + OpenAPI 3.1 + SSE Server (--http): Runs a full loopback
      HTTP server exposing /mcp, /openapi.json, /.well-known/agent.json, /api/v1/*, and /api/v1/events.
 
@@ -28,6 +30,7 @@ import http.server
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -58,6 +61,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "default_bitrate_mbps": 10.0,
     "default_sharp_text": False,
     "default_audio_enabled": False,
+    "adaptive_bitrate": True,
     "default_virtual_display_profile": "phone",
     "displayplacer_path": "",
     "display_presets": {
@@ -165,15 +169,61 @@ def is_agent_input_allowed(cfg: Optional[Dict[str, Any]] = None) -> bool:
     return bool(c.get("agent_allow_input", False))
 
 
-def configured_agent_token(cfg: Optional[Dict[str, Any]] = None) -> str:
+TOKEN_PLACEHOLDER = "<contents of ~/.config/bookcast/token>"
+
+
+def token_file_candidates() -> List[Path]:
+    """Token files written by BookCast.app, in the order the app itself reads them."""
+    return [
+        Path.home() / ".config" / "bookcast" / "token",
+        Path.home() / ".config" / "antigravity-mesh" / "token",
+    ]
+
+
+def read_token_file() -> str:
+    for candidate in token_file_candidates():
+        try:
+            value = candidate.read_text(encoding="utf-8").strip()
+        except Exception:
+            continue
+        if value:
+            return value
+    return ""
+
+
+def configured_agent_token(cfg: Optional[Dict[str, Any]] = None, allow_token_file: bool = True) -> str:
+    """Bearer credential for the agent API, resolved like BookCast.app does:
+    BOOKCAST_AGENT_TOKEN -> agent_remote_token -> BOOKCAST_TOKEN -> ~/.config/bookcast/token."""
     env = os.environ.get("BOOKCAST_AGENT_TOKEN", "").strip()
     if env:
         return env
     c = cfg if cfg is not None else load_config()
-    val = str(c.get("agent_remote_token", "")).strip()
+    val = str(c.get("agent_remote_token", "") or "").strip()
     if val:
         return val
-    return os.environ.get("BOOKCAST_TOKEN", "").strip()
+    env_token = os.environ.get("BOOKCAST_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    return read_token_file() if allow_token_file else ""
+
+
+def load_or_create_auth_token() -> str:
+    """Return the agent bearer credential, generating ~/.config/bookcast/token (0600) on first run
+    so the --http server never starts without one. Mirrors loadOrCreateAuthToken() in Swift."""
+    existing = configured_agent_token()
+    if existing:
+        return existing
+    target = token_file_candidates()[0]
+    generated = os.urandom(32).hex()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return read_token_file()
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(generated + "\n")
+    sys.stderr.write("[bookcast-mcp] Generated new 256-bit auth token at ~/.config/bookcast/token (chmod 600)\n")
+    return generated
 
 
 def constant_time_equals(a: str, b: str) -> bool:
@@ -233,6 +283,10 @@ def proxy_to_live_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
         return None
     base_url = live_base_url()
     token = os.environ.get("BOOKCAST_AGENT_TOKEN", "").strip() or os.environ.get("BOOKCAST_TOKEN", "").strip()
+    if not token and not os.environ.get("BOOKCAST_URL", "").strip():
+        # Local BookCast.app requires a bearer on loopback too. The on-disk credentials are only
+        # ever sent to the default loopback endpoint, never to a host named by BOOKCAST_URL.
+        token = configured_agent_token()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -271,30 +325,114 @@ def probe_live_health(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 # Local Tool & System Probes (Standalone Fallback)
 # ---------------------------------------------------------------------------
 
-def find_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> str:
+# Fixed allow-list of locations the displayplacer helper may be launched from (Homebrew arm64 /
+# Intel, MacPorts, system). A free-form path is never executed: DISPLAYPLACER_BIN and the
+# displayplacer_path config key can only pick one of these entries, and neither is writable
+# through the agent API. Mirrors BookCastConfigStore.displayplacerAllowedPaths in Swift.
+DISPLAYPLACER_ALLOWED_PATHS: Tuple[str, ...] = (
+    "/opt/homebrew/bin/displayplacer",
+    "/usr/local/bin/displayplacer",
+    "/opt/local/bin/displayplacer",
+    "/usr/bin/displayplacer",
+)
+
+MAX_DISPLAY_PRESET_ARGS = 16
+MAX_DISPLAY_PRESET_ARG_LENGTH = 512
+
+# One space-separated token of a displayplacer display spec, e.g. "res:1920x1080".
+_DISPLAYPLACER_TOKEN_RE = re.compile(
+    r"(?:id:[A-Za-z0-9-]{1,64}(?:\+[A-Za-z0-9-]{1,64}){0,15}"
+    r"|res:[0-9]{3,5}x[0-9]{3,5}"
+    r"|hz:[0-9]{1,3}(?:\.[0-9]{1,3})?"
+    r"|color_depth:[0-9]{1,2}"
+    r"|enabled:(?:true|false)"
+    r"|scaling:(?:on|off)"
+    r"|origin:\(-?[0-9]{1,6},-?[0-9]{1,6}\)"
+    r"|degree:(?:0|90|180|270)"
+    r"|mode:[0-9]{1,4}"
+    r"|quiet:(?:true|false))"
+)
+_PRESET_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,47}")
+
+
+def is_valid_display_preset_name(name: Any) -> bool:
+    return isinstance(name, str) and _PRESET_NAME_RE.fullmatch(name) is not None
+
+
+def validate_displayplacer_args(args: Any) -> Optional[str]:
+    """Validate preset arguments against the displayplacer display-spec grammar.
+
+    Every argument must be one spec that starts with ``id:`` and consists only of the known
+    ``key:value`` tokens, so nothing that looks like an option (leading ``-``), a path or a
+    shell fragment can reach the child process. Returns None when valid, else a reason.
+    """
+    if not isinstance(args, list) or not args:
+        return "Preset args must be a non-empty array of displayplacer display specs."
+    if len(args) > MAX_DISPLAY_PRESET_ARGS:
+        return f"Too many display specs (maximum {MAX_DISPLAY_PRESET_ARGS})."
+    for i, arg in enumerate(args):
+        label = f"args[{i}]"
+        if not isinstance(arg, str):
+            return f"{label} must be a string."
+        if not arg or len(arg.encode("utf-8")) > MAX_DISPLAY_PRESET_ARG_LENGTH:
+            return f"{label} must be 1-{MAX_DISPLAY_PRESET_ARG_LENGTH} bytes long."
+        tokens = [t for t in arg.split(" ") if t]
+        if not tokens or not tokens[0].startswith("id:"):
+            return f"{label} must start with 'id:<screen id>'."
+        seen = set()
+        for token in tokens:
+            if _DISPLAYPLACER_TOKEN_RE.fullmatch(token) is None:
+                return f"{label} contains an unsupported token (allowed: id, res, hz, color_depth, enabled, scaling, origin, degree, mode, quiet)."
+            key = token.split(":", 1)[0]
+            if key in seen:
+                return f"{label} repeats the '{key}:' token."
+            seen.add(key)
+    return None
+
+
+def resolve_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, bool]:
+    """Return (path, ignored_custom_path). Only allow-listed locations are ever returned."""
+    requested: List[str] = []
     env = os.environ.get("DISPLAYPLACER_BIN", "").strip()
-    if env and os.path.isfile(env) and os.access(env, os.X_OK):
-        return env
+    if env:
+        requested.append(env)
     c = cfg if cfg is not None else load_config()
-    custom = str(c.get("displayplacer_path", "")).strip()
+    custom = str(c.get("displayplacer_path", "") or "").strip()
     if custom:
-        expanded = os.path.expanduser(custom)
-        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
-            return expanded
-    for candidate in ("/opt/homebrew/bin/displayplacer", "/usr/local/bin/displayplacer", shutil.which("displayplacer") or ""):
-        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return ""
+        requested.append(os.path.expanduser(custom))
+
+    def _usable(path: str) -> bool:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+
+    ignored = False
+    resolved = ""
+    for candidate in requested:
+        if candidate not in DISPLAYPLACER_ALLOWED_PATHS:
+            ignored = True
+            continue
+        if not resolved and _usable(candidate):
+            resolved = candidate
+    if not resolved:
+        for candidate in DISPLAYPLACER_ALLOWED_PATHS:
+            if _usable(candidate):
+                resolved = candidate
+                break
+    return resolved, ignored
+
+
+def find_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> str:
+    return resolve_displayplacer(cfg)[0]
 
 
 def inspect_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     c = cfg if cfg is not None else load_config()
     presets = c.get("display_presets") if isinstance(c.get("display_presets"), dict) else {}
-    bin_path = find_displayplacer(c)
+    bin_path, ignored_custom = resolve_displayplacer(c)
     if not bin_path:
         return {
             "installed": False,
             "path": "",
+            "custom_path_ignored": ignored_custom,
             "persistent_ids": [],
             "configured_presets": sorted(presets.keys()),
         }
@@ -314,6 +452,7 @@ def inspect_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     return {
         "installed": True,
         "path": bin_path,
+        "custom_path_ignored": ignored_custom,
         "persistent_ids": ids,
         "current_command": current_cmd,
         "configured_presets": sorted(presets.keys()),
@@ -440,15 +579,15 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "bookcast_display_preset",
         "Manage Displayplacer Display Presets",
-        "Apply, list, or save physical display resolution/layout presets via displayplacer ('phone', 'desk', or custom named presets in ~/.config/bookcast/config.json).",
+        "Apply, list, or save physical display resolution/layout presets via displayplacer ('phone', 'desk', or custom named presets in ~/.config/bookcast/config.json). 'apply' changes the Mac's display resolution and arrangement and runs saved presets only; 'save' accepts validated displayplacer display specs only.",
         {
             "action": _prop("string", "Preset action (default: apply).", ["apply", "list", "save"]),
             "preset": _prop("string", "Preset name (e.g. 'phone', 'desk', or custom name)."),
-            "args": {"type": "array", "items": {"type": "string"}, "description": "Optional displayplacer argument strings (required for action='save'; optional inline override for 'apply')."},
+            "args": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "displayplacer display specs for action='save' only (each 'id:<screen id> res:<w>x<h> hz:<n> color_depth:<n> enabled:<true|false> scaling:<on|off> origin:(<x>,<y>) degree:<0|90|180|270>'). Not accepted for 'apply'."},
             "description": _prop("string", "Optional human-readable preset description (for action='save')."),
         },
         read_only=False,
-        destructive=False,
+        destructive=True,
         idempotent=True,
     ),
     _tool(
@@ -491,10 +630,10 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "bookcast_input",
         "Inject Synthetic Mouse or Keyboard Input (Opt-In)",
-        "Inject CGEvent cursor move, click, scroll, key, key combo, or Unicode text on the host Mac. STRICTLY GATED: requires agent_allow_input=true in ~/.config/bookcast/config.json (default false) AND confirm=true on every call.",
+        "Inject CGEvent cursor move, click, scroll, key, key combo, or Unicode text on the host Mac. Disabled unless the Mac's owner has set agent_allow_input=true in ~/.config/bookcast/config.json (default false); that flag cannot be changed through this API. confirm=true must be passed on every call as an acknowledgement; it is not a security control.",
         {
             "action": _prop("string", "Input action to inject.", ["move", "click", "mouse_down", "mouse_up", "scroll", "key", "combo", "text"]),
-            "confirm": _prop("boolean", "REQUIRED safety confirmation (must be true to inject input)."),
+            "confirm": _prop("boolean", "Required acknowledgement (must be true to inject input). A caller-supplied flag, not a human approval."),
             "nx": _prop("number", "Normalized absolute X coordinate (0.0 to 1.0) within active captured display."),
             "ny": _prop("number", "Normalized absolute Y coordinate (0.0 to 1.0) within active captured display."),
             "dx": _prop("number", "Relative X delta (pixels) for move or scroll."),
@@ -515,7 +654,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "bookcast_config",
         "Read or Update BookCast Config",
-        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name, default encoder parameters, displayplacer path, and safety guardrails.",
+        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. agent_allow_input, agent_mcp_enabled, agent_remote_token and displayplacer_path are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
         {
             "action": _prop("string", "Config operation (default: get).", ["get", "set"]),
             "host_name": _prop("string", "Custom display hostname shown in PWA & status (blank = OS hostname)."),
@@ -527,10 +666,6 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "default_sharp_text": _prop("boolean", "Enable Sharp Text 2x by default."),
             "default_audio_enabled": _prop("boolean", "Enable system audio capture by default."),
             "default_virtual_display_profile": _prop("string", "Default virtual display profile.", ["phone", "16:9"]),
-            "displayplacer_path": _prop("string", "Optional custom path to displayplacer binary."),
-            "agent_mcp_enabled": _prop("boolean", "Master enable/disable kill switch for MCP/REST agent endpoints."),
-            "agent_allow_input": _prop("boolean", "Opt-in flag allowing bookcast_input (requires confirm=true when enabling)."),
-            "confirm": _prop("boolean", "Required true when enabling agent_allow_input."),
         },
         read_only=False,
         destructive=False,
@@ -601,6 +736,8 @@ def build_standalone_status() -> Dict[str, Any]:
             "requested_codec": str(cfg.get("default_codec", "h264")),
             "fps": int(cfg.get("default_fps", 60)),
             "bitrate_mbps": float(cfg.get("default_bitrate_mbps", 10.0)),
+            "live_bitrate_mbps": float(cfg.get("default_bitrate_mbps", 10.0)),
+            "adaptive_bitrate": bool(cfg.get("adaptive_bitrate", True)),
             "sharp_text_2x": bool(cfg.get("default_sharp_text", False)),
             "audio_enabled": bool(cfg.get("default_audio_enabled", False)),
             "configured_width": int(cfg.get("default_width", 1600)),
@@ -616,7 +753,9 @@ def build_standalone_status() -> Dict[str, Any]:
         "agent_safety": {
             "agent_mcp_enabled": is_agent_mcp_enabled(cfg),
             "agent_allow_input": is_agent_input_allowed(cfg),
-            "remote_token_configured": bool(configured_agent_token(cfg)),
+            "remote_token_configured": bool(configured_agent_token(cfg, allow_token_file=False)),
+            "bearer_required": True,
+            "guardrail_settings_api_writable": False,
             "loopback_only_default": True,
             "browser_origin_blocked": True,
         },
@@ -645,6 +784,8 @@ def build_standalone_encoder() -> Dict[str, Any]:
         "requested_codec": str(cfg.get("default_codec", "h264")),
         "fps": int(cfg.get("default_fps", 60)),
         "bitrate_mbps": float(cfg.get("default_bitrate_mbps", 10.0)),
+        "live_bitrate_mbps": float(cfg.get("default_bitrate_mbps", 10.0)),
+        "adaptive_bitrate": bool(cfg.get("adaptive_bitrate", True)),
         "sharp_text_2x": bool(cfg.get("default_sharp_text", False)),
         "audio_enabled": bool(cfg.get("default_audio_enabled", False)),
         "configured_width": int(cfg.get("default_width", 1600)),
@@ -703,11 +844,13 @@ def build_agent_manifest(port: int) -> Dict[str, Any]:
             "events_sse": f"http://127.0.0.1:{port}/api/v1/events",
         },
         "safety": {
+            "bearer_required": True,
             "loopback_only_default": True,
             "browser_origin_blocked": True,
             "cache_control": "no-store",
             "agent_allow_input": is_agent_input_allowed(cfg),
             "input_requires_confirm": True,
+            "guardrail_settings_api_writable": False,
         },
     }
 
@@ -721,6 +864,8 @@ def build_openapi_schema(port: int) -> Dict[str, Any]:
             "description": "Zero-cloud local HTTP REST v1, Server-Sent Events (SSE), and Streamable HTTP MCP API for BookCast.",
         },
         "servers": [{"url": f"http://127.0.0.1:{port}"}],
+        "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}},
+        "security": [{"bearerAuth": []}],
         "paths": {
             "/mcp": {
                 "post": {"summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint"},
@@ -734,7 +879,7 @@ def build_openapi_schema(port: int) -> Dict[str, Any]:
             "/api/v1/encoder": {"get": {"summary": "Encoder and stream configuration"}},
             "/api/v1/config": {
                 "get": {"summary": "Sanitized ~/.config/bookcast/config.json (tokens redacted)"},
-                "post": {"summary": "Update non-secret BookCast config fields and guardrails"},
+                "post": {"summary": "Update host name and default encoder settings (guardrail keys and displayplacer_path are read-only)"},
             },
             "/api/v1/diagnostics": {"get": {"summary": "Verify permissions, VideoToolbox, displayplacer, and Tailscale Serve"}},
             "/api/v1/events": {"get": {"summary": "Real-time Server-Sent Events (SSE) status stream"}},
@@ -744,7 +889,7 @@ def build_openapi_schema(port: int) -> Dict[str, Any]:
             "/api/v1/privacy-curtain": {"post": {"summary": "Enable/disable/toggle native Privacy Curtain"}},
             "/api/v1/awake": {"post": {"summary": "Wake display or toggle caffeinate keep-awake"}},
             "/api/v1/clipboard": {"post": {"summary": "Read or write macOS clipboard"}},
-            "/api/v1/input": {"post": {"summary": "Inject synthetic input (requires agent_allow_input=true and confirm=true)"}},
+            "/api/v1/input": {"post": {"summary": "Inject synthetic input (requires agent_allow_input=true, set on the Mac only, plus confirm=true)"}},
             "/api/v1/tool/{name}": {"post": {"summary": "Invoke any BookCast MCP tool over REST"}},
         },
     }
@@ -782,6 +927,19 @@ def get_prompt_payload(name: str, args: Dict[str, Any]) -> Optional[Dict[str, An
     }
 
 
+# Config keys the agent API (MCP tools and REST) may read but never write.
+# displayplacer_path selects what BookCast executes; the other three are the controls that restrain
+# API callers (input opt-in, kill switch, credential), so the caller being restrained must not be
+# able to change them. They are set on the Mac only: by editing the config file or through the
+# BOOKCAST_AGENT_* environment variables.
+READ_ONLY_CONFIG_KEYS: Tuple[str, ...] = (
+    "displayplacer_path",
+    "agent_allow_input",
+    "agent_mcp_enabled",
+    "agent_remote_token",
+)
+
+
 def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config()
     if not is_agent_mcp_enabled(cfg):
@@ -809,12 +967,14 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
         if action != "set":
             return False, {"ok": False, "error": "invalid_action", "action": action, "supported": ["get", "set"]}
 
-        allow_in = _bool_arg(args, "agent_allow_input")
-        if allow_in is True and _bool_arg(args, "confirm") is not True:
+        # Executable selection and the guardrail settings are never writable through the agent API
+        rejected = [k for k in READ_ONLY_CONFIG_KEYS if k in args]
+        if rejected:
             return False, {
                 "ok": False,
-                "error": "confirmation_required",
-                "hint": "Pass confirm=true explicitly to enable agent_allow_input.",
+                "error": "read_only_config_key",
+                "keys": rejected,
+                "hint": "These keys cannot be changed through MCP/REST, with or without confirm. Edit ~/.config/bookcast/config.json on the Mac instead.",
             }
 
         updated: List[str] = []
@@ -846,15 +1006,6 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             v = args["default_virtual_display_profile"].strip().lower()
             cfg["default_virtual_display_profile"] = "16:9" if v in ("16:9", "16x9") else "phone"
             updated.append("default_virtual_display_profile")
-        if "displayplacer_path" in args and isinstance(args["displayplacer_path"], str):
-            cfg["displayplacer_path"] = args["displayplacer_path"].strip()
-            updated.append("displayplacer_path")
-        if (mcp_on := _bool_arg(args, "agent_mcp_enabled")) is not None:
-            cfg["agent_mcp_enabled"] = mcp_on
-            updated.append("agent_mcp_enabled")
-        if allow_in is not None:
-            cfg["agent_allow_input"] = allow_in
-            updated.append("agent_allow_input")
 
         save_config(cfg)
         return True, {"ok": True, "action": "set", "updated": updated, "config": redact_secrets(cfg)}
@@ -865,13 +1016,15 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
                 "ok": False,
                 "error": "agent_input_disabled",
                 "agent_allow_input": False,
-                "hint": "Synthetic input injection is disabled by default. Set \"agent_allow_input\": true in ~/.config/bookcast/config.json to opt in.",
+                "hint": "Synthetic input injection is disabled by default and cannot be enabled through MCP/REST. The Mac's owner opts in by setting \"agent_allow_input\": true in ~/.config/bookcast/config.json.",
             }
+        # `confirm` is supplied by the caller itself: a UX hint against accidental calls, not a
+        # security control or a human approval.
         if _bool_arg(args, "confirm") is not True:
             return False, {
                 "ok": False,
                 "error": "confirmation_required",
-                "hint": "Pass confirm=true explicitly to execute synthetic mouse or keyboard input on the host Mac.",
+                "hint": "Pass confirm=true to acknowledge that this call injects synthetic mouse or keyboard input on the host Mac.",
             }
         return False, {
             "ok": False,
@@ -893,24 +1046,52 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
         if action == "save":
             raw_args = args.get("args")
             if not isinstance(raw_args, list) or not raw_args or not all(isinstance(x, str) for x in raw_args):
-                return False, {"ok": False, "error": "missing_args", "hint": "Provide non-empty string list 'args'."}
+                return False, {"ok": False, "error": "missing_args", "hint": "Provide non-empty string list 'args' (displayplacer display specs, each starting with 'id:')."}
+            if not is_valid_display_preset_name(preset):
+                return False, {"ok": False, "error": "invalid_preset_name", "hint": "Preset names are 1-48 characters: letters, digits, space, '_', '.', '-' (starting with a letter or digit)."}
+            cleaned = [x.strip() for x in raw_args]
+            problem = validate_displayplacer_args(cleaned)
+            if problem:
+                return False, {
+                    "ok": False,
+                    "error": "invalid_preset_args",
+                    "detail": problem,
+                    "hint": "Each entry must be one displayplacer display spec such as 'id:<screen id> res:1920x1080 hz:60 color_depth:8 enabled:true scaling:on origin:(0,0) degree:0' (see `displayplacer list`).",
+                }
             presets = cfg.get("display_presets") if isinstance(cfg.get("display_presets"), dict) else {}
-            entry: Dict[str, Any] = {"args": raw_args}
+            entry: Dict[str, Any] = {"args": cleaned}
             if isinstance(args.get("description"), str) and args["description"].strip():
-                entry["description"] = args["description"].strip()
+                entry["description"] = args["description"].strip()[:200]
             presets[preset] = entry
             cfg["display_presets"] = presets
             save_config(cfg)
-            return True, {"ok": True, "preset": preset, "detail": f"Saved display preset '{preset}' ({len(raw_args)} specs)"}
+            return True, {"ok": True, "preset": preset, "detail": f"Saved display preset '{preset}' ({len(cleaned)} specs)"}
+        if action == "apply" and args.get("args") is not None:
+            # Only saved, validated presets run; an inline argument override is not accepted.
+            return False, {
+                "ok": False,
+                "error": "inline_args_not_supported",
+                "hint": "action='apply' runs a saved preset by name only. Store display specs first with action='save', then apply the preset.",
+            }
         if action == "apply" and platform.system() == "Darwin":
             bin_path = find_displayplacer(cfg)
             if not bin_path:
-                return False, {"ok": False, "error": "displayplacer_not_found", "hint": "Install via 'brew install displayplacer'."}
+                return False, {"ok": False, "error": "displayplacer_not_found", "hint": "Install via 'brew install displayplacer' (supported locations: " + ", ".join(DISPLAYPLACER_ALLOWED_PATHS) + ")."}
             presets = cfg.get("display_presets") if isinstance(cfg.get("display_presets"), dict) else {}
-            custom = args.get("args") if isinstance(args.get("args"), list) else None
-            use_args = custom or (presets.get(preset, {}).get("args") if isinstance(presets.get(preset), dict) else [])
-            if not use_args:
+            entry_cfg = presets.get(preset) if isinstance(presets.get(preset), dict) else {}
+            stored = entry_cfg.get("args")
+            if not stored:
                 return False, {"ok": False, "error": "preset_not_configured", "preset": preset}
+            use_args = [x.strip() if isinstance(x, str) else x for x in stored] if isinstance(stored, list) else stored
+            problem = validate_displayplacer_args(use_args)
+            if problem:
+                return False, {
+                    "ok": False,
+                    "error": "invalid_preset_args",
+                    "preset": preset,
+                    "detail": problem,
+                    "hint": "Fix display_presets in ~/.config/bookcast/config.json.",
+                }
             proc = subprocess.run([bin_path, *use_args], capture_output=True, text=True, timeout=8)
             ok = proc.returncode == 0
             return ok, {"ok": ok, "preset": preset, "detail": (proc.stdout or proc.stderr).strip()}
@@ -997,7 +1178,9 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "instructions": (
                     "Controls BookCast native macOS ScreenCaptureKit + VideoToolbox remote desktop streaming, "
                     "CGVirtualDisplay, displayplacer presets, Privacy Curtain, caffeinate awake state, clipboard, "
-                    "and opt-in synthetic input. Call bookcast_status first when state is unknown."
+                    "and opt-in synthetic input. Call bookcast_status first when state is unknown. "
+                    "Never invoke bookcast_input without explicit user intent. Guardrail settings "
+                    "(agent_allow_input, agent_mcp_enabled) can only be changed on the Mac, not through this API."
                 ),
             },
         }
@@ -1063,33 +1246,33 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                 self.wfile.write(body)
 
         def _authorize(self) -> Optional[Tuple[int, Dict[str, Any]]]:
+            # Every agent route needs a bearer credential, including direct loopback callers:
+            # 127.0.0.1 is shared by every local user and process, so the peer address is never
+            # treated as proof of identity.
             if self.headers.get("Origin"):
                 return 403, {
                     "ok": False,
                     "error": "browser_origin_forbidden",
                     "hint": "Browser Origin headers are rejected to prevent CSRF and DNS-rebinding.",
                 }
-            remote_ip = (self.client_address[0] or "").lower()
-            proxied = any(self.headers.get(h) for h in ("X-Forwarded-For", "Forwarded", "X-Real-IP", "Tailscale-User-Login", "X-Forwarded-Host"))
-            direct_loop = remote_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and not proxied
 
             auth_hdr = (self.headers.get("Authorization") or "").strip()
             supplied = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+            if not supplied:
+                return 401, {
+                    "ok": False,
+                    "error": "bearer_token_required",
+                    "hint": "Every request needs Authorization: Bearer <token>, including local ones. Use agent_remote_token (or BOOKCAST_AGENT_TOKEN) when configured, otherwise the contents of ~/.config/bookcast/token.",
+                }
+
             expected = configured_agent_token()
-
-            if supplied:
-                if expected and constant_time_equals(supplied, expected):
-                    return None
-                return 401, {"ok": False, "error": "invalid_bearer_token"}
-
-            if direct_loop:
+            if expected and constant_time_equals(supplied, expected):
                 return None
+            return 401, {"ok": False, "error": "invalid_bearer_token", "hint": "Authorization Bearer token is invalid."}
 
-            return 401, {
-                "ok": False,
-                "error": "remote_auth_required",
-                "hint": "Set agent_remote_token in ~/.config/bookcast/config.json and pass Authorization: Bearer <token>.",
-            }
+        def _send_auth_error(self, err: Tuple[int, Dict[str, Any]]) -> None:
+            extra = {"WWW-Authenticate": 'Bearer realm="bookcast"'} if err[0] == 401 else None
+            self._send_json(err[0], err[1], extra=extra)
 
         def _read_body(self) -> bytes:
             try:
@@ -1106,7 +1289,7 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
         def do_DELETE(self) -> None:
             err = self._authorize()
             if err:
-                self._send_json(err[0], err[1])
+                self._send_auth_error(err)
                 return
             path = urllib.parse.urlsplit(self.path).path
             if path == "/mcp":
@@ -1117,12 +1300,13 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
         def do_GET(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
             if path == "/health":
-                self._send_json(200, {"ok": True, "service": "BookCast", "version": SERVER_VERSION, "hostname": resolved_host_name()})
+                # Only unauthenticated route: liveness, no host name
+                self._send_json(200, {"ok": True, "service": "BookCast", "version": SERVER_VERSION})
                 return
 
             err = self._authorize()
             if err:
-                self._send_json(err[0], err[1])
+                self._send_auth_error(err)
                 return
 
             if path == "/.well-known/agent.json":
@@ -1189,7 +1373,7 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
         def do_POST(self) -> None:
             err = self._authorize()
             if err:
-                self._send_json(err[0], err[1])
+                self._send_auth_error(err)
                 return
 
             if not is_agent_mcp_enabled():
@@ -1241,7 +1425,7 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                         self._send_json(400, {"ok": False, "error": "invalid_json"})
                         return
                 ok, payload = execute_standalone_tool(tool_name, args)
-                code = 200 if ok else (403 if payload.get("error") == "agent_input_disabled" else 400)
+                code = 200 if ok else (403 if payload.get("error") in ("agent_input_disabled", "read_only_config_key") else 400)
                 self._send_json(code, payload)
                 return
 
@@ -1252,6 +1436,11 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
 
 def serve_http(host: str, port: int) -> int:
     sid = "bookcast-py-" + uuid.uuid4().hex[:12]
+    # Fail closed: make sure a bearer credential exists before the first request is served
+    try:
+        load_or_create_auth_token()
+    except OSError as e:
+        sys.stderr.write(f"[bookcast-mcp] Cannot create ~/.config/bookcast/token ({e}); set BOOKCAST_AGENT_TOKEN. All requests will be rejected.\n")
     handler = make_http_handler(port, sid)
     httpd = http.server.ThreadingHTTPServer((host, port), handler)
     actual_port = httpd.server_address[1]
@@ -1273,16 +1462,25 @@ def serve_http(host: str, port: int) -> int:
 # Stdio Transport, Config Printer, and Isolated Self-Test
 # ---------------------------------------------------------------------------
 
-def print_client_config(client: str, port: int = DEFAULT_PORT) -> None:
+def print_client_config(client: str, port: int = DEFAULT_PORT, show_token: bool = False) -> None:
     script_path = str(Path(__file__).resolve())
     c = client.lower()
     url = f"http://127.0.0.1:{port}/mcp"
+    # The agent API requires a Bearer token on every request. The credential is only printed when
+    # explicitly requested (--show-token); otherwise a placeholder is emitted.
+    bearer = TOKEN_PLACEHOLDER
+    if show_token:
+        bearer = configured_agent_token() or TOKEN_PLACEHOLDER
+    headers = {"Authorization": f"Bearer {bearer}"}
     if c == "vscode":
-        out: Dict[str, Any] = {"servers": {"bookcast": {"type": "http", "url": url}}}
+        out: Dict[str, Any] = {"servers": {"bookcast": {"type": "http", "url": url, "headers": headers}}}
     elif c in ("claude", "stdio"):
+        # The stdio proxy reads the credential itself (env or ~/.config/bookcast/token)
         out = {"mcpServers": {"bookcast": {"command": "python3", "args": [script_path]}}}
     else:
-        out = {"mcpServers": {"bookcast": {"url": url}}}
+        out = {"mcpServers": {"bookcast": {"url": url, "headers": headers}}}
+    if c not in ("claude", "stdio") and bearer == TOKEN_PLACEHOLDER:
+        sys.stderr.write("[bookcast-mcp] Replace the placeholder with your token (or re-run with --show-token). Token file: ~/.config/bookcast/token\n")
     print(json.dumps(out, indent=2))
 
 
@@ -1392,8 +1590,95 @@ def run_self_test() -> int:
             inp_blocked = handle_standalone_rpc({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "bookcast_input", "arguments": {"action": "click", "confirm": True}}})
             _assert(inp_blocked["result"]["isError"] and inp_blocked["result"]["structuredContent"]["error"] == "agent_input_disabled", "bookcast_input blocked when agent_allow_input=false")
 
-            enable_no_confirm = handle_standalone_rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "bookcast_config", "arguments": {"action": "set", "agent_allow_input": True}}})
-            _assert(enable_no_confirm["result"]["isError"] and enable_no_confirm["result"]["structuredContent"]["error"] == "confirmation_required", "enabling agent_allow_input requires confirm=true")
+            # Guardrail settings are read-only through the API, with or without confirm
+            guardrail_attempts = [
+                {"agent_allow_input": True},
+                {"agent_allow_input": True, "confirm": True},
+                {"agent_allow_input": "true", "confirm": "true"},
+                {"agent_mcp_enabled": False},
+                {"agent_mcp_enabled": False, "confirm": True},
+                {"agent_remote_token": "attacker-chosen", "confirm": True},
+                {"default_fps": 30, "agent_allow_input": True, "confirm": True},
+            ]
+            for attempt in guardrail_attempts:
+                before = load_config()
+                gr = handle_standalone_rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "bookcast_config", "arguments": dict(attempt, action="set")}})
+                _assert(
+                    gr["result"]["isError"] and gr["result"]["structuredContent"]["error"] == "read_only_config_key" and load_config() == before,
+                    f"bookcast_config set {sorted(attempt)} rejected as read-only, config unchanged",
+                )
+            cfg_schema_props = next(t for t in tools if t["name"] == "bookcast_config")["inputSchema"]["properties"]
+            _assert(not ({"agent_allow_input", "agent_mcp_enabled", "agent_remote_token", "confirm"} & set(cfg_schema_props)), "bookcast_config schema offers no guardrail keys")
+            still_blocked = handle_standalone_rpc({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "bookcast_input", "arguments": {"action": "click", "confirm": True}}})
+            _assert(still_blocked["result"]["structuredContent"]["error"] == "agent_input_disabled", "bookcast_input stays disabled after API attempts to enable it")
+
+            # The owner can still opt in on the machine by editing the config file
+            owner_cfg = load_config()
+            owner_cfg["agent_allow_input"] = True
+            save_config(owner_cfg)
+            owner_on = handle_standalone_rpc({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "bookcast_input", "arguments": {"action": "click"}}})
+            _assert(owner_on["result"]["structuredContent"]["error"] == "confirmation_required", "file-set agent_allow_input is honoured (confirm acknowledgement still requested)")
+            owner_cfg["agent_allow_input"] = False
+            save_config(owner_cfg)
+
+            # 3b. Helper-execution hardening: read-only executable path, validated preset arguments
+            def _call(tool: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+                resp = handle_standalone_rpc({"jsonrpc": "2.0", "id": 30, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+                return resp["result"]
+
+            dp_set = _call("bookcast_config", {"action": "set", "displayplacer_path": "/bin/sh", "host_name": "changed-by-rejected-call"})
+            _assert(dp_set["isError"] and dp_set["structuredContent"]["error"] == "read_only_config_key", "bookcast_config set displayplacer_path rejected as read-only")
+            after_reject = load_config()
+            _assert(after_reject.get("displayplacer_path") == "" and after_reject.get("host_name") == "studio-mac", "rejected config call changes nothing")
+            _assert(
+                "displayplacer_path" not in next(t for t in tools if t["name"] == "bookcast_config")["inputSchema"]["properties"],
+                "bookcast_config schema does not offer displayplacer_path",
+            )
+            _assert(next(t for t in tools if t["name"] == "bookcast_display_preset")["annotations"]["destructiveHint"] is True, "bookcast_display_preset is annotated destructive")
+
+            good_spec = "id:SCREEN-" + uuid.uuid4().hex[:12].upper() + " res:1920x1080 hz:60 color_depth:8 enabled:true scaling:on origin:(0,0) degree:0"
+            for good in ([good_spec], ["id:1 mode:42 origin:(-1920,0) degree:90"], ["id:s4251086178+2 res:2560x1440 hz:59.94"]):
+                _assert(validate_displayplacer_args(good) is None, f"valid displayplacer spec accepted: {good[0][:28]}...")
+            bad_cases = [
+                ["-c", "echo pwned"],
+                ["--help"],
+                ["list"],
+                ["id:1 res:1920x1080; echo pwned"],
+                ["id:1 $(id)"],
+                ["id:1 res:1920x1080\nid:2"],
+                ["res:1920x1080 id:1"],
+                ["id:1 id:2"],
+                ["id:1 origin:(0,0) extra"],
+                ["id:../../bin/sh"],
+                [""],
+                [],
+                ["id:1"] * (MAX_DISPLAY_PRESET_ARGS + 1),
+                [42],
+                "id:1",
+            ]
+            for bad in bad_cases:
+                _assert(validate_displayplacer_args(bad) is not None, f"invalid displayplacer args rejected: {str(bad)[:40]!r}")
+
+            save_bad = _call("bookcast_display_preset", {"action": "save", "preset": "desk", "args": ["-c", "echo pwned"]})
+            _assert(save_bad["isError"] and save_bad["structuredContent"]["error"] == "invalid_preset_args", "bookcast_display_preset save rejects non-displayplacer args")
+            save_bad_name = _call("bookcast_display_preset", {"action": "save", "preset": "../x", "args": [good_spec]})
+            _assert(save_bad_name["isError"] and save_bad_name["structuredContent"]["error"] == "invalid_preset_name", "bookcast_display_preset save rejects bad preset name")
+            _assert(load_config()["display_presets"]["desk"]["args"] == [], "rejected preset save leaves config untouched")
+            save_ok = _call("bookcast_display_preset", {"action": "save", "preset": "desk", "args": ["  " + good_spec + " "]})
+            _assert(not save_ok["isError"] and load_config()["display_presets"]["desk"]["args"] == [good_spec], "bookcast_display_preset save stores validated, trimmed specs")
+            apply_inline = _call("bookcast_display_preset", {"action": "apply", "preset": "desk", "args": ["-c", "echo pwned"]})
+            _assert(apply_inline["isError"] and apply_inline["structuredContent"]["error"] == "inline_args_not_supported", "bookcast_display_preset apply refuses inline args")
+
+            orig_dp_env = os.environ.get("DISPLAYPLACER_BIN")
+            try:
+                os.environ["DISPLAYPLACER_BIN"] = sys.executable
+                dp_path, dp_ignored = resolve_displayplacer({"displayplacer_path": sys.executable})
+                _assert(dp_ignored and (dp_path == "" or dp_path in DISPLAYPLACER_ALLOWED_PATHS), "displayplacer path outside the allow-list is never resolved")
+            finally:
+                if orig_dp_env is None:
+                    os.environ.pop("DISPLAYPLACER_BIN", None)
+                else:
+                    os.environ["DISPLAYPLACER_BIN"] = orig_dp_env
 
             # 4. Ephemeral Streamable HTTP server smoke test (port 0)
             sid = "selftest-" + uuid.uuid4().hex[:8]
@@ -1405,80 +1690,138 @@ def run_self_test() -> int:
             t.start()
             try:
                 base = f"http://127.0.0.1:{ephemeral_port}"
+                good_auth = {"Authorization": "Bearer super-secret-test-token-12345"}
+
+                def _get(path: str, headers: Optional[Dict[str, str]] = None) -> Tuple[int, Dict[str, str], bytes]:
+                    request = urllib.request.Request(f"{base}{path}", headers=headers or {})
+                    try:
+                        with urllib.request.urlopen(request, timeout=3) as r:
+                            return r.status, dict(r.headers.items()), r.read()
+                    except urllib.error.HTTPError as e:
+                        return e.code, dict(e.headers.items()), e.read()
+
+                # Bearer is required on every agent route, including direct loopback callers
+                for path in ("/openapi.json", "/.well-known/agent.json", "/mcp", "/api/v1/status", "/api/v1/displays",
+                             "/api/v1/encoder", "/api/v1/config", "/api/v1/diagnostics", "/api/v1/events"):
+                    code, hdrs, raw_body = _get(path)
+                    _assert(
+                        code == 401 and json.loads(raw_body.decode("utf-8")).get("error") == "bearer_token_required"
+                        and hdrs.get("WWW-Authenticate", "").startswith("Bearer"),
+                        f"HTTP GET {path} without Bearer rejected with 401 on loopback",
+                    )
+                for path in ("/mcp", "/api/v1/config", "/api/v1/tool/bookcast_status", "/api/v1/clipboard"):
+                    unauth_post = urllib.request.Request(f"{base}{path}", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+                    post_code = 0
+                    try:
+                        urllib.request.urlopen(unauth_post, timeout=3)
+                    except urllib.error.HTTPError as e:
+                        post_code = e.code
+                    _assert(post_code == 401, f"HTTP POST {path} without Bearer rejected with 401 on loopback")
+                unauth_delete = urllib.request.Request(f"{base}/mcp", method="DELETE")
+                delete_code = 0
+                try:
+                    urllib.request.urlopen(unauth_delete, timeout=3)
+                except urllib.error.HTTPError as e:
+                    delete_code = e.code
+                _assert(delete_code == 401, "HTTP DELETE /mcp without Bearer rejected with 401 on loopback")
+
+                # /health stays public but exposes no host name
+                code, _hdrs, raw_body = _get("/health")
+                health = json.loads(raw_body.decode("utf-8"))
+                _assert(code == 200 and health.get("ok") is True and "hostname" not in health, "HTTP GET /health is public and omits hostname")
+
                 # Check /openapi.json + Cache-Control: no-store
-                with urllib.request.urlopen(f"{base}/openapi.json", timeout=3) as r:
-                    _assert(r.status == 200 and r.headers.get("Cache-Control") == "no-store", "HTTP GET /openapi.json + Cache-Control: no-store")
-                    oa = json.loads(r.read().decode("utf-8"))
-                    _assert(oa.get("openapi") == "3.1.0", "OpenAPI 3.1.0 schema valid")
+                code, hdrs, raw_body = _get("/openapi.json", good_auth)
+                _assert(code == 200 and hdrs.get("Cache-Control") == "no-store", "HTTP GET /openapi.json + Cache-Control: no-store")
+                oa = json.loads(raw_body.decode("utf-8"))
+                _assert(oa.get("openapi") == "3.1.0" and oa.get("security") == [{"bearerAuth": []}], "OpenAPI 3.1.0 schema valid and declares bearer auth")
 
-                with urllib.request.urlopen(f"{base}/.well-known/agent.json", timeout=3) as r:
-                    ag = json.loads(r.read().decode("utf-8"))
-                    _assert(r.status == 200 and ag["safety"]["browser_origin_blocked"] is True, "HTTP GET /.well-known/agent.json")
+                code, _hdrs, raw_body = _get("/.well-known/agent.json", good_auth)
+                ag = json.loads(raw_body.decode("utf-8"))
+                _assert(code == 200 and ag["safety"]["browser_origin_blocked"] is True and ag["safety"]["bearer_required"] is True, "HTTP GET /.well-known/agent.json")
 
-                with urllib.request.urlopen(f"{base}/api/v1/status", timeout=3) as r:
-                    st_http = json.loads(r.read().decode("utf-8"))
-                    _assert(r.status == 200 and st_http["ok"] is True, "HTTP GET /api/v1/status")
+                code, _hdrs, raw_body = _get("/api/v1/status", good_auth)
+                st_http = json.loads(raw_body.decode("utf-8"))
+                _assert(code == 200 and st_http["ok"] is True and st_http["agent_safety"]["bearer_required"] is True, "HTTP GET /api/v1/status")
 
                 # Check SSE /api/v1/events
-                with urllib.request.urlopen(f"{base}/api/v1/events", timeout=3) as r:
-                    sse_body = r.read().decode("utf-8")
-                    _assert("event: status" in sse_body and "data: " in sse_body, "HTTP GET /api/v1/events SSE stream")
+                code, _hdrs, raw_body = _get("/api/v1/events", good_auth)
+                sse_body = raw_body.decode("utf-8")
+                _assert(code == 200 and "event: status" in sse_body and "data: " in sse_body, "HTTP GET /api/v1/events SSE stream")
 
                 # Check POST /mcp initialize
                 req = urllib.request.Request(
                     f"{base}/mcp",
                     data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", **good_auth},
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=3) as r:
                     _assert(r.status == 200 and bool(r.headers.get("Mcp-Session-Id")), "HTTP POST /mcp initialize + Mcp-Session-Id")
 
-                # Check Origin CSRF rejection -> 403
-                origin_req = urllib.request.Request(f"{base}/api/v1/status", headers={"Origin": "https://evil.example"})
-                got_403 = False
-                try:
-                    urllib.request.urlopen(origin_req, timeout=3)
-                except urllib.error.HTTPError as e:
-                    got_403 = (e.code == 403)
-                _assert(got_403, "HTTP Origin header CSRF blocked with 403")
+                # Check Origin CSRF rejection -> 403 (even with a valid Bearer token)
+                code, _hdrs, _raw = _get("/api/v1/status", {"Origin": "https://evil.example", **good_auth})
+                _assert(code == 403, "HTTP Origin header CSRF blocked with 403")
 
                 # Check invalid Bearer token -> 401
-                bad_tok_req = urllib.request.Request(f"{base}/api/v1/status", headers={"Authorization": "Bearer wrong-token"})
-                got_401 = False
-                try:
-                    urllib.request.urlopen(bad_tok_req, timeout=3)
-                except urllib.error.HTTPError as e:
-                    got_401 = (e.code == 401)
-                _assert(got_401, "HTTP invalid Bearer token rejected with 401")
+                code, _hdrs, raw_body = _get("/api/v1/status", {"Authorization": "Bearer wrong-token"})
+                _assert(code == 401 and json.loads(raw_body.decode("utf-8")).get("error") == "invalid_bearer_token", "HTTP invalid Bearer token rejected with 401")
 
                 # Check valid Bearer token -> 200 (even with X-Forwarded-For simulating Tailscale Serve)
-                proxied_ok_req = urllib.request.Request(
-                    f"{base}/api/v1/status",
-                    headers={"X-Forwarded-For": "100.64.0.20", "Authorization": "Bearer super-secret-test-token-12345"},
-                )
-                with urllib.request.urlopen(proxied_ok_req, timeout=3) as r:
-                    _assert(r.status == 200, "HTTP proxied request with valid Bearer token authorized")
+                code, _hdrs, _raw = _get("/api/v1/status", {"X-Forwarded-For": "100.64.0.20", **good_auth})
+                _assert(code == 200, "HTTP proxied request with valid Bearer token authorized")
 
                 # Check proxied request WITHOUT Bearer token -> 401
-                proxied_no_tok = urllib.request.Request(f"{base}/api/v1/status", headers={"X-Forwarded-For": "100.64.0.20"})
-                got_proxy_401 = False
+                code, _hdrs, _raw = _get("/api/v1/status", {"X-Forwarded-For": "100.64.0.20"})
+                _assert(code == 401, "HTTP proxied request without Bearer token rejected with 401")
+
+                # Read-only config key over REST -> 403
+                ro_req = urllib.request.Request(
+                    f"{base}/api/v1/config",
+                    data=json.dumps({"action": "set", "displayplacer_path": "/bin/sh"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **good_auth},
+                    method="POST",
+                )
+                ro_code = 0
                 try:
-                    urllib.request.urlopen(proxied_no_tok, timeout=3)
+                    urllib.request.urlopen(ro_req, timeout=3)
                 except urllib.error.HTTPError as e:
-                    got_proxy_401 = (e.code == 401)
-                _assert(got_proxy_401, "HTTP proxied request without Bearer token rejected with 401")
+                    ro_code = e.code
+                _assert(ro_code == 403, "HTTP POST /api/v1/config with a read-only key returns 403")
+
+                # Token-file fallback: with no agent token configured, the server token file is the credential
+                global token_file_candidates
+                orig_candidates = token_file_candidates
+                orig_env_token = os.environ.pop("BOOKCAST_TOKEN", None)
+                try:
+                    file_cfg = load_config()
+                    file_cfg["agent_remote_token"] = ""
+                    save_config(file_cfg)
+                    tmp_token = Path(tmpdir) / "token"
+                    token_file_candidates = lambda: [tmp_token]  # noqa: E731
+                    code, _hdrs, _raw = _get("/api/v1/status", good_auth)
+                    _assert(code == 401, "HTTP request rejected while no credential exists at all (fail closed)")
+                    created = load_or_create_auth_token()
+                    _assert(len(created) == 64 and tmp_token.read_text(encoding="utf-8").strip() == created, "token file generated on first run (256-bit hex)")
+                    if os.name == "posix":
+                        _assert((tmp_token.stat().st_mode & 0o777) == 0o600, "generated token file has mode 0600")
+                    code, _hdrs, _raw = _get("/api/v1/status", {"Authorization": f"Bearer {created}"})
+                    _assert(code == 200, "HTTP request authorized with the token-file credential")
+                    code, _hdrs, _raw = _get("/api/v1/status", good_auth)
+                    _assert(code == 401, "HTTP stale credential rejected once the token file is the credential")
+                    file_cfg["agent_remote_token"] = "super-secret-test-token-12345"
+                    save_config(file_cfg)
+                finally:
+                    token_file_candidates = orig_candidates
+                    if orig_env_token is not None:
+                        os.environ["BOOKCAST_TOKEN"] = orig_env_token
 
                 # Check master kill switch agent_mcp_enabled=false -> 503
                 disabled_cfg = load_config()
                 disabled_cfg["agent_mcp_enabled"] = False
                 save_config(disabled_cfg)
-                got_503 = False
-                try:
-                    urllib.request.urlopen(f"{base}/api/v1/status", timeout=3)
-                except urllib.error.HTTPError as e:
-                    got_503 = (e.code == 503)
-                _assert(got_503, "HTTP kill switch agent_mcp_enabled=false returns 503")
+                code, _hdrs, _raw = _get("/api/v1/status", good_auth)
+                _assert(code == 503, "HTTP kill switch agent_mcp_enabled=false returns 503")
             finally:
                 httpd.shutdown()
                 httpd.server_close()
@@ -1512,12 +1855,13 @@ def main() -> None:
         choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"],
         help="Print ready-to-paste MCP client JSON snippet and exit",
     )
+    parser.add_argument("--show-token", action="store_true", help="With --print-config: embed the real Bearer token instead of a placeholder")
     parser.add_argument("--self-test", action="store_true", help="Run isolated self-test against temp config and exit")
     args = parser.parse_args()
 
     port = args.port if args.port > 0 else resolved_port()
     if args.print_config:
-        print_client_config(args.print_config, port=port)
+        print_client_config(args.print_config, port=port, show_token=args.show_token)
         return
     if args.self_test:
         sys.exit(run_self_test())

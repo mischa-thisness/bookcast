@@ -1,4 +1,6 @@
 (() => {
+  // Packet parsing and pointer/zoom maths live in stream-core.js (unit-tested with node --test).
+  const Core = window.BookCastCore;
   const canvas = document.getElementById("screen");
   const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
   ctx.imageSmoothingEnabled = true;
@@ -34,6 +36,16 @@
   let trackpadSens = parseFloat(localStorage.getItem("bookcast_sens") || "1.3");
   let zoom = 1, panX = 0, panY = 0;
   let framesThisSec = 0, bytesThisSec = 0, rttMs = 0;
+  let hevcErrorTimes = [];
+
+  // One HEVC decode error is usually a lost reference, which a keyframe repairs. Only give
+  // up on HEVC (and make the Mac switch encoder) after three errors within ten seconds.
+  function hevcKeepsFailing() {
+    const now = performance.now();
+    hevcErrorTimes = hevcErrorTimes.filter((t) => now - t < 10000);
+    hevcErrorTimes.push(now);
+    return hevcErrorTimes.length >= 3;
+  }
 
   // Initialize sensitivity slider
   const rngSens = document.getElementById("rngSens");
@@ -53,7 +65,8 @@
     showToast._t = setTimeout(() => toastEl.classList.remove("show"), 2600);
   }
 
-  // Fetch dynamic host label from public /health endpoint (no secrets exposed)
+  // Optional host label from the public /health endpoint. Current servers no longer expose the
+  // host name before sign-in (it arrives with the authenticated status message instead).
   async function loadHostLabel() {
     try {
       const r = await fetch("/health", { cache: "no-store" });
@@ -103,6 +116,37 @@
   }
   let token = localStorage.getItem("bookcast_token") || "";
 
+  // Arrival lag: how much later than its best case a frame reached this device. Every video
+  // frame carries the Mac's capture clock (tsMs); "now - tsMs" is a constant offset plus
+  // whatever time the frame spent queued on the way, so subtracting the smallest offset
+  // seen recently leaves the queueing delay. The Mac lowers its bitrate when this grows.
+  let lagBaseCur = Infinity, lagBasePrev = Infinity, lagBaseRotatedAt = 0;
+  let lastFrameTsMs = -1, lagWindowMin = Infinity;
+
+  function resetLagBaseline() {
+    lagBaseCur = Infinity;
+    lagBasePrev = Infinity;
+    lagWindowMin = Infinity;
+    lastFrameTsMs = -1;
+  }
+
+  function noteFrameArrival(tsMs) {
+    const now = performance.now();
+    if (tsMs < lastFrameTsMs) resetLagBaseline(); // capture restarted: new clock origin
+    lastFrameTsMs = tsMs;
+    if (now - lagBaseRotatedAt > 60000) {
+      // Two rolling one-minute buckets keep the baseline fresh despite clock drift.
+      lagBasePrev = lagBaseCur;
+      lagBaseCur = Infinity;
+      lagBaseRotatedAt = now;
+    }
+    const offset = now - tsMs;
+    if (offset < lagBaseCur) lagBaseCur = offset;
+    const lag = offset - Math.min(lagBaseCur, lagBasePrev);
+    // Report the best frame of each interval so one late keyframe is not read as congestion.
+    if (lag < lagWindowMin) lagWindowMin = lag;
+  }
+
   function sendJSON(obj) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(obj));
@@ -136,7 +180,8 @@
       error: (e) => {
         console.error("VideoDecoder error:", e);
         configured = false;
-        if (codecKind === "hevc") {
+        if (codecKind === "hevc" && hevcKeepsFailing()) {
+          hevcErrorTimes = [];
           showToast("HEVC decode fallback -> H.264");
           document.getElementById("selCodec").value = "h264";
           pushConfig();
@@ -164,12 +209,9 @@
     }
   }
 
-  function playPCM16(buf) {
+  function playPCM16(pkt) {
     if (!audioOn) return;
-    const view = new DataView(buf);
-    const sampleRate = view.getUint32(1, false);
-    const channels = view.getUint8(5);
-    const pcmBytes = new Int16Array(buf, 6);
+    const { sampleRate, channels, samples: pcmBytes } = pkt;
     const frames = Math.floor(pcmBytes.length / channels);
     if (frames <= 0) return;
     if (!audioCtx) {
@@ -197,15 +239,11 @@
 
   function handleBinary(buf) {
     bytesThisSec += buf.byteLength;
-    const view = new DataView(buf);
-    const kind = view.getUint8(0);
-    if (kind === 0x01 || kind === 0x03) {
-      const codecKind = kind === 0x03 ? "hevc" : "h264";
-      const isKey = view.getUint8(1) === 1;
-      const tsMs = view.getUint32(2, false);
-      const w = view.getUint16(6, false);
-      const h = view.getUint16(8, false);
-      const payload = new Uint8Array(buf, 10);
+    const pkt = Core.parsePacket(buf);
+    if (!pkt) return;
+    if (pkt.kind === "video") {
+      const { codec: codecKind, isKey, tsMs, width: w, height: h, payload } = pkt;
+      noteFrameArrival(tsMs);
       if (!decoder || !configured || w !== videoW || h !== videoH || codecKind !== activeDecoderCodec) {
         if (!isKey) {
           sendJSON({ type: "request_keyframe" });
@@ -225,8 +263,8 @@
         configured = false;
         sendJSON({ type: "request_keyframe" });
       }
-    } else if (kind === 0x02) {
-      playPCM16(buf);
+    } else {
+      playPCM16(pkt);
     }
   }
 
@@ -303,6 +341,7 @@
     ws.onopen = () => {
       dot.className = "dot live";
       statsEl.textContent = "Live";
+      resetLagBaseline();
       sendJSON({ type: "request_keyframe" });
     };
     ws.onmessage = (ev) => {
@@ -329,9 +368,21 @@
     };
   }
 
+  // Ping four times a second: measures round-trip time and carries congestion feedback
+  // (arrival lag and decoder queue depth) for the Mac's adaptive bitrate.
+  setInterval(() => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const msg = { type: "ping", t: performance.now() };
+    if (Number.isFinite(lagWindowMin)) {
+      msg.lagMs = Math.round(lagWindowMin);
+      if (decoder && configured) msg.decodeQueue = decoder.decodeQueueSize;
+    }
+    lagWindowMin = Infinity;
+    sendJSON(msg);
+  }, 250);
+
   setInterval(() => {
     if (ws && ws.readyState === WebSocket.OPEN) {
-      sendJSON({ type: "ping", t: performance.now() });
       const mbps = ((bytesThisSec * 8) / 1e6).toFixed(1);
       const tag = activeDecoderCodec === "hevc" ? "H265" : "H264";
       statsEl.textContent = `${framesThisSec}fps · ${rttMs}ms · ${mbps}M · ${tag}`;
@@ -341,16 +392,7 @@
   }, 1000);
 
   function clampPan() {
-    if (zoom <= 1.01) {
-      zoom = 1;
-      panX = 0;
-      panY = 0;
-      return;
-    }
-    const maxPanX = (window.innerWidth * (zoom - 1)) * 0.65;
-    const maxPanY = (window.innerHeight * (zoom - 1)) * 0.65;
-    panX = Math.max(-maxPanX, Math.min(maxPanX, panX));
-    panY = Math.max(-maxPanY, Math.min(maxPanY, panY));
+    ({ zoom, panX, panY } = Core.clampPan({ zoom, panX, panY }, window.innerWidth, window.innerHeight));
   }
 
   function updateTransform() {
@@ -366,11 +408,7 @@
   zoomBadge.onclick = () => { zoom = 1; panX = 0; panY = 0; updateTransform(); };
 
   function normCoords(clientX, clientY) {
-    const r = canvas.getBoundingClientRect();
-    return {
-      nx: Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width))),
-      ny: Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height))),
-    };
+    return Core.normCoords(clientX, clientY, canvas.getBoundingClientRect());
   }
 
   // Polished Trackpad + Pinch-Zoom (midpoint-anchored) + Inertial Scroll + 3-Finger Spaces Engine
@@ -441,8 +479,7 @@
     if (touches.size === 1 && maxTouches === 1) {
       if (inputMode === "trackpad") {
         // Non-linear macOS-like acceleration curve scaled by user sensitivity
-        const mag = Math.hypot(dx, dy);
-        const accel = trackpadSens * (1.0 + Math.min(2.2, Math.pow(mag, 0.55) * 0.18));
+        const accel = Core.pointerAcceleration(dx, dy, trackpadSens);
         sendJSON({ type: "mouse_move", dx: dx * accel, dy: dy * accel, drag: dragging ? "left" : null });
       } else {
         const { nx, ny } = normCoords(e.clientX, e.clientY);

@@ -6,34 +6,39 @@ APP_BUNDLE="${BOOKCAST_APP_BUNDLE:-/Applications/BookCast.app}"
 BUNDLE_ID="${BOOKCAST_BUNDLE_ID:-dev.bookcast.app}"
 SIGN_IDENTITY="${BOOKCAST_SIGN_IDENTITY:--}"
 ARCH="${BOOKCAST_ARCH:-$(uname -m)}"
-SDK_PATH="$(xcrun --show-sdk-path)"
 BUILD_DIR="${ROOT_DIR}/.build"
 OUT_BIN="${BUILD_DIR}/BookCast"
 
 mkdir -p "$BUILD_DIR"
 
-echo "==> 1. Compiling native ${ARCH} BookCast binary (${BUNDLE_ID})..."
-swiftc -O -whole-module-optimization \
-  -target "${ARCH}-apple-macosx14.0" \
-  -sdk "$SDK_PATH" \
-  -framework AppKit \
-  -framework ApplicationServices \
-  -framework CoreGraphics \
-  -framework CoreMedia \
-  -framework CryptoKit \
-  -framework Foundation \
-  -framework Network \
-  -framework ScreenCaptureKit \
-  -framework Security \
-  -framework VideoToolbox \
-  "${ROOT_DIR}/Sources/BookCastConfig.swift" \
-  "${ROOT_DIR}/Sources/VirtualDisplayManager.swift" \
-  "${ROOT_DIR}/Sources/CaptureEngine.swift" \
-  "${ROOT_DIR}/Sources/InputAndSystem.swift" \
-  "${ROOT_DIR}/Sources/BookCastAgentServer.swift" \
-  "${ROOT_DIR}/Sources/WebSocketServer.swift" \
-  "${ROOT_DIR}/Sources/main.swift" \
-  -o "$OUT_BIN"
+if [[ "${BOOKCAST_USE_SWIFTPM:-0}" == "1" ]]; then
+  # Opt-in: build through Package.swift (the same package `swift test` uses).
+  echo "==> 1. Building native ${ARCH} BookCast binary with SwiftPM (${BUNDLE_ID})..."
+  swift build -c release --arch "$ARCH" --package-path "$ROOT_DIR"
+  SPM_BIN_DIR="$(swift build -c release --arch "$ARCH" --package-path "$ROOT_DIR" --show-bin-path)"
+  cp "${SPM_BIN_DIR}/BookCast" "$OUT_BIN"
+else
+  # Default: one swiftc call over every file in Sources/ (the same set Package.swift builds),
+  # so a new source file needs no change here.
+  SDK_PATH="$(xcrun --show-sdk-path)"
+  SOURCES=("${ROOT_DIR}"/Sources/*.swift)
+  echo "==> 1. Compiling native ${ARCH} BookCast binary (${BUNDLE_ID}, ${#SOURCES[@]} source files)..."
+  swiftc -O -whole-module-optimization \
+    -target "${ARCH}-apple-macosx14.0" \
+    -sdk "$SDK_PATH" \
+    -framework AppKit \
+    -framework ApplicationServices \
+    -framework CoreGraphics \
+    -framework CoreMedia \
+    -framework CryptoKit \
+    -framework Foundation \
+    -framework Network \
+    -framework ScreenCaptureKit \
+    -framework Security \
+    -framework VideoToolbox \
+    "${SOURCES[@]}" \
+    -o "$OUT_BIN"
+fi
 
 if [[ "${BOOKCAST_SKIP_INSTALL:-0}" == "1" ]]; then
   echo "==> Built binary at ${OUT_BIN} (BOOKCAST_SKIP_INSTALL=1)"

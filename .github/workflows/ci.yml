@@ -24,7 +24,12 @@ jobs:
           node-version: "20"
 
       - name: Syntax-check PWA JavaScript
-        run: node --check Resources/app.js
+        run: |
+          node --check Resources/app.js
+          node --check Resources/stream-core.js
+
+      - name: PWA unit tests
+        run: node --test Tests/js/stream-core.test.js
 
       - name: Validate JSON assets
         run: |
@@ -85,3 +90,6 @@ jobs:
           ./.build/BookCast --version
           ./.build/BookCast --mcp-config http
           ./.build/BookCast --mcp-config vscode
+
+      - name: Build SwiftPM package and run Swift unit tests
+        run: swift test

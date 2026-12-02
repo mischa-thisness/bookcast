@@ -4,8 +4,9 @@
 
 ## Quick AI Agent Connection
 
+- **Authentication:** every MCP, REST, and SSE request requires `Authorization: Bearer <token>` (contents of `~/.config/bookcast/token`, or `agent_remote_token` when configured), including loopback requests; only `GET /health` is public
 - **Streamable HTTP MCP (embedded in BookCast.app):** `http://127.0.0.1:18790/mcp`
-- **Stdio MCP (cross-platform Python 3.9+ stdlib, zero deps):** `python3 mcp/bookcast_mcp.py`
+- **Stdio MCP (cross-platform Python 3.9+ stdlib, zero deps; attaches the local token itself):** `python3 mcp/bookcast_mcp.py`
 - **Standalone HTTP MCP (Python fallback):** `python3 mcp/bookcast_mcp.py --http --port 18790`
 - **OpenAPI 3.1 Schema:** `http://127.0.0.1:18790/openapi.json`
 - **Live SSE State Stream:** `http://127.0.0.1:18790/api/v1/events`
@@ -16,12 +17,12 @@
 - `bookcast_status` (read-only): Listener port, WS/SSE clients, capture state, codec/fps/bitrate/sharp-text, displays & virtual display, Privacy Curtain, keep-awake, TCC permissions, guardrails
 - `bookcast_stream`: Start, stop, restart, request keyframe, or configure codec (`h264`/`hevc`), fps (`15`–`120`), bitrate Mbps, resolution, `sharp_text_2x`, `audio_enabled`, `display_index`
 - `bookcast_virtual_display`: Enable (`phone`/`pixel` 20:9 HiDPI 2992x1344 @120Hz or `16:9` 3840x2160 @120Hz), disable, toggle, or inspect `CGVirtualDisplay`
-- `bookcast_display_preset`: Apply, list, or save physical display resolution/layout presets (`phone`, `desk`, or custom `displayplacer` specs)
+- `bookcast_display_preset` (destructive): Apply a saved preset by name, list, or save physical display resolution/layout presets (`phone`, `desk`, or custom validated `displayplacer` display specs; no inline `args` on apply)
 - `bookcast_privacy_curtain`: Enable, disable, toggle, or inspect native borderless black `NSWindow` (`sharingType = .none`) Privacy Curtain
 - `bookcast_awake`: Wake display (`caffeinate -u -t 5`) or toggle persistent keep-awake (`caffeinate -d -i`)
 - `bookcast_clipboard`: Read (`get`) or write (`set`) host macOS `NSPasteboard` clipboard text
-- `bookcast_input`: Opt-in synthetic `CGEvent` cursor/click/scroll/key/combo/Unicode text injection (strictly gated by `agent_allow_input: true` [default `false`] AND `confirm: true`)
-- `bookcast_config`: Read (`get`, all secrets redacted) or update (`set`) `~/.config/bookcast/config.json` host label, default encoder settings, and guardrails
+- `bookcast_input`: Opt-in synthetic `CGEvent` cursor/click/scroll/key/combo/Unicode text injection (disabled unless the owner sets `agent_allow_input: true` on the Mac [default `false`, read-only through the API]; `confirm: true` is a per-call acknowledgement)
+- `bookcast_config`: Read (`get`, all secrets redacted) or update (`set`) `~/.config/bookcast/config.json` host label and default encoder settings (`agent_allow_input`, `agent_mcp_enabled`, `agent_remote_token`, and `displayplacer_path` are read-only)
 - `bookcast_diagnostics` (read-only): Verify Screen Recording & Accessibility permissions, VideoToolbox H.264/HEVC hardware support, `CGVirtualDisplay`, `displayplacer`, and `tailscale serve`
 
 ## MCP Resources (4)
@@ -43,4 +44,4 @@
 - [mcp/README.md](mcp/README.md): MCP client configs, full REST/SSE API reference, and safety guardrails
 - [skills/bookcast/SKILL.md](skills/bookcast/SKILL.md): Portable cross-agent skill instructions
 - [config/config.example.json](config/config.example.json): `~/.config/bookcast/config.json` schema
-- [SECURITY.md](SECURITY.md): Loopback-first threat model, CSRF protection, and opt-in input guardrails
+- [SECURITY.md](SECURITY.md): Loopback-first threat model, mandatory Bearer auth, CSRF protection, and owner-controlled input guardrails

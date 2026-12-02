@@ -4,6 +4,112 @@ import CryptoKit
 import Foundation
 import Network
 
+/// Per-viewer video backpressure state. Pure logic with no I/O so it can be unit-tested.
+///
+/// The encoder runs without frame reordering, so every delta frame references the frame
+/// before it. Once one delta is withheld from a viewer, every later delta is undecodable
+/// for that viewer until the next keyframe, so the gate withholds them all and reports
+/// that a keyframe is wanted as soon as the viewer has room to receive it.
+///
+/// Backlog is counted in bytes handed to the socket but not yet accepted by it. The capture
+/// side asks `checkSaturated()` before encoding, so in the common case (every viewer
+/// saturated) the frame is never encoded and no reference is lost at all.
+struct VideoSendGate {
+    /// What to do once a saturated viewer has drained below half of its high-water mark.
+    struct Drain {
+        /// A keyframe that was held back while the viewer was saturated and is still the
+        /// newest frame for it; send it now.
+        let parkedKeyframe: Data?
+        /// The viewer still lacks a decodable reference; ask the encoder for a keyframe.
+        let needsKeyframe: Bool
+    }
+
+    private(set) var pendingBytes = 0
+    private(set) var awaitingKeyframe = false
+    private(set) var highWaterBytes: Int
+    private var parkedKeyframe: Data?
+    private var deltaDroppedSincePark = false
+    private var notifyOnDrain = false
+
+    init(highWaterBytes: Int = 96_000) {
+        self.highWaterBytes = max(1, highWaterBytes)
+    }
+
+    var isSaturated: Bool { pendingBytes >= highWaterBytes }
+    var hasParkedKeyframe: Bool { parkedKeyframe != nil }
+
+    mutating func setHighWater(_ bytes: Int) {
+        highWaterBytes = max(1, bytes)
+    }
+
+    /// Capture-side query made before a frame is encoded. A saturated answer arms the
+    /// drain notification so the skipped frame can be encoded once there is room.
+    mutating func checkSaturated() -> Bool {
+        guard isSaturated else { return false }
+        notifyOnDrain = true
+        return true
+    }
+
+    /// Decides what to do with the next encoded frame. `send` tells the caller to queue it
+    /// (and later call `completed(bytes:)` with its size); `needsKeyframe` asks for a fresh
+    /// keyframe because this viewer is resynchronising and has room for one.
+    mutating func offer(_ payload: Data, isKeyframe: Bool) -> (send: Bool, needsKeyframe: Bool) {
+        if isKeyframe {
+            if isSaturated {
+                // Keyframes are the largest frames: queueing one behind a backlog only adds
+                // delay. Hold the newest one (replacing any stale one) until the backlog drains.
+                parkedKeyframe = payload
+                deltaDroppedSincePark = false
+                awaitingKeyframe = true
+                notifyOnDrain = true
+                return (false, false)
+            }
+            parkedKeyframe = nil
+            deltaDroppedSincePark = false
+            awaitingKeyframe = false
+            pendingBytes += payload.count
+            return (true, false)
+        }
+        if awaitingKeyframe {
+            if parkedKeyframe != nil {
+                deltaDroppedSincePark = true
+                return (false, false)
+            }
+            if isSaturated {
+                notifyOnDrain = true
+                return (false, false)
+            }
+            return (false, true)
+        }
+        if isSaturated {
+            awaitingKeyframe = true
+            notifyOnDrain = true
+            return (false, false)
+        }
+        pendingBytes += payload.count
+        return (true, false)
+    }
+
+    /// Records that `bytes` of queued video were accepted by the socket. Returns a `Drain`
+    /// once after the viewer was saturated and has fallen to half the high-water mark.
+    mutating func completed(bytes: Int) -> Drain? {
+        pendingBytes = max(0, pendingBytes - bytes)
+        guard notifyOnDrain, pendingBytes <= highWaterBytes / 2 else { return nil }
+        notifyOnDrain = false
+        if let key = parkedKeyframe {
+            parkedKeyframe = nil
+            if !deltaDroppedSincePark {
+                // Nothing newer was withheld, so the parked keyframe is current: send it.
+                awaitingKeyframe = false
+                pendingBytes += key.count
+                return Drain(parkedKeyframe: key, needsKeyframe: false)
+            }
+            deltaDroppedSincePark = false
+        }
+        return Drain(parkedKeyframe: nil, needsKeyframe: awaitingKeyframe)
+    }
+}
+
 final class ClientSession: @unchecked Sendable {
     let id = UUID().uuidString
     let conn: NWConnection
@@ -13,9 +119,11 @@ final class ClientSession: @unchecked Sendable {
     var wantsAudio = false
     private var recvBuffer = Data()
     private let sendQueue = DispatchQueue(label: "\(BookCastConfigStore.defaultBundleID).ws.send", qos: .userInteractive)
-    private var pendingVideoFrames = 0
-    private let maxPendingFrames = 3
+    private var videoGate = VideoSendGate()
     private let lock = NSLock()
+    /// Called (on the connection's queue) once a saturated video backlog has drained.
+    /// The argument is true when this viewer needs a keyframe to resynchronise.
+    var onVideoBacklogDrained: ((Bool) -> Void)?
 
     init(conn: NWConnection) {
         self.conn = conn
@@ -41,25 +149,47 @@ final class ClientSession: @unchecked Sendable {
         lock.unlock()
     }
 
-    func sendVideoFrame(_ payload: Data, isKeyframe: Bool) {
+    /// True when this viewer's unsent video backlog is at or above `highWaterBytes`.
+    /// Asked before a frame is encoded; a saturated answer arms `onVideoBacklogDrained`.
+    func isVideoSaturated(highWaterBytes: Int) -> Bool {
         lock.lock()
-        if pendingVideoFrames >= maxPendingFrames && !isKeyframe {
-            lock.unlock()
-            return // Drop delta frames under backpressure to maintain ultra-low latency
-        }
-        pendingVideoFrames += 1
-        lock.unlock()
+        defer { lock.unlock() }
+        videoGate.setHighWater(highWaterBytes)
+        return videoGate.checkSaturated()
+    }
 
+    /// Queues one encoded video frame unless this viewer is back-pressured. A dropped delta
+    /// frame puts the session into "awaiting keyframe": later deltas are withheld too (they
+    /// would reference a frame the viewer never got) until a keyframe goes out.
+    /// Returns true when the caller should ask the encoder for a keyframe for this viewer.
+    @discardableResult
+    func sendVideoFrame(_ payload: Data, isKeyframe: Bool, highWaterBytes: Int) -> Bool {
+        lock.lock()
+        videoGate.setHighWater(highWaterBytes)
+        let verdict = videoGate.offer(payload, isKeyframe: isKeyframe)
+        lock.unlock()
+        if verdict.send { enqueueVideo(payload) }
+        return verdict.needsKeyframe
+    }
+
+    private func enqueueVideo(_ payload: Data) {
+        let size = payload.count
         let frame = WebSocketFraming.encodeFrame(opcode: 0x02, payload: payload)
         sendQueue.async { [weak self] in
             guard let self else { return }
             self.conn.send(content: frame, completion: .contentProcessed { [weak self] _ in
-                guard let self else { return }
-                self.lock.lock()
-                self.pendingVideoFrames = max(0, self.pendingVideoFrames - 1)
-                self.lock.unlock()
+                self?.videoSendCompleted(bytes: size)
             })
         }
+    }
+
+    private func videoSendCompleted(bytes: Int) {
+        lock.lock()
+        let drain = videoGate.completed(bytes: bytes)
+        lock.unlock()
+        guard let drain else { return }
+        if let parked = drain.parkedKeyframe { enqueueVideo(parked) }
+        onVideoBacklogDrained?(drain.needsKeyframe)
     }
 
     func sendAudioFrame(_ payload: Data) {
@@ -187,6 +317,84 @@ enum WebSocketFraming {
     }
 }
 
+/// One complete HTTP/1.1 request as read off the socket.
+struct ParsedHTTPRequest {
+    /// Upper-cased request method.
+    let method: String
+    /// Request target exactly as sent (path plus optional query string).
+    let target: String
+    /// Percent-decoded path component of `target`.
+    let path: String
+    let query: [String: String]
+    /// Header fields keyed by lower-cased name; a repeated field keeps its last value.
+    let headers: [String: String]
+    let body: Data
+    /// Bytes of the input this request occupied (head, blank line and body).
+    let bytesConsumed: Int
+}
+
+/// HTTP/1.1 request parser. Pure logic with no I/O so it can be unit-tested.
+enum HTTPRequestParser {
+    /// Largest request body accepted, in bytes.
+    static let maxBodyBytes = 4 * 1024 * 1024
+
+    enum Outcome {
+        /// The head or the declared body has not fully arrived yet; read more and try again.
+        case incomplete
+        /// The head is not valid UTF-8 or has no usable request line.
+        case malformed
+        /// `Content-Length` is negative or larger than `maxBodyBytes`.
+        case invalidContentLength
+        case request(ParsedHTTPRequest)
+    }
+
+    static func parse(_ buf: Data) -> Outcome {
+        let sep = Data("\r\n\r\n".utf8)
+        guard let range = buf.range(of: sep) else { return .incomplete }
+        let headerData = buf[buf.startIndex..<range.lowerBound]
+        guard let headerStr = String(data: headerData, encoding: .utf8) else { return .malformed }
+
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let reqLine = lines.first else { return .malformed }
+        let parts = reqLine.split(separator: " ")
+        guard parts.count >= 2 else { return .malformed }
+        let method = String(parts[0]).uppercased()
+        let rawTarget = String(parts[1])
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+
+        let contentLen = Int(headers["content-length"] ?? "0") ?? 0
+        if contentLen < 0 || contentLen > maxBodyBytes { return .invalidContentLength }
+        let bodyStart = range.upperBound
+        guard buf.endIndex - bodyStart >= contentLen else { return .incomplete }
+        let body = Data(buf[bodyStart..<(bodyStart + contentLen)])
+
+        let urlComps = URLComponents(string: "http://localhost" + rawTarget)
+        let path = urlComps?.path ?? "/"
+        var query: [String: String] = [:]
+        for item in urlComps?.queryItems ?? [] {
+            query[item.name] = item.value ?? ""
+        }
+
+        return .request(ParsedHTTPRequest(
+            method: method,
+            target: rawTarget,
+            path: path,
+            query: query,
+            headers: headers,
+            body: body,
+            bytesConsumed: (bodyStart - buf.startIndex) + contentLen
+        ))
+    }
+}
+
 final class BookCastServer: @unchecked Sendable {
     private let port: UInt16
     private let token: String
@@ -201,6 +409,9 @@ final class BookCastServer: @unchecked Sendable {
     private let clientsLock = NSLock()
     private let startedAt = Date()
     private var sseTimer: DispatchSourceTimer?
+    /// Uptime (ns) of the last keyframe requested to resynchronise a back-pressured viewer.
+    private var lastRecoveryKeyframeNanos: UInt64 = 0
+    private static let recoveryKeyframeIntervalNanos: UInt64 = 500_000_000
     private var agentServer: BookCastAgentServer!
 
     init(
@@ -244,6 +455,9 @@ final class BookCastServer: @unchecked Sendable {
 
         self.capture.onVideoPacket = { [weak self] packet in
             self?.broadcastVideo(packet)
+        }
+        self.capture.shouldEncodeVideoFrame = { [weak self] in
+            self?.shouldEncodeVideoFrame() ?? true
         }
         self.capture.onAudioPacket = { [weak self] packet in
             self?.broadcastAudio(packet)
@@ -304,6 +518,9 @@ final class BookCastServer: @unchecked Sendable {
             if remainingWS == 0 {
                 capture.stop()
                 input.setPrivacyCurtain(false)
+            } else {
+                // The viewer that left may have been the one holding frames back.
+                capture.videoBacklogDrained()
             }
             broadcastStatus()
         } else if sseExisted {
@@ -391,51 +608,25 @@ final class BookCastServer: @unchecked Sendable {
 
     private func tryHandleHTTP(_ session: ClientSession) {
         let buf = session.takeRecvBuffer()
-        let sep = Data("\r\n\r\n".utf8)
-        guard let range = buf.range(of: sep) else {
+        let request: ParsedHTTPRequest
+        switch HTTPRequestParser.parse(buf) {
+        case .incomplete:
             session.putBackRecv(buf)
             return
-        }
-        let headerData = buf[buf.startIndex..<range.lowerBound]
-        let remainder = Data(buf[range.upperBound..<buf.endIndex])
-        guard let headerStr = String(data: headerData, encoding: .utf8) else {
+        case .malformed:
             session.conn.cancel()
             return
-        }
-
-        let lines = headerStr.components(separatedBy: "\r\n")
-        guard let reqLine = lines.first else { session.conn.cancel(); return }
-        let parts = reqLine.split(separator: " ")
-        guard parts.count >= 2 else { session.conn.cancel(); return }
-        let method = String(parts[0]).uppercased()
-        let rawTarget = String(parts[1])
-
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
-            }
-        }
-
-        let contentLen = Int(headers["content-length"] ?? "0") ?? 0
-        if contentLen < 0 || contentLen > 4 * 1024 * 1024 {
+        case .invalidContentLength:
             sendHTTP(session, status: "400 Bad Request", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"invalid_content_length\"}".utf8))
             return
+        case .request(let parsed):
+            request = parsed
         }
-        if remainder.count < contentLen {
-            session.putBackRecv(buf)
-            return
-        }
-        let bodyData = Data(remainder.prefix(contentLen))
-
-        let urlComps = URLComponents(string: "http://localhost" + rawTarget)
-        let path = urlComps?.path ?? "/"
-        var query: [String: String] = [:]
-        for item in urlComps?.queryItems ?? [] {
-            query[item.name] = item.value ?? ""
-        }
+        let method = request.method
+        let headers = request.headers
+        let bodyData = request.body
+        let path = request.path
+        let query = request.query
 
         let remoteHost = remoteHostString(for: session.conn)
         let routeKey = path.hasPrefix("/") ? String(path.dropFirst()) : path
@@ -445,7 +636,9 @@ final class BookCastServer: @unchecked Sendable {
             let auth = agentServer.authorizeAgentRequest(remoteHost: remoteHost, headers: headers)
             if !auth.allowed {
                 let errBody = BookCastAgentServer.encodeJSON(["ok": false, "error": auth.error, "hint": auth.hint], pretty: false)
-                sendHTTP(session, status: Self.httpStatusString(auth.status), contentType: "application/json", body: errBody, extraHeaders: ["Cache-Control": "no-store"])
+                var errHeaders = ["Cache-Control": "no-store"]
+                if auth.status == 401 { errHeaders["WWW-Authenticate"] = "Bearer realm=\"bookcast\"" }
+                sendHTTP(session, status: Self.httpStatusString(auth.status), contentType: "application/json", body: errBody, extraHeaders: errHeaders)
                 return
             }
             guard BookCastConfigStore.shared.isAgentMcpEnabled() else {
@@ -501,6 +694,11 @@ final class BookCastServer: @unchecked Sendable {
             let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
             session.isWebSocket = true
             session.authenticated = true
+            session.onVideoBacklogDrained = { [weak self] needsKeyframe in
+                guard let self else { return }
+                if needsKeyframe { self.requestRecoveryKeyframe() }
+                self.capture.videoBacklogDrained()
+            }
             session.sendRawHTTP(Data(upgrade.utf8), closeAfter: false)
 
             clientsLock.lock()
@@ -518,20 +716,19 @@ final class BookCastServer: @unchecked Sendable {
             }
             sendStatusMessage(to: session)
             broadcastStatus()
-            if remainder.count > contentLen {
-                session.appendRecv(Data(remainder.dropFirst(contentLen)))
+            if buf.count > request.bytesConsumed {
+                session.appendRecv(Data(buf.dropFirst(request.bytesConsumed)))
                 drainWebSocketFrames(session)
             }
             return
         }
 
-        // Public healthz & static PWA assets (no secrets exposed)
+        // Public healthz & static PWA assets (no secrets and no host name exposed without a credential)
         if method == "GET" && path == "/health" {
             let body = try? JSONSerialization.data(withJSONObject: [
                 "ok": true,
                 "service": "BookCast",
                 "version": BookCastConfigStore.version,
-                "hostname": BookCastConfigStore.shared.resolvedHostName(),
             ])
             sendHTTP(session, status: "200 OK", contentType: "application/json", body: body ?? Data("{}".utf8), extraHeaders: ["Cache-Control": "no-store"])
             return
@@ -543,6 +740,10 @@ final class BookCastServer: @unchecked Sendable {
         }
         if method == "GET" && path == "/app.js" {
             serveResource(session, filename: "app.js", contentType: "application/javascript; charset=utf-8")
+            return
+        }
+        if method == "GET" && path == "/stream-core.js" {
+            serveResource(session, filename: "stream-core.js", contentType: "application/javascript; charset=utf-8")
             return
         }
         if method == "GET" && path == "/manifest.webmanifest" {
@@ -680,6 +881,19 @@ final class BookCastServer: @unchecked Sendable {
                let s = String(data: d, encoding: .utf8) {
                 session.sendText(s)
             }
+            // Congestion feedback rides on the ping: how late frames reached this viewer and
+            // how deep its decoder queue is. It drives the encoder's adaptive bitrate.
+            var lagMs: Double?
+            if let lag = msg["lagMs"] as? Double, lag.isFinite {
+                lagMs = max(0, min(60_000, lag))
+            }
+            var decodeQueue: Int?
+            if let depth = msg["decodeQueue"] as? Int {
+                decodeQueue = max(0, min(10_000, depth))
+            }
+            if lagMs != nil || decodeQueue != nil {
+                capture.reportViewerFeedback(lagMs: lagMs, decodeQueue: decodeQueue)
+            }
         case "mouse_move":
             if let nx = msg["nx"] as? Double, let ny = msg["ny"] as? Double {
                 input.moveAbsolute(nx: nx, ny: ny, bounds: bounds)
@@ -745,7 +959,8 @@ final class BookCastServer: @unchecked Sendable {
                 cfg.audioEnabled = a
                 session.wantsAudio = a
             }
-            capture.start(config: cfg)
+            // Applies only what changed: bitrate, fps and audio update the live stream.
+            capture.applyConfig(cfg)
             broadcastStatus()
         case "virtual_display":
             let action = ((msg["action"] as? String) ?? "toggle").lowercased()
@@ -838,6 +1053,7 @@ final class BookCastServer: @unchecked Sendable {
                 "height": cfg.height,
                 "fps": cfg.fps,
                 "bitrateMbps": cfg.bitrateMbps,
+                "liveBitrateMbps": Double(capture.getLiveBitrateBps()) / 1_000_000,
                 "audioEnabled": cfg.audioEnabled,
                 "codec": capture.getActiveCodec(),
                 "sharpText": cfg.sharpText,
@@ -883,7 +1099,46 @@ final class BookCastServer: @unchecked Sendable {
         clientsLock.lock()
         let clients = Array(wsClients.values)
         clientsLock.unlock()
-        for c in clients { c.sendVideoFrame(packet, isKeyframe: isKey) }
+        let highWater = videoHighWaterBytes()
+        var needsKeyframe = false
+        for c in clients {
+            if c.sendVideoFrame(packet, isKeyframe: isKey, highWaterBytes: highWater) { needsKeyframe = true }
+        }
+        if needsKeyframe { requestRecoveryKeyframe() }
+    }
+
+    /// Per-viewer backlog limit: about 100 ms of video at the encoder's current bitrate.
+    private func videoHighWaterBytes() -> Int {
+        max(48_000, capture.getLiveBitrateBps() / 80)
+    }
+
+    /// Asked by the capture engine before each frame is encoded. When every viewer is
+    /// saturated the frame is skipped before encoding, which keeps the encoder's reference
+    /// chain intact (nothing is dropped mid-GOP) and wastes no bits on a full pipe.
+    private func shouldEncodeVideoFrame() -> Bool {
+        clientsLock.lock()
+        let clients = Array(wsClients.values)
+        clientsLock.unlock()
+        guard !clients.isEmpty else { return true }
+        let highWater = videoHighWaterBytes()
+        var anyReady = false
+        for c in clients {
+            // Ask every viewer (no early exit): a saturated answer arms its drain callback.
+            if !c.isVideoSaturated(highWaterBytes: highWater) { anyReady = true }
+        }
+        return anyReady
+    }
+
+    /// Asks the encoder for a keyframe so a viewer that lost delta frames can resynchronise.
+    /// Rate-limited so a persistently slow viewer cannot turn the stream into all keyframes.
+    private func requestRecoveryKeyframe() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        clientsLock.lock()
+        let due = lastRecoveryKeyframeNanos == 0
+            || now &- lastRecoveryKeyframeNanos >= Self.recoveryKeyframeIntervalNanos
+        if due { lastRecoveryKeyframeNanos = now }
+        clientsLock.unlock()
+        if due { capture.requestKeyframe() }
     }
 
     private func broadcastAudio(_ packet: Data) {

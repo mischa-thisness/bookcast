@@ -27,6 +27,122 @@ struct StreamConfig: Codable {
     var sharpText: Bool = false    // Retina 2x full-range sharp text capture
 }
 
+extension StreamConfig {
+    /// Clamps fps and bitrate to the supported range and canonicalises the codec name.
+    func normalized() -> StreamConfig {
+        var c = self
+        c.fps = max(15, min(120, c.fps))
+        c.bitrateMbps = max(1.5, min(50.0, c.bitrateMbps))
+        c.codec = c.codec.lowercased() == "hevc" ? "hevc" : "h264"
+        return c
+    }
+
+    /// Sharp Text needs headroom for full-range 2x text edges, so it never runs below 20 Mbps.
+    var effectiveBitrateMbps: Double {
+        sharpText ? max(bitrateMbps, 20.0) : bitrateMbps
+    }
+}
+
+/// Which parts of the capture pipeline a configuration change touches, so a change can be
+/// applied to the live stream instead of rebuilding it. Pure logic so it can be unit-tested.
+struct StreamConfigChange: Equatable {
+    var display = false
+    var sharpText = false
+    var dimensions = false
+    var codec = false
+    var fps = false
+    var bitrate = false
+    var audio = false
+
+    init(from old: StreamConfig, to new: StreamConfig) {
+        display = old.displayIndex != new.displayIndex
+        sharpText = old.sharpText != new.sharpText
+        dimensions = old.width != new.width || old.height != new.height
+        codec = old.codec != new.codec
+        fps = old.fps != new.fps
+        bitrate = old.bitrateMbps != new.bitrateMbps
+        audio = old.audioEnabled != new.audioEnabled
+    }
+
+    var isEmpty: Bool {
+        !(display || sharpText || dimensions || codec || fps || bitrate || audio)
+    }
+
+    /// A different display needs a new content filter, and Sharp Text changes the capture
+    /// pixel format, size and encoder quality together: both rebuild the stream.
+    var needsFullRestart: Bool { display || sharpText }
+
+    /// Output size and codec are fixed when a compression session is created.
+    var needsNewEncoder: Bool { dimensions || codec }
+
+    /// Size, frame interval and audio capture live in the SCStream configuration.
+    var needsStreamUpdate: Bool { dimensions || fps || audio }
+}
+
+/// Congestion controller for the encoder bitrate (additive increase, multiplicative
+/// decrease). The user-selected bitrate is a ceiling, not a target: congestion reports cut
+/// the live bitrate by 30% (at most once a second), and after a few clean seconds it climbs
+/// back in steps of 10% of the ceiling. Pure logic with an injected clock so it can be
+/// unit-tested.
+struct AdaptiveBitrateController {
+    /// A frame arriving this much later than the viewer's best case counts as congestion.
+    static let lagThresholdMs = 150.0
+    /// So does a viewer whose decoder has this many frames queued.
+    static let decodeQueueThreshold = 6
+    static let decreaseFactor = 0.7
+    static let decreaseHoldSeconds = 1.0
+    static let cleanSecondsBeforeIncrease = 4.0
+    static let increaseIntervalSeconds = 2.0
+    static let minimumBps = 750_000
+
+    private(set) var ceilingBps: Int
+    private(set) var targetBps: Int
+    private var lastCongestion: Double?
+    private var lastDecrease: Double?
+    private var lastIncrease: Double?
+
+    init(ceilingBps: Int) {
+        let ceiling = max(1, ceilingBps)
+        self.ceilingBps = ceiling
+        self.targetBps = ceiling
+    }
+
+    var floorBps: Int { min(ceilingBps, Self.minimumBps) }
+
+    /// The user picked a new bitrate. A stream that was not being held back follows it at
+    /// once; one that was stays at its reduced rate (capped by the new ceiling) and climbs.
+    mutating func setCeiling(_ bps: Int) {
+        let newCeiling = max(1, bps)
+        if targetBps >= ceilingBps {
+            targetBps = newCeiling
+        } else {
+            targetBps = min(targetBps, newCeiling)
+        }
+        ceilingBps = newCeiling
+    }
+
+    /// Returns true when the target bitrate changed.
+    mutating func noteCongestion(now: Double) -> Bool {
+        lastCongestion = now
+        if let last = lastDecrease, now - last < Self.decreaseHoldSeconds { return false }
+        let next = max(floorBps, Int(Double(targetBps) * Self.decreaseFactor))
+        guard next < targetBps else { return false }
+        targetBps = next
+        lastDecrease = now
+        return true
+    }
+
+    /// Returns true when the target bitrate changed.
+    mutating func noteClean(now: Double) -> Bool {
+        guard targetBps < ceilingBps else { return false }
+        if let last = lastCongestion, now - last < Self.cleanSecondsBeforeIncrease { return false }
+        if let last = lastIncrease, now - last < Self.increaseIntervalSeconds { return false }
+        targetBps = min(ceilingBps, targetBps + max(ceilingBps / 10, 100_000))
+        lastIncrease = now
+        return true
+    }
+}
+
 struct CaptureSnapshot {
     let isRunning: Bool
     let activeCodec: String
@@ -36,6 +152,9 @@ struct CaptureSnapshot {
     let encodedHeight: Int
     let frameCount: UInt64
     let config: StreamConfig
+    /// Bitrate the encoder is running at right now (at or below the configured one).
+    let liveBitrateMbps: Double
+    let adaptiveBitrate: Bool
 }
 
 final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
@@ -50,6 +169,22 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var activeDisplayBounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
     private var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private var preferredDisplayID: CGDirectDisplayID?
+    /// What the running stream and encoder were last built or updated from (stateLock).
+    private var appliedConfig: StreamConfig?
+    private var appliedPreferredDisplayID: CGDirectDisplayID?
+    /// Size of the captured display and whether the audio output is attached. Touched only
+    /// by reconfiguration steps, which run one at a time (see `scheduleReconcile`).
+    private var activeDisplayWidth = 0
+    private var activeDisplayHeight = 0
+    private var audioOutputAttached = false
+    /// Congestion controller; nil while stopped or when `adaptive_bitrate` is off
+    /// (capture queue only).
+    private var bitrateController: AdaptiveBitrateController?
+    /// Mirror of the encoder's current bitrate for status output (stateLock).
+    private var liveBitrateBps = 0
+    private var adaptiveBitrateActive = false
+    /// Tail of the serial chain of reconfiguration steps (capture queue only).
+    private var reconfigureTail: Task<Void, Never>?
     private var encodedWidth: Int = 0
     private var encodedHeight: Int = 0
     private var forceNextKeyframe = true
@@ -57,7 +192,20 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var frameCount: UInt64 = 0
     private var startMonotonic = DispatchTime.now().uptimeNanoseconds
 
+    /// A captured frame that was not encoded because every viewer was back-pressured.
+    /// Only the newest one is kept; it is encoded when a viewer drains (capture queue only).
+    private struct HeldFrame {
+        let imageBuffer: CVImageBuffer
+        let pts: CMTime
+        let duration: CMTime
+        let tsMs: UInt32
+    }
+    private var heldFrame: HeldFrame?
+
     var onVideoPacket: ((Data) -> Void)?
+    /// Asked on the capture queue before each frame is encoded. Returning false skips the
+    /// encode, so backpressure never removes a frame the encoder has already referenced.
+    var shouldEncodeVideoFrame: (() -> Bool)?
     var onAudioPacket: ((Data) -> Void)?
     var onStateChanged: (() -> Void)?
 
@@ -107,8 +255,18 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             encodedWidth: encodedWidth,
             encodedHeight: encodedHeight,
             frameCount: frameCount,
-            config: currentConfig
+            config: currentConfig,
+            liveBitrateMbps: liveBitrateBps > 0 ? Double(liveBitrateBps) / 1_000_000 : currentConfig.effectiveBitrateMbps,
+            adaptiveBitrate: adaptiveBitrateActive
         )
+    }
+
+    /// Bitrate (bits per second) the encoder is running at, or the configured one before
+    /// the first start.
+    func getLiveBitrateBps() -> Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return liveBitrateBps > 0 ? liveBitrateBps : Int(currentConfig.effectiveBitrateMbps * 1_000_000)
     }
 
     func getActiveBounds() -> CGRect {
@@ -141,36 +299,103 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
+    /// Tells the engine a viewer has room again. If the newest captured frame was skipped
+    /// under backpressure it is encoded now, so a screen that has since gone static does not
+    /// leave viewers on a stale picture.
+    func videoBacklogDrained() {
+        queue.async { [weak self] in
+            guard let self, let held = self.heldFrame, self.isCaptureRunning() else { return }
+            if let gate = self.shouldEncodeVideoFrame, !gate() { return }
+            self.heldFrame = nil
+            self.encodeVideoFrame(held.imageBuffer, pts: held.pts, duration: held.duration, tsMs: held.tsMs)
+        }
+    }
+
+    /// Feeds one viewer report into the bitrate controller: how late frames arrived compared
+    /// with that viewer's best case, and how many frames its decoder has queued.
+    func reportViewerFeedback(lagMs: Double?, decodeQueue: Int?) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let congested = (lagMs ?? 0) > AdaptiveBitrateController.lagThresholdMs
+                || (decodeQueue ?? 0) >= AdaptiveBitrateController.decodeQueueThreshold
+            self.noteCongestionSignal(congested: congested)
+        }
+    }
+
+    /// Capture queue only. Steps the controller and, when its target moved, sets the new
+    /// bitrate on the live compression session (no stream or encoder restart).
+    private func noteCongestionSignal(congested: Bool) {
+        guard var controller = bitrateController, let sess = compressionSession else { return }
+        let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+        let before = controller.targetBps
+        let changed = congested ? controller.noteCongestion(now: now) : controller.noteClean(now: now)
+        bitrateController = controller
+        guard changed else { return }
+        CaptureEngine.applyBitrate(to: sess, bitrateBps: controller.targetBps)
+        publishLiveBitrate(controller.targetBps, adaptive: true)
+        fputs("[BookCast] Adaptive bitrate: \(before / 1000) -> \(controller.targetBps / 1000) kbps (ceiling \(controller.ceilingBps / 1000))\n", stderr)
+    }
+
+    /// Capture queue only. Returns the bitrate the encoder should run at for a configured
+    /// ceiling: the controller's current target, or the ceiling itself when adaptation is off.
+    private func resolveTargetBitrate(ceilingMbps: Double) -> Int {
+        let ceilingBps = Int(max(1.5, min(50.0, ceilingMbps)) * 1_000_000)
+        guard BookCastConfigStore.shared.isAdaptiveBitrateEnabled() else {
+            bitrateController = nil
+            publishLiveBitrate(ceilingBps, adaptive: false)
+            return ceilingBps
+        }
+        var controller = bitrateController ?? AdaptiveBitrateController(ceilingBps: ceilingBps)
+        controller.setCeiling(ceilingBps)
+        bitrateController = controller
+        publishLiveBitrate(controller.targetBps, adaptive: true)
+        return controller.targetBps
+    }
+
+    private func publishLiveBitrate(_ bps: Int, adaptive: Bool) {
+        stateLock.lock()
+        liveBitrateBps = bps
+        adaptiveBitrateActive = adaptive
+        stateLock.unlock()
+    }
+
+    /// Changes the stream configuration. While capture is running the change is applied to
+    /// the live stream where possible (see `reconcile`); nothing is rebuilt for a no-op.
     func updateConfig(_ mutate: (inout StreamConfig) -> Void, restartIfRunning: Bool = true) -> StreamConfig {
         stateLock.lock()
         mutate(&currentConfig)
-        currentConfig.fps = max(15, min(120, currentConfig.fps))
-        currentConfig.bitrateMbps = max(1.5, min(50.0, currentConfig.bitrateMbps))
-        if currentConfig.codec.lowercased() != "hevc" {
-            currentConfig.codec = "h264"
-        } else {
-            currentConfig.codec = "hevc"
-        }
+        currentConfig = currentConfig.normalized()
         let updated = currentConfig
         let running = isRunning
         stateLock.unlock()
 
         if running && restartIfRunning {
-            queue.async { [weak self] in
-                guard let self else { return }
-                Task { await self.restartStreamAsync() }
-            }
+            scheduleReconcile(forceRestart: false, startIfStopped: false)
         } else {
             onStateChanged?()
         }
         return updated
     }
 
+    /// Replaces the stream configuration (the PWA's "config" message) and applies only what
+    /// changed. Starts capture if it is not running. A display pinned by ID (for example the
+    /// virtual display) stays pinned unless the display index itself was changed.
+    func applyConfig(_ config: StreamConfig) {
+        let cfg = config.normalized()
+        stateLock.lock()
+        if cfg.displayIndex != currentConfig.displayIndex {
+            preferredDisplayID = nil
+        }
+        currentConfig = cfg
+        stateLock.unlock()
+        scheduleReconcile(forceRestart: false, startIfStopped: true)
+    }
+
     func selectDisplay(byID displayID: CGDirectDisplayID?) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.preferredDisplayID = displayID
             self.stateLock.lock()
+            self.preferredDisplayID = displayID
             if let targetID = displayID {
                 let list = self.listDisplays()
                 if let match = list.first(where: { $0.id == targetID }) {
@@ -182,35 +407,20 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             let running = self.isRunning
             self.stateLock.unlock()
             if running {
-                Task { await self.restartStreamAsync() }
+                // The display topology just changed: always rebuild the content filter.
+                self.scheduleReconcile(forceRestart: true, startIfStopped: false)
             } else {
                 self.onStateChanged?()
             }
         }
     }
 
-    func start(config: StreamConfig? = nil) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            if let cfg = config {
-                self.stateLock.lock()
-                self.currentConfig = cfg
-                self.stateLock.unlock()
-                self.preferredDisplayID = nil
-            }
-            Task {
-                await self.restartStreamAsync()
-            }
-        }
+    func start() {
+        scheduleReconcile(forceRestart: true, startIfStopped: true)
     }
 
     func restart() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            Task {
-                await self.restartStreamAsync()
-            }
-        }
+        scheduleReconcile(forceRestart: true, startIfStopped: true)
     }
 
     func stop() {
@@ -220,7 +430,13 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.isRunning = false
             self.encodedWidth = 0
             self.encodedHeight = 0
+            self.appliedConfig = nil
+            self.appliedPreferredDisplayID = nil
+            self.liveBitrateBps = 0
             self.stateLock.unlock()
+            self.heldFrame = nil
+            // The next session starts from the configured bitrate again.
+            self.bitrateController = nil
 
             let st = self.stream
             self.stream = nil
@@ -261,27 +477,226 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         return (canCreate(kCMVideoCodecType_H264), canCreate(kCMVideoCodecType_HEVC))
     }
 
+    /// Queues one reconfiguration step. Steps run strictly one after another, so a burst of
+    /// setting changes cannot interleave two stream rebuilds or compare against stale state.
+    private func scheduleReconcile(forceRestart: Bool, startIfStopped: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let previous = self.reconfigureTail
+            self.reconfigureTail = Task { [weak self] in
+                _ = await previous?.value
+                await self?.reconcile(forceRestart: forceRestart, startIfStopped: startIfStopped)
+            }
+        }
+    }
+
+    /// Brings the running pipeline in line with `currentConfig` using the cheapest step:
+    /// nothing when nothing changed, live property updates for bitrate / fps / audio, a new
+    /// compression session for size or codec, and a full stream rebuild only for a display
+    /// or Sharp Text change (or when a live step fails).
+    private func reconcile(forceRestart: Bool, startIfStopped: Bool) async {
+        if forceRestart {
+            let running = stateLock.withLock { self.isRunning }
+            if running || startIfStopped {
+                await restartStreamAsync()
+            }
+            return
+        }
+        let state = stateLock.withLock {
+            (desired: self.currentConfig, preferred: self.preferredDisplayID, applied: self.appliedConfig,
+             appliedPreferred: self.appliedPreferredDisplayID, running: self.isRunning)
+        }
+        let desired = state.desired
+        let running = state.running
+
+        guard running, let applied = state.applied, let liveStream = self.stream else {
+            if running || startIfStopped {
+                await restartStreamAsync()
+            }
+            return
+        }
+
+        let change = StreamConfigChange(from: applied, to: desired)
+        if state.preferred != state.appliedPreferred || change.needsFullRestart {
+            await restartStreamAsync()
+            return
+        }
+        if change.isEmpty {
+            onStateChanged?()
+            return
+        }
+        do {
+            try await applyLiveChange(change, config: desired, stream: liveStream)
+        } catch {
+            fputs("[BookCast] Live reconfiguration failed (\(error)); rebuilding the stream\n", stderr)
+            await restartStreamAsync()
+        }
+    }
+
+    /// Runs `body` on the capture queue, where frames are encoded, and waits for it.
+    private func onCaptureQueue(_ body: @escaping () -> Void) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                body()
+                continuation.resume()
+            }
+        }
+    }
+
+    private func applyLiveChange(_ change: StreamConfigChange, config cfg: StreamConfig, stream liveStream: SCStream) async throws {
+        let plan = makeStreamPlan(for: cfg, displayWidth: activeDisplayWidth, displayHeight: activeDisplayHeight)
+
+        if change.needsNewEncoder {
+            let encoder = try makeEncoder(
+                width: Int32(plan.width),
+                height: Int32(plan.height),
+                fps: plan.fps,
+                bitrateMbps: plan.bitrateMbps,
+                requestedCodec: cfg.codec,
+                sharpText: cfg.sharpText
+            )
+            // Swap between two frames so no frame is encoded by a half-installed session.
+            await onCaptureQueue { [weak self] in
+                guard let self else { return }
+                if let old = self.compressionSession {
+                    VTCompressionSessionInvalidate(old)
+                }
+                self.compressionSession = encoder.session
+                CaptureEngine.applyBitrate(to: encoder.session, bitrateBps: self.resolveTargetBitrate(ceilingMbps: plan.bitrateMbps))
+                self.forceNextKeyframe = true
+                self.heldFrame = nil
+                self.stateLock.lock()
+                self.activeCodec = encoder.codec
+                self.encodedWidth = plan.width
+                self.encodedHeight = plan.height
+                self.stateLock.unlock()
+            }
+        } else if change.fps || change.bitrate {
+            await onCaptureQueue { [weak self] in
+                guard let self, let sess = self.compressionSession else { return }
+                if change.fps { CaptureEngine.applyFrameRate(to: sess, fps: plan.fps) }
+                if change.bitrate {
+                    // The configured bitrate is the controller's ceiling, not its target.
+                    CaptureEngine.applyBitrate(to: sess, bitrateBps: self.resolveTargetBitrate(ceilingMbps: plan.bitrateMbps))
+                }
+            }
+        }
+
+        if change.needsStreamUpdate {
+            if cfg.audioEnabled && !audioOutputAttached {
+                try liveStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+                audioOutputAttached = true
+            }
+            try await liveStream.updateConfiguration(plan.configuration)
+            if !cfg.audioEnabled && audioOutputAttached {
+                try liveStream.removeStreamOutput(self, type: .audio)
+                audioOutputAttached = false
+            }
+        }
+
+        let resolvedCodec: String = stateLock.withLock {
+            self.appliedConfig = cfg
+            return self.activeCodec
+        }
+        fputs("[BookCast] Capture updated live: \(plan.width)x\(plan.height)@\(plan.fps)fps codec=\(resolvedCodec) \(plan.bitrateMbps)Mbps audio=\(cfg.audioEnabled)\n", stderr)
+        onStateChanged?()
+    }
+
+    /// Output size, frame rate, bitrate and SCStream configuration derived from a config
+    /// and the size of the display being captured.
+    private struct StreamPlan {
+        let configuration: SCStreamConfiguration
+        let width: Int
+        let height: Int
+        let fps: Int
+        let bitrateMbps: Double
+    }
+
+    private func makeStreamPlan(for cfg: StreamConfig, displayWidth: Int, displayHeight: Int) -> StreamPlan {
+        // Preserve target display aspect ratio (even dimensions required for H.264/HEVC)
+        let aspect = Double(max(1, displayWidth)) / max(1.0, Double(displayHeight))
+        let reqW: Int
+        let reqH: Int
+        if cfg.sharpText || cfg.width == 0 {
+            // Native 2x Retina pixel capture capped cleanly to 3K mobile OLED envelope
+            reqW = min(3072, max(1920, displayWidth * 2))
+            reqH = min(1920, max(1080, displayHeight * 2))
+        } else {
+            reqW = cfg.width
+            reqH = cfg.height
+        }
+
+        var outW = max(640, min(3840, reqW))
+        var outH = Int((Double(outW) / aspect).rounded())
+        if outH > reqH && reqH >= 480 {
+            outH = reqH
+            outW = Int((Double(outH) * aspect).rounded())
+        }
+        outW = (outW / 2) * 2
+        outH = (outH / 2) * 2
+
+        let clampedFps = max(15, min(120, cfg.fps))
+
+        let scCfg = SCStreamConfiguration()
+        scCfg.width = outW
+        scCfg.height = outH
+        scCfg.scalesToFit = true
+        scCfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
+        scCfg.queueDepth = clampedFps >= 90 ? 4 : 3
+        scCfg.showsCursor = true
+        // Full-range NV12 when Sharp Text is enabled for crisp dark-mode terminal/IDE subpixel edges
+        scCfg.pixelFormat = cfg.sharpText
+            ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        scCfg.capturesAudio = cfg.audioEnabled
+        if cfg.audioEnabled {
+            scCfg.sampleRate = 48000
+            scCfg.channelCount = 2
+            scCfg.excludesCurrentProcessAudio = true
+        }
+
+        return StreamPlan(
+            configuration: scCfg,
+            width: outW,
+            height: outH,
+            fps: clampedFps,
+            bitrateMbps: cfg.effectiveBitrateMbps
+        )
+    }
+
     private func restartStreamAsync() async {
         if let old = self.stream {
             try? await old.stopCapture()
             self.stream = nil
         }
-        if let sess = self.compressionSession {
-            VTCompressionSessionInvalidate(sess)
-            self.compressionSession = nil
+        await onCaptureQueue { [weak self] in
+            guard let self else { return }
+            self.heldFrame = nil
+            if let sess = self.compressionSession {
+                VTCompressionSessionInvalidate(sess)
+                self.compressionSession = nil
+            }
         }
+        audioOutputAttached = false
 
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard !content.displays.isEmpty else {
                 fputs("[BookCast] No shareable displays available.\n", stderr)
+                self.stateLock.withLock {
+                    self.isRunning = false
+                    self.appliedConfig = nil
+                    self.appliedPreferredDisplayID = nil
+                }
+                self.onStateChanged?()
                 return
             }
 
-            var cfg = self.stateLock.withLock { self.currentConfig }
+            let (loadedConfig, preferred) = self.stateLock.withLock { (self.currentConfig, self.preferredDisplayID) }
+            var cfg = loadedConfig
 
             let scDisplay: SCDisplay
-            if let pref = self.preferredDisplayID,
+            if let pref = preferred,
                let matchIdx = content.displays.firstIndex(where: { $0.displayID == pref }) {
                 scDisplay = content.displays[matchIdx]
                 cfg.displayIndex = matchIdx
@@ -292,30 +707,10 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             }
 
             let bounds = CGDisplayBounds(scDisplay.displayID)
-
-            // Preserve target display aspect ratio (even dimensions required for H.264/HEVC)
-            let aspect = Double(scDisplay.width) / max(1.0, Double(scDisplay.height))
-            let reqW: Int
-            let reqH: Int
-            if cfg.sharpText || cfg.width == 0 {
-                // Native 2x Retina pixel capture capped cleanly to 3K mobile OLED envelope
-                reqW = min(3072, max(1920, scDisplay.width * 2))
-                reqH = min(1920, max(1080, scDisplay.height * 2))
-            } else {
-                reqW = cfg.width
-                reqH = cfg.height
-            }
-
-            var outW = max(640, min(3840, reqW))
-            var outH = Int((Double(outW) / aspect).rounded())
-            if outH > reqH && reqH >= 480 {
-                outH = reqH
-                outW = Int((Double(outH) * aspect).rounded())
-            }
-            outW = (outW / 2) * 2
-            outH = (outH / 2) * 2
-
-            let clampedFps = max(15, min(120, cfg.fps))
+            let plan = self.makeStreamPlan(for: cfg, displayWidth: scDisplay.width, displayHeight: scDisplay.height)
+            let outW = plan.width
+            let outH = plan.height
+            let clampedFps = plan.fps
             cfg.fps = clampedFps
 
             // Exclude our own Privacy Curtain windows if any (also marked sharingType = .none)
@@ -323,29 +718,9 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             let excluded = content.windows.filter { $0.owningApplication?.processID == ownPID }
             let filter = SCContentFilter(display: scDisplay, excludingWindows: excluded)
 
-            let scCfg = SCStreamConfiguration()
-            scCfg.width = outW
-            scCfg.height = outH
-            scCfg.scalesToFit = true
-            scCfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
-            scCfg.queueDepth = clampedFps >= 90 ? 4 : 3
-            scCfg.showsCursor = true
-            // Full-range NV12 when Sharp Text is enabled for crisp dark-mode terminal/IDE subpixel edges
-            scCfg.pixelFormat = cfg.sharpText
-                ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            scCfg.capturesAudio = cfg.audioEnabled
-            if cfg.audioEnabled {
-                scCfg.sampleRate = 48000
-                scCfg.channelCount = 2
-                scCfg.excludesCurrentProcessAudio = true
-            }
+            let effectiveBitrate = plan.bitrateMbps
 
-            let effectiveBitrate = cfg.sharpText
-                ? max(cfg.bitrateMbps, 20.0)
-                : cfg.bitrateMbps
-
-            try self.setupEncoder(
+            let encoder = try self.makeEncoder(
                 width: Int32(outW),
                 height: Int32(outH),
                 fps: clampedFps,
@@ -353,17 +728,32 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 requestedCodec: cfg.codec,
                 sharpText: cfg.sharpText
             )
+            await onCaptureQueue { [weak self] in
+                guard let self else { return }
+                self.compressionSession = encoder.session
+                // Keep a bitrate the controller already backed off to across a rebuild.
+                CaptureEngine.applyBitrate(to: encoder.session, bitrateBps: self.resolveTargetBitrate(ceilingMbps: effectiveBitrate))
+                self.forceNextKeyframe = true
+                self.stateLock.lock()
+                self.activeCodec = encoder.codec
+                self.stateLock.unlock()
+            }
 
-            let newStream = SCStream(filter: filter, configuration: scCfg, delegate: self)
+            let newStream = SCStream(filter: filter, configuration: plan.configuration, delegate: self)
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
             if cfg.audioEnabled {
                 try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.audioQueue)
             }
             try await newStream.startCapture()
             self.stream = newStream
+            self.audioOutputAttached = cfg.audioEnabled
+            self.activeDisplayWidth = scDisplay.width
+            self.activeDisplayHeight = scDisplay.height
 
             let resolvedCodec: String = self.stateLock.withLock {
                 self.currentConfig = cfg
+                self.appliedConfig = cfg
+                self.appliedPreferredDisplayID = preferred
                 self.activeDisplayID = scDisplay.displayID
                 self.activeDisplayBounds = bounds
                 self.encodedWidth = outW
@@ -372,20 +762,23 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 return self.activeCodec
             }
 
-            self.forceNextKeyframe = true
             self.startMonotonic = DispatchTime.now().uptimeNanoseconds
             fputs("[BookCast] Capture started: display=\(cfg.displayIndex) id=\(scDisplay.displayID) (\(scDisplay.width)x\(scDisplay.height)) -> \(outW)x\(outH)@\(clampedFps)fps codec=\(resolvedCodec) \(effectiveBitrate)Mbps sharp=\(cfg.sharpText) audio=\(cfg.audioEnabled)\n", stderr)
             self.onStateChanged?()
         } catch {
             self.stateLock.withLock {
                 self.isRunning = false
+                self.appliedConfig = nil
+                self.appliedPreferredDisplayID = nil
             }
             fputs("[BookCast] Failed to start capture: \(error)\n", stderr)
             self.onStateChanged?()
         }
     }
 
-    private func setupEncoder(width: Int32, height: Int32, fps: Int, bitrateMbps: Double, requestedCodec: String, sharpText: Bool) throws {
+    /// Creates and configures a compression session (HEVC falls back to H.264). The caller
+    /// installs it on the capture queue.
+    private func makeEncoder(width: Int32, height: Int32, fps: Int, bitrateMbps: Double, requestedCodec: String, sharpText: Bool) throws -> (session: VTCompressionSession, codec: String) {
         let wantHEVC = (requestedCodec.lowercased() == "hevc")
         let encoderSpec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
@@ -427,11 +820,6 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             throw NSError(domain: "BookCast.VT", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionCreate failed (\(status))"])
         }
 
-        stateLock.lock()
-        self.activeCodec = resolvedCodec
-        stateLock.unlock()
-
-        let bitrateBps = Int(max(1.5, min(50.0, bitrateMbps)) * 1_000_000)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         if resolvedCodec == "hevc" {
@@ -439,17 +827,29 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         } else {
             VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         }
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2.0))
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
+        CaptureEngine.applyFrameRate(to: sess, fps: fps)
         if sharpText {
             VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: 0.85))
         }
-        let byteLimit = max(300_000, (bitrateBps / 8) * 3 / 2)
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: byteLimit), NSNumber(value: 1.0)] as CFArray)
+        CaptureEngine.applyBitrate(to: sess, bitrateBps: Int(max(1.5, min(50.0, bitrateMbps)) * 1_000_000))
         VTCompressionSessionPrepareToEncodeFrames(sess)
-        self.compressionSession = sess
+        return (sess, resolvedCodec)
+    }
+
+    /// Frame-rate dependent encoder properties; safe to set on a session that is encoding.
+    private static func applyFrameRate(to sess: VTCompressionSession, fps: Int) {
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2.0))
+    }
+
+    /// Average bitrate and the matching one-second hard cap; safe to set on a session that
+    /// is encoding, so a bitrate change needs no stream or encoder restart.
+    private static func applyBitrate(to sess: VTCompressionSession, bitrateBps requestedBps: Int) {
+        let bitrateBps = max(250_000, min(50_000_000, requestedBps))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
+        let byteLimit = max(48_000, (bitrateBps / 8) * 3 / 2)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: byteLimit), NSNumber(value: 1.0)] as CFArray)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -470,11 +870,29 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     private func handleVideoSample(_ sampleBuffer: CMSampleBuffer) {
-        guard let sess = compressionSession,
+        guard compressionSession != nil,
               let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let dur = CMSampleBufferGetDuration(sampleBuffer)
+        let tsMs = UInt32(truncatingIfNeeded: (DispatchTime.now().uptimeNanoseconds &- startMonotonic) / 1_000_000)
+
+        // Drop before encoding, not after: when every viewer is saturated the frame is held
+        // back un-encoded (a pending keyframe request stays pending) and replaced by the
+        // next capture, so the encoder never references a frame the viewers did not get.
+        if let gate = shouldEncodeVideoFrame, !gate() {
+            heldFrame = HeldFrame(imageBuffer: imageBuffer, pts: pts, duration: dur, tsMs: tsMs)
+            // Every viewer's socket is full: the link is slower than the encoder.
+            noteCongestionSignal(congested: true)
+            return
+        }
+        heldFrame = nil
+        encodeVideoFrame(imageBuffer, pts: pts, duration: dur, tsMs: tsMs)
+    }
+
+    /// Encodes one frame on the capture queue.
+    private func encodeVideoFrame(_ imageBuffer: CVImageBuffer, pts: CMTime, duration dur: CMTime, tsMs: UInt32) {
+        guard let sess = compressionSession else { return }
         var frameProps: CFDictionary?
         if forceNextKeyframe {
             forceNextKeyframe = false
@@ -483,7 +901,6 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
         let width = UInt16(CVPixelBufferGetWidth(imageBuffer))
         let height = UInt16(CVPixelBufferGetHeight(imageBuffer))
-        let tsMs = UInt32((DispatchTime.now().uptimeNanoseconds &- startMonotonic) / 1_000_000)
         let isHEVC = (getActiveCodec() == "hevc")
 
         VTCompressionSessionEncodeFrame(
@@ -508,14 +925,26 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             isKeyframe = !notSync
         }
 
+        // Report the size the encoder actually produced. Right after a live encoder swap
+        // (size change) a frame captured at the old size can be encoded by the new session.
+        var outWidth = width
+        var outHeight = height
+        if let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            let dims = CMVideoFormatDescriptionGetDimensions(fmt)
+            if dims.width > 0, dims.height > 0, dims.width <= Int32(UInt16.max), dims.height <= Int32(UInt16.max) {
+                outWidth = UInt16(dims.width)
+                outHeight = UInt16(dims.height)
+            }
+        }
+
         var packet = Data()
         packet.reserveCapacity(32768)
         // Binary header: [0x01=H264 | 0x03=HEVC][isKey:u8][tsMs:u32BE][width:u16BE][height:u16BE]
         packet.append(isHEVC ? 0x03 : 0x01)
         packet.append(isKeyframe ? 1 : 0)
         var tsBE = tsMs.bigEndian
-        var wBE = width.bigEndian
-        var hBE = height.bigEndian
+        var wBE = outWidth.bigEndian
+        var hBE = outHeight.bigEndian
         withUnsafeBytes(of: &tsBE) { packet.append(contentsOf: $0) }
         withUnsafeBytes(of: &wBE) { packet.append(contentsOf: $0) }
         withUnsafeBytes(of: &hBE) { packet.append(contentsOf: $0) }

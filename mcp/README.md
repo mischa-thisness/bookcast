@@ -21,11 +21,14 @@ Works directly with **Antigravity, Cursor, Claude Code, Codex, Windsurf, and Ope
 {
   "mcpServers": {
     "bookcast": {
-      "url": "http://127.0.0.1:18790/mcp"
+      "url": "http://127.0.0.1:18790/mcp",
+      "headers": { "Authorization": "Bearer <contents of ~/.config/bookcast/token>" }
     }
   }
 }
 ```
+
+> **Authentication is always required.** Every `/mcp`, `/api/v1/*`, `/openapi.json`, and `/.well-known/agent.json` request must send `Authorization: Bearer <token>`, including requests made on the Mac itself. Requests without it get `401` (`bearer_token_required`). The token is `agent_remote_token` / `BOOKCAST_AGENT_TOKEN` if you set one, otherwise the contents of `~/.config/bookcast/token` (or `BOOKCAST_TOKEN`).
 
 **VS Code (`.vscode/mcp.json`):**
 ```json
@@ -33,7 +36,8 @@ Works directly with **Antigravity, Cursor, Claude Code, Codex, Windsurf, and Ope
   "servers": {
     "bookcast": {
       "type": "http",
-      "url": "http://127.0.0.1:18790/mcp"
+      "url": "http://127.0.0.1:18790/mcp",
+      "headers": { "Authorization": "Bearer <contents of ~/.config/bookcast/token>" }
     }
   }
 }
@@ -53,10 +57,13 @@ Cross-platform Python 3.9+ stdlib (zero pip installs):
 }
 ```
 
-**Config generators:**
+When it talks to the local app, the stdio server reads `~/.config/bookcast/token` (or `agent_remote_token`) itself and attaches the Bearer header, so this snippet needs no token. The on-disk token is never sent to a host named by `BOOKCAST_URL`; set `BOOKCAST_AGENT_TOKEN` for that.
+
+**Config generators** (the token is printed as a placeholder unless you add `--show-token`):
 ```bash
 # Native binary (macOS)
 /Applications/BookCast.app/Contents/MacOS/BookCast --mcp-config http
+/Applications/BookCast.app/Contents/MacOS/BookCast --mcp-config http --show-token
 
 # Cross-platform Python server
 python3 mcp/bookcast_mcp.py --print-config http
@@ -65,7 +72,7 @@ python3 mcp/bookcast_mcp.py --print-config vscode
 ```
 
 **Remote Tailscale / LAN Agent Connection:**
-1. Set `"agent_remote_token"` to a strong random secret in `~/.config/bookcast/config.json` (or export `BOOKCAST_AGENT_TOKEN`).
+1. Optionally set `"agent_remote_token"` to a strong random secret in `~/.config/bookcast/config.json` (or export `BOOKCAST_AGENT_TOKEN`) so agents use a credential separate from the PWA token. Once set, it is the only Bearer token the agent routes accept.
 2. Point your stdio proxy at the remote host:
    ```bash
    BOOKCAST_URL="https://studio-mac.tailnet.ts.net:8444" \
@@ -84,12 +91,12 @@ python3 mcp/bookcast_mcp.py --print-config vscode
 | `bookcast_status` | Yes | No | Unified live snapshot: port, WS/SSE clients, capture state, encoder, displays, virtual display, Privacy Curtain, keep-awake, TCC permissions, safety flags |
 | `bookcast_stream` | No | No | `start`, `stop`, `restart`, `set_encoder`, `request_keyframe`, `status` — codec (`h264`/`hevc`), fps (`15`–`120`), bitrate Mbps, resolution, `sharp_text_2x`, `audio_enabled`, `display_index` |
 | `bookcast_virtual_display` | No | No | `enable` (`phone`/`pixel` 20:9 HiDPI `2992x1344@120Hz` or `16:9` `3840x2160@120Hz`), `disable`, `toggle`, `status` via `CGVirtualDisplay` |
-| `bookcast_display_preset` | No | No | `apply`, `list`, or `save` physical display layout presets (`phone`, `desk`, or custom `displayplacer` specs) |
+| `bookcast_display_preset` | No | **Yes** | `apply` a saved preset by name (changes display resolution and arrangement), `list`, or `save` physical display layout presets (`phone`, `desk`, or custom validated `displayplacer` display specs; `apply` takes no inline `args`) |
 | `bookcast_privacy_curtain` | No | No | `enable`, `disable`, `toggle`, `status` on native borderless black `NSWindow` (`sharingType = .none`) Privacy Curtain |
 | `bookcast_awake` | No | No | `wake` (`caffeinate -u -t 5`), `keep_awake_on`, `keep_awake_off` (`caffeinate -d -i`), `status` |
 | `bookcast_clipboard` | No | No | `get` or `set` macOS `NSPasteboard` clipboard text |
-| `bookcast_input` | No | **Yes (Opt-In)** | Inject `move`, `click`, `mouse_down`, `mouse_up`, `scroll`, `key`, `combo`, `text` via `CGEvent` — **strictly gated by `agent_allow_input: true` (default `false`) AND `confirm: true`** |
-| `bookcast_config` | No | No | `get` (tokens redacted) or `set` host display name, default codec/fps/bitrate, displayplacer path, and safety guardrails in `~/.config/bookcast/config.json` |
+| `bookcast_input` | No | **Yes (Opt-In)** | Inject `move`, `click`, `mouse_down`, `mouse_up`, `scroll`, `key`, `combo`, `text` via `CGEvent` — **disabled unless the owner sets `agent_allow_input: true` on the Mac (default `false`; read-only through the API)**; `confirm: true` is a per-call acknowledgement |
+| `bookcast_config` | No | No | `get` (tokens redacted) or `set` host display name and default codec/fps/bitrate in `~/.config/bookcast/config.json`. Read-only keys (`agent_allow_input`, `agent_mcp_enabled`, `agent_remote_token`, `displayplacer_path`) are rejected with `read_only_config_key` (HTTP `403`) |
 | `bookcast_diagnostics` | Yes | No | Verify Screen Recording & Accessibility TCC trust, VideoToolbox H.264/HEVC hardware support, `CGVirtualDisplay`, `displayplacer`, and `tailscale serve` |
 
 ### 4 Live Resources (`resources/read`)
@@ -115,35 +122,39 @@ All capabilities are also exposed over standard JSON HTTP on `http://127.0.0.1:1
 - **POST:** `/api/v1/tool/<tool_name>`, `/api/v1/stream`, `/api/v1/virtual-display`, `/api/v1/display-preset`, `/api/v1/privacy-curtain`, `/api/v1/awake`, `/api/v1/clipboard`, `/api/v1/input`, `/api/v1/config`
 
 ```bash
+AUTH="Authorization: Bearer $(cat ~/.config/bookcast/token)"
+
 # Unified status snapshot
-curl -s http://127.0.0.1:18790/api/v1/status
+curl -s -H "$AUTH" http://127.0.0.1:18790/api/v1/status
 
 # Enable 20:9 120Hz HiDPI virtual display + Privacy Curtain
 curl -s -X POST http://127.0.0.1:18790/api/v1/virtual-display \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"action":"enable","profile":"phone"}'
 
 curl -s -X POST http://127.0.0.1:18790/api/v1/privacy-curtain \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"action":"enable"}'
 
 # Stream real-time state updates via SSE
-curl -N http://127.0.0.1:18790/api/v1/events
+curl -N -H "$AUTH" http://127.0.0.1:18790/api/v1/events
 ```
 
 ---
 
 ## Safety & Security Guardrails
 
-- **Loopback-Only Default:** Binds strictly to `127.0.0.1:18790`. Requests carrying reverse-proxy forwarding headers (`X-Forwarded-For`, `Tailscale-User-Login`, `Forwarded`, `X-Real-IP`) require constant-time `Authorization: Bearer <token>`.
+- **Loopback-Only Listener, Bearer Always:** Binds strictly to `127.0.0.1:18790`. Every agent request requires a constant-time-checked `Authorization: Bearer <token>`, whether it arrives directly over loopback or through a reverse proxy; missing or wrong tokens get `401` (`bearer_token_required` / `invalid_bearer_token`). Only `GET /health` is public and it omits the host name. `python3 mcp/bookcast_mcp.py --http` enforces the same rule and creates `~/.config/bookcast/token` on first start if no credential exists.
 - **Browser CSRF / DNS-Rebinding Defense:** Any request carrying a browser `Origin:` header is immediately rejected with `403 Forbidden` (`browser_origin_forbidden`), and all responses carry `Cache-Control: no-store`.
-- **Master Kill Switch (`agent_mcp_enabled`):** Set `"agent_mcp_enabled": false` in `~/.config/bookcast/config.json` (or `BOOKCAST_AGENT_MCP_ENABLED=false`) to immediately disable `/mcp` and `/api/v1/*` (`503`).
-- **Opt-In Synthetic Input (`agent_allow_input`):** Disabled by default (`false`). `bookcast_input` requires BOTH `"agent_allow_input": true` in config AND `"confirm": true` on every call, plus macOS Accessibility permission.
+- **Master Kill Switch (`agent_mcp_enabled`):** Set `"agent_mcp_enabled": false` in `~/.config/bookcast/config.json` (or `BOOKCAST_AGENT_MCP_ENABLED=false`) to immediately disable `/mcp` and `/api/v1/*` (`503`). The switch cannot be changed through the API in either direction.
+- **Opt-In Synthetic Input (`agent_allow_input`):** Disabled by default (`false`). Only the Mac's owner can enable it, by editing `~/.config/bookcast/config.json` (or `BOOKCAST_AGENT_ALLOW_INPUT=true`); `bookcast_config(action="set")` and `POST /api/v1/config` reject the key. `bookcast_input` also needs macOS Accessibility permission and `"confirm": true` on every call. `confirm` is sent by the caller itself, so it guards against accidental calls only and is not a security control.
+- **Read-Only Guardrail Settings:** `agent_allow_input`, `agent_mcp_enabled`, and `agent_remote_token` cannot be written through MCP or REST (`read_only_config_key`), so an API caller cannot loosen the controls that restrain it.
+- **Fixed Helper Binary & Validated Preset Arguments:** `displayplacer` is launched only from `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`, or `/usr/bin`; `displayplacer_path` / `DISPLAYPLACER_BIN` can only select one of those and cannot be set through the API. `bookcast_display_preset` accepts only `displayplacer` display specs (`id:` first, then `res`/`hz`/`color_depth`/`enabled`/`scaling`/`origin`/`degree`/`mode`/`quiet` tokens) on `save`, re-validates stored presets before running them, and rejects inline `args` on `apply` (`inline_args_not_supported`).
 - **Secret Redaction:** `bookcast://config`, `GET /api/v1/config`, and `bookcast_config(action="get")` automatically redact any `*token*`, `*secret*`, `*password*`, or `*api_key*` field.
 
 ## Self-Test
 
-Verify the full MCP JSON-RPC 2.0 handshake, all 10 tools, 4 resources, 3 prompts, secret redaction, CSRF 403 rejection, Bearer auth, kill switch, and SSE stream in an isolated temporary config directory (zero mutation to your real config):
+Verify the full MCP JSON-RPC 2.0 handshake, all 10 tools, 4 resources, 3 prompts, secret redaction, CSRF 403 rejection, mandatory Bearer auth on loopback, read-only config keys, display preset argument validation, kill switch, and SSE stream in an isolated temporary config directory (zero mutation to your real config):
 
 ```bash
 python3 mcp/bookcast_mcp.py --self-test

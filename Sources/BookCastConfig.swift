@@ -10,8 +10,18 @@ final class BookCastConfigStore: @unchecked Sendable {
     private let lock = NSLock()
     private var cached: [String: Any] = [:]
     private var loaded = false
+    private let configURLOverride: URL?
+
+    /// `configURL` pins the store to one file and bypasses `BOOKCAST_CONFIG` (used by tests).
+    /// The shared instance passes nil and resolves the path from the environment.
+    init(configURL: URL? = nil) {
+        self.configURLOverride = configURL
+    }
 
     var configURL: URL {
+        if let configURLOverride {
+            return configURLOverride
+        }
         if let env = ProcessInfo.processInfo.environment["BOOKCAST_CONFIG"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
             return URL(fileURLWithPath: (env as NSString).expandingTildeInPath)
         }
@@ -45,6 +55,7 @@ final class BookCastConfigStore: @unchecked Sendable {
             "default_bitrate_mbps": 10.0,
             "default_sharp_text": false,
             "default_audio_enabled": false,
+            "adaptive_bitrate": true,
             "default_virtual_display_profile": "phone",
             "displayplacer_path": "",
             "display_presets": [
@@ -132,13 +143,23 @@ final class BookCastConfigStore: @unchecked Sendable {
                 } else {
                     out[k] = ""
                 }
-            } else if let nested = v as? [String: Any] {
-                out[k] = redactSecrets(nested)
             } else {
-                out[k] = v
+                out[k] = redactNested(v)
             }
         }
         return out
+    }
+
+    /// Redacts dictionaries nested at any depth, including inside arrays (same as the Python
+    /// server's `redact_secrets`).
+    private static func redactNested(_ value: Any) -> Any {
+        if let dict = value as? [String: Any] {
+            return redactSecrets(dict)
+        }
+        if let array = value as? [Any] {
+            return array.map { redactNested($0) }
+        }
+        return value
     }
 
     // MARK: - Typed Accessors
@@ -188,6 +209,16 @@ final class BookCastConfigStore: @unchecked Sendable {
         return (cfg["agent_allow_input"] as? Bool) ?? false
     }
 
+    /// Whether the encoder bitrate follows viewer congestion feedback (default on). When off
+    /// the encoder stays at the configured bitrate.
+    func isAdaptiveBitrateEnabled() -> Bool {
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_ADAPTIVE_BITRATE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !env.isEmpty {
+            return env == "1" || env == "true" || env == "yes" || env == "on"
+        }
+        let cfg = loadRaw(forceReload: true)
+        return (cfg["adaptive_bitrate"] as? Bool) ?? true
+    }
+
     func agentRemoteToken() -> String {
         if let env = ProcessInfo.processInfo.environment["BOOKCAST_AGENT_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
             return env
@@ -196,28 +227,53 @@ final class BookCastConfigStore: @unchecked Sendable {
         return (cfg["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    func displayplacerPath() -> String {
+    /// Fixed allow-list of locations the `displayplacer` helper may be launched from
+    /// (Homebrew arm64 / Intel, MacPorts, system). BookCast never executes a free-form path:
+    /// `DISPLAYPLACER_BIN` and the `displayplacer_path` config key can only pick one of these
+    /// entries, and neither is writable through the agent API.
+    static let displayplacerAllowedPaths: [String] = [
+        "/opt/homebrew/bin/displayplacer",
+        "/usr/local/bin/displayplacer",
+        "/opt/local/bin/displayplacer",
+        "/usr/bin/displayplacer",
+    ]
+
+    /// Resolves the displayplacer binary. `ignoredCustomPath` is true when `DISPLAYPLACER_BIN`
+    /// or `displayplacer_path` names a location outside the allow-list (it is then not used).
+    func resolveDisplayplacer() -> (path: String, ignoredCustomPath: Bool) {
+        let fm = FileManager.default
+        var requested: [String] = []
         if let env = ProcessInfo.processInfo.environment["DISPLAYPLACER_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !env.isEmpty, FileManager.default.isExecutableFile(atPath: env) {
-            return env
+           !env.isEmpty {
+            requested.append(env)
         }
         let cfg = loadRaw()
         if let configured = (cfg["displayplacer_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !configured.isEmpty {
-            let expanded = (configured as NSString).expandingTildeInPath
-            if FileManager.default.isExecutableFile(atPath: expanded) {
-                return expanded
+            requested.append((configured as NSString).expandingTildeInPath)
+        }
+        var ignored = false
+        var resolved = ""
+        for candidate in requested {
+            guard Self.displayplacerAllowedPaths.contains(candidate) else {
+                ignored = true
+                continue
+            }
+            if resolved.isEmpty, fm.isExecutableFile(atPath: candidate) {
+                resolved = candidate
             }
         }
-        let candidates = [
-            "/opt/homebrew/bin/displayplacer",
-            "/usr/local/bin/displayplacer",
-            "/usr/bin/displayplacer",
-        ]
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
-            return path
+        if resolved.isEmpty {
+            for path in Self.displayplacerAllowedPaths where fm.isExecutableFile(atPath: path) {
+                resolved = path
+                break
+            }
         }
-        return ""
+        return (resolved, ignored)
+    }
+
+    func displayplacerPath() -> String {
+        resolveDisplayplacer().path
     }
 
     func displayPresets() -> [String: [String: Any]] {

@@ -72,64 +72,61 @@ final class BookCastAgentServer: @unchecked Sendable {
         return false
     }
 
-    static func isDirectLoopback(remoteHost: String, headers: [String: String]) -> Bool {
-        let h = remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isLoopAddr = (h == "127.0.0.1" || h == "::1" || h == "::ffff:127.0.0.1" || h == "localhost")
-        guard isLoopAddr else { return false }
-        // If proxied by Tailscale Serve or any reverse proxy over loopback, treat as remote!
-        let proxyHeaders = ["x-forwarded-for", "forwarded", "x-real-ip", "tailscale-user-login", "x-forwarded-host"]
-        for k in proxyHeaders {
-            if let v = headers[k], !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return false
-            }
-        }
-        return true
+    /// Placeholder printed by `--mcp-config` when the real credential is not requested.
+    static let tokenPlaceholder = "<contents of ~/.config/bookcast/token>"
+
+    /// Every agent route (MCP, REST v1, SSE, OpenAPI, manifest) requires a bearer credential,
+    /// including direct loopback callers: 127.0.0.1 is shared by every local user and process,
+    /// so the peer address is never treated as proof of identity.
+    /// Accepted credential: `agent_remote_token` / `BOOKCAST_AGENT_TOKEN` when configured,
+    /// otherwise the server token (`BOOKCAST_TOKEN` or `~/.config/bookcast/token`, mode 0600).
+    func authorizeAgentRequest(remoteHost: String, headers: [String: String]) -> (allowed: Bool, status: Int, error: String, hint: String) {
+        Self.evaluateAgentAuth(
+            headers: headers,
+            serverAuthToken: serverAuthToken,
+            agentRemoteToken: BookCastConfigStore.shared.agentRemoteToken()
+        )
     }
 
-    func authorizeAgentRequest(remoteHost: String, headers: [String: String]) -> (allowed: Bool, status: Int, error: String, hint: String) {
-        if Self.isBrowserOriginPresent(headers) {
+    /// The agent auth policy as a pure function of its inputs so it can be unit-tested.
+    /// `headers` must use lower-cased names (as produced by `HTTPRequestParser`).
+    static func evaluateAgentAuth(
+        headers: [String: String],
+        serverAuthToken: String,
+        agentRemoteToken: String
+    ) -> (allowed: Bool, status: Int, error: String, hint: String) {
+        if isBrowserOriginPresent(headers) {
             return (false, 403, "browser_origin_forbidden", "Browser Origin headers are rejected on MCP and /api/v1/* endpoints to prevent CSRF and DNS-rebinding.")
         }
 
-        let directLoop = Self.isDirectLoopback(remoteHost: remoteHost, headers: headers)
-        let configuredRemoteToken = BookCastConfigStore.shared.agentRemoteToken()
+        let expected = agentRemoteToken.isEmpty ? serverAuthToken : agentRemoteToken
 
-        // Extract optional Authorization: Bearer <token>
         var suppliedBearer = ""
         if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
             suppliedBearer = String(auth.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // If caller explicitly supplied a Bearer token, always validate in constant time
-        if !suppliedBearer.isEmpty {
-            if !configuredRemoteToken.isEmpty {
-                if Self.constantTimeEquals(suppliedBearer, configuredRemoteToken) {
-                    return (true, 200, "", "")
-                }
-                return (false, 401, "invalid_bearer_token", "Authorization Bearer token does not match configured agent_remote_token.")
-            }
-            if Self.constantTimeEquals(suppliedBearer, serverAuthToken) {
-                return (true, 200, "", "")
-            }
+        guard !suppliedBearer.isEmpty else {
+            return (
+                false,
+                401,
+                "bearer_token_required",
+                "Every request needs Authorization: Bearer <token>, including local ones. Use agent_remote_token (or BOOKCAST_AGENT_TOKEN) when configured, otherwise the contents of ~/.config/bookcast/token."
+            )
+        }
+
+        // Constant-time comparison (also false when either side is empty)
+        guard constantTimeEquals(suppliedBearer, expected) else {
             return (false, 401, "invalid_bearer_token", "Authorization Bearer token is invalid.")
         }
-
-        // Direct loopback without browser Origin is allowed out of the box for local MCP clients
-        if directLoop {
-            return (true, 200, "", "")
-        }
-
-        return (
-            false,
-            401,
-            "remote_auth_required",
-            "Remote or reverse-proxied requests require Authorization: Bearer <token> matching agent_remote_token (or BOOKCAST_TOKEN)."
-        )
+        return (true, 200, "", "")
     }
 
-    static func formatMcpClientConfig(client: String = "http", port: UInt16 = 18790) -> String {
+    /// Prints a ready-to-paste MCP client snippet. `token` nil emits a placeholder instead of the credential.
+    static func formatMcpClientConfig(client: String = "http", port: UInt16 = 18790, token: String? = nil) -> String {
         let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let url = "http://127.0.0.1:\(port)/mcp"
+        let authHeaders: [String: String] = ["Authorization": "Bearer \(token ?? tokenPlaceholder)"]
         let obj: [String: Any]
         switch c {
         case "vscode":
@@ -138,10 +135,12 @@ final class BookCastAgentServer: @unchecked Sendable {
                     "bookcast": [
                         "type": "http",
                         "url": url,
+                        "headers": authHeaders,
                     ]
                 ]
             ]
         case "stdio", "claude", "python":
+            // The stdio proxy reads the credential itself (env or ~/.config/bookcast/token)
             obj = [
                 "mcpServers": [
                     "bookcast": [
@@ -155,6 +154,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "mcpServers": [
                     "bookcast": [
                         "url": url,
+                        "headers": authHeaders,
                     ]
                 ]
             ]
@@ -173,7 +173,8 @@ final class BookCastAgentServer: @unchecked Sendable {
     ) -> (status: Int, contentType: String, body: Data, extraHeaders: [String: String]) {
         let auth = authorizeAgentRequest(remoteHost: remoteHost, headers: headers)
         if !auth.allowed {
-            return jsonResp(auth.status, ["ok": false, "error": auth.error, "hint": auth.hint])
+            let challenge: [String: String] = auth.status == 401 ? ["WWW-Authenticate": "Bearer realm=\"bookcast\""] : [:]
+            return jsonResp(auth.status, ["ok": false, "error": auth.error, "hint": auth.hint], extra: challenge)
         }
 
         if routeKey == ".well-known/agent.json" {
@@ -273,7 +274,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 let code: Int
                 if ok {
                     code = 200
-                } else if (payload["error"] as? String) == "agent_input_disabled" {
+                } else if let err = payload["error"] as? String, err == "agent_input_disabled" || err == "read_only_config_key" {
                     code = 403
                 } else {
                     code = 400
@@ -321,7 +322,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                     "Controls native macOS ScreenCaptureKit + VideoToolbox H.264/HEVC remote desktop streaming, " +
                     "CGVirtualDisplay (20:9 mobile / 16:9 HiDPI), displayplacer presets, NSWindow Privacy Curtain, " +
                     "caffeinate wake/keep-awake, NSPasteboard clipboard, and opt-in synthetic CGEvent input. " +
-                    "Call bookcast_status first if state is unknown. Never invoke bookcast_input without explicit user intent and confirm=true.",
+                    "Call bookcast_status first if state is unknown. Never invoke bookcast_input without explicit user intent. Guardrail settings (agent_allow_input, agent_mcp_enabled) can only be changed on the Mac, not through this API.",
             ]
             return (200, "application/json", rpcResultData(id: id, result: result), extraHeaders)
 
@@ -547,14 +548,33 @@ final class BookCastAgentServer: @unchecked Sendable {
             ])
         case "save":
             guard let rawArgs = args["args"] as? [String], !rawArgs.isEmpty else {
-                return (false, ["ok": false, "error": "missing_args", "hint": "Provide non-empty string array 'args' (displayplacer spec arguments)."])
+                return (false, ["ok": false, "error": "missing_args", "hint": "Provide non-empty string array 'args' (displayplacer display specs, each starting with 'id:')."])
+            }
+            guard InputAndSystem.isValidDisplayPresetName(preset) else {
+                return (false, ["ok": false, "error": "invalid_preset_name", "hint": "Preset names are 1-48 characters: letters, digits, space, '_', '.', '-' (starting with a letter or digit)."])
+            }
+            let cleanedArgs = rawArgs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let problem = InputAndSystem.validateDisplayplacerArgs(cleanedArgs) {
+                return (false, [
+                    "ok": false,
+                    "error": "invalid_preset_args",
+                    "detail": problem,
+                    "hint": "Each entry must be one displayplacer display spec such as 'id:<screen id> res:1920x1080 hz:60 color_depth:8 enabled:true scaling:on origin:(0,0) degree:0' (see `displayplacer list`).",
+                ])
             }
             let desc = args["description"] as? String
-            let (ok, msg) = input.saveDisplayPreset(name: preset, args: rawArgs, description: desc)
+            let (ok, msg) = input.saveDisplayPreset(name: preset, args: cleanedArgs, description: desc)
             return (ok, ["ok": ok, "preset": preset, "detail": msg])
         case "apply":
-            let customArgs = args["args"] as? [String]
-            let (ok, msg) = input.applyDisplayPreset(preset, customArgs: customArgs)
+            // Only saved, validated presets run; an inline argument override is not accepted.
+            if args["args"] != nil {
+                return (false, [
+                    "ok": false,
+                    "error": "inline_args_not_supported",
+                    "hint": "action='apply' runs a saved preset by name only. Store display specs first with action='save', then apply the preset.",
+                ])
+            }
+            let (ok, msg) = input.applyDisplayPreset(preset)
             if ok && capture.isCaptureRunning() {
                 capture.restart()
             }
@@ -630,26 +650,28 @@ final class BookCastAgentServer: @unchecked Sendable {
     }
 
     private func executeInput(_ args: [String: Any]) -> (Bool, [String: Any]) {
-        // Hard Guardrail 1: Opt-in config flag (default false)
+        // Guardrail 1: opt-in config flag (default false). It is read-only through this API, so the
+        // caller cannot switch it on for itself; only the Mac's owner can (config file or env).
         guard BookCastConfigStore.shared.isAgentInputAllowed() else {
             return (false, [
                 "ok": false,
                 "error": "agent_input_disabled",
                 "agent_allow_input": false,
-                "hint": "Synthetic input injection is disabled by default. Set \"agent_allow_input\": true in ~/.config/bookcast/config.json to opt in.",
+                "hint": "Synthetic input injection is disabled by default and cannot be enabled through MCP/REST. The Mac's owner opts in by setting \"agent_allow_input\": true in ~/.config/bookcast/config.json.",
             ])
         }
 
-        // Hard Guardrail 2: Explicit confirmation required on every call
+        // Per-call acknowledgement. `confirm` is supplied by the caller itself, so it is a UX hint
+        // against accidental calls, not a security control or a human approval.
         guard Self.boolArg(args, "confirm") == true else {
             return (false, [
                 "ok": false,
                 "error": "confirmation_required",
-                "hint": "Pass confirm=true explicitly to execute synthetic mouse or keyboard input on the host Mac.",
+                "hint": "Pass confirm=true to acknowledge that this call injects synthetic mouse or keyboard input on the host Mac.",
             ])
         }
 
-        // Hard Guardrail 3: Verify macOS Accessibility TCC trust
+        // Guardrail 2: macOS Accessibility TCC trust
         guard AXIsProcessTrusted() else {
             return (false, [
                 "ok": false,
@@ -734,6 +756,18 @@ final class BookCastAgentServer: @unchecked Sendable {
         }
     }
 
+    /// Config keys the agent API (MCP tools and REST) may read but never write.
+    /// `displayplacer_path` selects what BookCast executes; the other three are the controls that
+    /// restrain API callers (input opt-in, kill switch, credential), so the caller being restrained
+    /// must not be able to change them. They are set on the Mac only: by editing the config file or
+    /// through the BOOKCAST_AGENT_* environment variables.
+    static let readOnlyConfigKeys: [String] = [
+        "displayplacer_path",
+        "agent_allow_input",
+        "agent_mcp_enabled",
+        "agent_remote_token",
+    ]
+
     private func executeConfig(_ args: [String: Any]) -> (Bool, [String: Any]) {
         let action = ((args["action"] as? String) ?? "get").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if action == "get" {
@@ -748,12 +782,14 @@ final class BookCastAgentServer: @unchecked Sendable {
             return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["get", "set"]])
         }
 
-        // Security guardrail: require explicit confirm=true when enabling synthetic input or disabling MCP
-        if let allowIn = Self.boolArg(args, "agent_allow_input"), allowIn == true, Self.boolArg(args, "confirm") != true {
+        // Executable selection and the guardrail settings are never writable through the agent API
+        let rejected = Self.readOnlyConfigKeys.filter { args[$0] != nil }
+        if !rejected.isEmpty {
             return (false, [
                 "ok": false,
-                "error": "confirmation_required",
-                "hint": "Pass confirm=true explicitly to enable agent_allow_input.",
+                "error": "read_only_config_key",
+                "keys": rejected,
+                "hint": "These keys cannot be changed through MCP/REST, with or without confirm. Edit ~/.config/bookcast/config.json on the Mac instead.",
             ])
         }
 
@@ -794,18 +830,6 @@ final class BookCastAgentServer: @unchecked Sendable {
             if let vdp = args["default_virtual_display_profile"] as? String {
                 cfg["default_virtual_display_profile"] = VirtualDisplayManager.normalizeProfile(vdp)
                 updatedKeys.append("default_virtual_display_profile")
-            }
-            if let dp = args["displayplacer_path"] as? String {
-                cfg["displayplacer_path"] = dp.trimmingCharacters(in: .whitespacesAndNewlines)
-                updatedKeys.append("displayplacer_path")
-            }
-            if let mcpOn = Self.boolArg(args, "agent_mcp_enabled") {
-                cfg["agent_mcp_enabled"] = mcpOn
-                updatedKeys.append("agent_mcp_enabled")
-            }
-            if let allowIn = Self.boolArg(args, "agent_allow_input") {
-                cfg["agent_allow_input"] = allowIn
-                updatedKeys.append("agent_allow_input")
             }
         }
 
@@ -889,6 +913,8 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "agent_mcp_enabled": BookCastConfigStore.shared.isAgentMcpEnabled(),
                 "agent_allow_input": BookCastConfigStore.shared.isAgentInputAllowed(),
                 "remote_token_configured": !BookCastConfigStore.shared.agentRemoteToken().isEmpty,
+                "bearer_required": true,
+                "guardrail_settings_api_writable": false,
                 "loopback_only_default": true,
                 "browser_origin_blocked": true,
             ],
@@ -939,6 +965,8 @@ final class BookCastAgentServer: @unchecked Sendable {
             "requested_codec": snap.config.codec,
             "fps": snap.config.fps,
             "bitrate_mbps": snap.config.bitrateMbps,
+            "live_bitrate_mbps": snap.liveBitrateMbps,
+            "adaptive_bitrate": snap.adaptiveBitrate,
             "sharp_text_2x": snap.config.sharpText,
             "audio_enabled": snap.config.audioEnabled,
             "display_index": snap.config.displayIndex,
@@ -1073,11 +1101,13 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
             ],
             "safety": [
+                "bearer_required": true,
                 "loopback_only_default": true,
                 "browser_origin_blocked": true,
                 "cache_control": "no-store",
                 "agent_allow_input": BookCastConfigStore.shared.isAgentInputAllowed(),
                 "input_requires_confirm": true,
+                "guardrail_settings_api_writable": false,
             ],
         ]
     }
@@ -1091,6 +1121,12 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "description": "Zero-cloud local HTTP REST v1, Server-Sent Events (SSE), and Streamable HTTP MCP API for native macOS ScreenCaptureKit + VideoToolbox remote desktop streaming.",
             ],
             "servers": [["url": "http://127.0.0.1:\(port)"]],
+            "components": [
+                "securitySchemes": [
+                    "bearerAuth": ["type": "http", "scheme": "bearer"]
+                ]
+            ],
+            "security": [["bearerAuth": [] as [String]]],
             "paths": [
                 "/mcp": [
                     "post": ["summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint"],
@@ -1104,7 +1140,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "/api/v1/encoder": ["get": ["summary": "Active VideoToolbox encoder and ScreenCaptureKit stream config"]],
                 "/api/v1/config": [
                     "get": ["summary": "Sanitized ~/.config/bookcast/config.json (tokens redacted)"],
-                    "post": ["summary": "Update non-secret BookCast config fields and guardrails"],
+                    "post": ["summary": "Update host name and default encoder settings (guardrail keys and displayplacer_path are read-only)"],
                 ],
                 "/api/v1/diagnostics": ["get": ["summary": "Verify Screen Recording, Accessibility, VideoToolbox HEVC, displayplacer, and Tailscale Serve"]],
                 "/api/v1/events": ["get": ["summary": "Real-time Server-Sent Events (SSE) state stream"]],
@@ -1114,7 +1150,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "/api/v1/privacy-curtain": ["post": ["summary": "Enable, disable, or toggle native NSWindow Privacy Curtain"]],
                 "/api/v1/awake": ["post": ["summary": "Wake display or toggle caffeinate keep-awake"]],
                 "/api/v1/clipboard": ["post": ["summary": "Read or write macOS NSPasteboard clipboard"]],
-                "/api/v1/input": ["post": ["summary": "Inject synthetic mouse/keyboard input (requires agent_allow_input=true and confirm=true)"]],
+                "/api/v1/input": ["post": ["summary": "Inject synthetic mouse/keyboard input (requires agent_allow_input=true, set on the Mac only, plus confirm=true)"]],
                 "/api/v1/tool/{name}": ["post": ["summary": "Invoke any BookCast MCP tool directly over REST"]],
             ],
         ]
@@ -1222,15 +1258,15 @@ final class BookCastAgentServer: @unchecked Sendable {
         makeTool(
             "bookcast_display_preset",
             title: "Manage Displayplacer Display Presets",
-            description: "Apply, list, or save physical display resolution/layout presets via displayplacer ('phone', 'desk', or custom named presets in ~/.config/bookcast/config.json).",
+            description: "Apply, list, or save physical display resolution/layout presets via displayplacer ('phone', 'desk', or custom named presets in ~/.config/bookcast/config.json). 'apply' changes the Mac's display resolution and arrangement and runs saved presets only; 'save' accepts validated displayplacer display specs only.",
             properties: [
                 "action": prop("string", "Preset action (default: apply).", enumVals: ["apply", "list", "save"]),
                 "preset": prop("string", "Preset name (e.g. 'phone', 'desk', or custom name)."),
-                "args": ["type": "array", "items": ["type": "string"], "description": "Optional displayplacer argument strings (required for action='save'; optional inline override for 'apply')."],
+                "args": ["type": "array", "items": ["type": "string"], "maxItems": 16, "description": "displayplacer display specs for action='save' only (each 'id:<screen id> res:<w>x<h> hz:<n> color_depth:<n> enabled:<true|false> scaling:<on|off> origin:(<x>,<y>) degree:<0|90|180|270>'). Not accepted for 'apply'."],
                 "description": prop("string", "Optional human-readable preset description (for action='save')."),
             ],
             readOnly: false,
-            destructive: false,
+            destructive: true,
             idempotent: true
         ),
         makeTool(
@@ -1273,10 +1309,10 @@ final class BookCastAgentServer: @unchecked Sendable {
         makeTool(
             "bookcast_input",
             title: "Inject Synthetic Mouse or Keyboard Input (Opt-In)",
-            description: "Inject CGEvent cursor move, click, scroll, key, key combo, or Unicode text on the host Mac. STRICTLY GATED: requires agent_allow_input=true in ~/.config/bookcast/config.json (default false) AND confirm=true on every call.",
+            description: "Inject CGEvent cursor move, click, scroll, key, key combo, or Unicode text on the host Mac. Disabled unless the Mac's owner has set agent_allow_input=true in ~/.config/bookcast/config.json (default false); that flag cannot be changed through this API. confirm=true must be passed on every call as an acknowledgement; it is not a security control.",
             properties: [
                 "action": prop("string", "Input action to inject.", enumVals: ["move", "click", "mouse_down", "mouse_up", "scroll", "key", "combo", "text"]),
-                "confirm": prop("boolean", "REQUIRED safety confirmation (must be true to inject input)."),
+                "confirm": prop("boolean", "Required acknowledgement (must be true to inject input). A caller-supplied flag, not a human approval."),
                 "nx": prop("number", "Normalized absolute X coordinate (0.0 to 1.0) within active captured display."),
                 "ny": prop("number", "Normalized absolute Y coordinate (0.0 to 1.0) within active captured display."),
                 "dx": prop("number", "Relative X delta (pixels) for move or scroll."),
@@ -1297,7 +1333,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         makeTool(
             "bookcast_config",
             title: "Read or Update BookCast Config",
-            description: "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name, default encoder parameters, displayplacer path, and safety guardrails.",
+            description: "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. agent_allow_input, agent_mcp_enabled, agent_remote_token and displayplacer_path are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
             properties: [
                 "action": prop("string", "Config operation (default: get).", enumVals: ["get", "set"]),
                 "host_name": prop("string", "Custom display hostname shown in PWA & status (blank = macOS localizedName)."),
@@ -1309,10 +1345,6 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "default_sharp_text": prop("boolean", "Enable Sharp Text 2x by default."),
                 "default_audio_enabled": prop("boolean", "Enable system audio capture by default."),
                 "default_virtual_display_profile": prop("string", "Default virtual display profile.", enumVals: ["phone", "16:9"]),
-                "displayplacer_path": prop("string", "Optional custom path to displayplacer binary."),
-                "agent_mcp_enabled": prop("boolean", "Master enable/disable kill switch for MCP/REST agent endpoints."),
-                "agent_allow_input": prop("boolean", "Opt-in flag allowing bookcast_input (requires confirm=true when enabling)."),
-                "confirm": prop("boolean", "Required true when enabling agent_allow_input."),
             ],
             readOnly: false,
             destructive: false,
