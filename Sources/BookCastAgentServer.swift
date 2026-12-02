@@ -81,12 +81,25 @@ final class BookCastAgentServer: @unchecked Sendable {
     /// Accepted credential: `agent_remote_token` / `BOOKCAST_AGENT_TOKEN` when configured,
     /// otherwise the server token (`BOOKCAST_TOKEN` or `~/.config/bookcast/token`, mode 0600).
     func authorizeAgentRequest(remoteHost: String, headers: [String: String]) -> (allowed: Bool, status: Int, error: String, hint: String) {
-        if Self.isBrowserOriginPresent(headers) {
+        Self.evaluateAgentAuth(
+            headers: headers,
+            serverAuthToken: serverAuthToken,
+            agentRemoteToken: BookCastConfigStore.shared.agentRemoteToken()
+        )
+    }
+
+    /// The agent auth policy as a pure function of its inputs so it can be unit-tested.
+    /// `headers` must use lower-cased names (as produced by `HTTPRequestParser`).
+    static func evaluateAgentAuth(
+        headers: [String: String],
+        serverAuthToken: String,
+        agentRemoteToken: String
+    ) -> (allowed: Bool, status: Int, error: String, hint: String) {
+        if isBrowserOriginPresent(headers) {
             return (false, 403, "browser_origin_forbidden", "Browser Origin headers are rejected on MCP and /api/v1/* endpoints to prevent CSRF and DNS-rebinding.")
         }
 
-        let configuredRemoteToken = BookCastConfigStore.shared.agentRemoteToken()
-        let expected = configuredRemoteToken.isEmpty ? serverAuthToken : configuredRemoteToken
+        let expected = agentRemoteToken.isEmpty ? serverAuthToken : agentRemoteToken
 
         var suppliedBearer = ""
         if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
@@ -103,7 +116,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         }
 
         // Constant-time comparison (also false when either side is empty)
-        guard Self.constantTimeEquals(suppliedBearer, expected) else {
+        guard constantTimeEquals(suppliedBearer, expected) else {
             return (false, 401, "invalid_bearer_token", "Authorization Bearer token is invalid.")
         }
         return (true, 200, "", "")

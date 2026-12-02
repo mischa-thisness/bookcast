@@ -1,0 +1,102 @@
+// Pure protocol and geometry helpers for the BookCast PWA: no DOM, no network, no timers.
+// The browser loads this file with a plain <script> tag before app.js and reads the helpers
+// from `globalThis.BookCastCore`; Node loads the same file with require() so the unit tests
+// in Tests/js/ run with the built-in `node --test` runner and no dependencies.
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === "object" && module.exports) {
+    module.exports = api;
+  } else {
+    root.BookCastCore = api;
+  }
+})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+  "use strict";
+
+  // Binary WebSocket packet kinds (first byte), as written by CaptureEngine.swift.
+  const PACKET_H264 = 0x01;
+  const PACKET_PCM16 = 0x02;
+  const PACKET_HEVC = 0x03;
+  const VIDEO_HEADER_BYTES = 10;
+  const AUDIO_HEADER_BYTES = 6;
+
+  // Splits one binary packet into its header fields and payload view (no copy).
+  //   video: [kind u8][keyframe u8][timestamp ms u32 BE][width u16 BE][height u16 BE][Annex-B data]
+  //   audio: [kind u8][sample rate u32 BE][channels u8][interleaved PCM16 samples]
+  // Returns null for anything that is not a complete, known packet.
+  function parsePacket(buf) {
+    if (!(buf instanceof ArrayBuffer) || buf.byteLength < 1) return null;
+    const view = new DataView(buf);
+    const kind = view.getUint8(0);
+    if (kind === PACKET_H264 || kind === PACKET_HEVC) {
+      if (buf.byteLength < VIDEO_HEADER_BYTES) return null;
+      return {
+        kind: "video",
+        codec: kind === PACKET_HEVC ? "hevc" : "h264",
+        isKey: view.getUint8(1) === 1,
+        tsMs: view.getUint32(2, false),
+        width: view.getUint16(6, false),
+        height: view.getUint16(8, false),
+        payload: new Uint8Array(buf, VIDEO_HEADER_BYTES),
+      };
+    }
+    if (kind === PACKET_PCM16) {
+      if (buf.byteLength < AUDIO_HEADER_BYTES) return null;
+      const sampleRate = view.getUint32(1, false);
+      const channels = view.getUint8(5);
+      if (sampleRate === 0 || channels === 0) return null;
+      // A trailing odd byte cannot be a sample; ignore it instead of throwing.
+      const sampleCount = Math.floor((buf.byteLength - AUDIO_HEADER_BYTES) / 2);
+      return {
+        kind: "audio",
+        sampleRate,
+        channels,
+        samples: new Int16Array(buf, AUDIO_HEADER_BYTES, sampleCount),
+      };
+    }
+    return null;
+  }
+
+  // Keeps the zoomed canvas within reach: at (almost) 1x the view snaps back to centre,
+  // otherwise the pan is limited to 65% of the extra size on each axis.
+  function clampPan(state, viewportWidth, viewportHeight) {
+    if (state.zoom <= 1.01) {
+      return { zoom: 1, panX: 0, panY: 0 };
+    }
+    const maxPanX = viewportWidth * (state.zoom - 1) * 0.65;
+    const maxPanY = viewportHeight * (state.zoom - 1) * 0.65;
+    return {
+      zoom: state.zoom,
+      panX: Math.max(-maxPanX, Math.min(maxPanX, state.panX)),
+      panY: Math.max(-maxPanY, Math.min(maxPanY, state.panY)),
+    };
+  }
+
+  // Maps a client-space point to 0..1 coordinates inside `rect` (the canvas's bounding
+  // rectangle), clamped to the edges. A zero-sized rect never divides by zero.
+  function normCoords(clientX, clientY, rect) {
+    return {
+      nx: Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width))),
+      ny: Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height))),
+    };
+  }
+
+  // Trackpad pointer acceleration: the factor a finger movement of (dx, dy) CSS pixels is
+  // multiplied by. Slow movements stay close to `sensitivity`; fast ones are boosted on a
+  // sub-linear curve that is capped at 3.2x the sensitivity.
+  function pointerAcceleration(dx, dy, sensitivity) {
+    const mag = Math.hypot(dx, dy);
+    return sensitivity * (1.0 + Math.min(2.2, Math.pow(mag, 0.55) * 0.18));
+  }
+
+  return Object.freeze({
+    PACKET_H264,
+    PACKET_PCM16,
+    PACKET_HEVC,
+    VIDEO_HEADER_BYTES,
+    AUDIO_HEADER_BYTES,
+    parsePacket,
+    clampPan,
+    normCoords,
+    pointerAcceleration,
+  });
+});

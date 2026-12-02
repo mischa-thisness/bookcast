@@ -317,6 +317,84 @@ enum WebSocketFraming {
     }
 }
 
+/// One complete HTTP/1.1 request as read off the socket.
+struct ParsedHTTPRequest {
+    /// Upper-cased request method.
+    let method: String
+    /// Request target exactly as sent (path plus optional query string).
+    let target: String
+    /// Percent-decoded path component of `target`.
+    let path: String
+    let query: [String: String]
+    /// Header fields keyed by lower-cased name; a repeated field keeps its last value.
+    let headers: [String: String]
+    let body: Data
+    /// Bytes of the input this request occupied (head, blank line and body).
+    let bytesConsumed: Int
+}
+
+/// HTTP/1.1 request parser. Pure logic with no I/O so it can be unit-tested.
+enum HTTPRequestParser {
+    /// Largest request body accepted, in bytes.
+    static let maxBodyBytes = 4 * 1024 * 1024
+
+    enum Outcome {
+        /// The head or the declared body has not fully arrived yet; read more and try again.
+        case incomplete
+        /// The head is not valid UTF-8 or has no usable request line.
+        case malformed
+        /// `Content-Length` is negative or larger than `maxBodyBytes`.
+        case invalidContentLength
+        case request(ParsedHTTPRequest)
+    }
+
+    static func parse(_ buf: Data) -> Outcome {
+        let sep = Data("\r\n\r\n".utf8)
+        guard let range = buf.range(of: sep) else { return .incomplete }
+        let headerData = buf[buf.startIndex..<range.lowerBound]
+        guard let headerStr = String(data: headerData, encoding: .utf8) else { return .malformed }
+
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let reqLine = lines.first else { return .malformed }
+        let parts = reqLine.split(separator: " ")
+        guard parts.count >= 2 else { return .malformed }
+        let method = String(parts[0]).uppercased()
+        let rawTarget = String(parts[1])
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+
+        let contentLen = Int(headers["content-length"] ?? "0") ?? 0
+        if contentLen < 0 || contentLen > maxBodyBytes { return .invalidContentLength }
+        let bodyStart = range.upperBound
+        guard buf.endIndex - bodyStart >= contentLen else { return .incomplete }
+        let body = Data(buf[bodyStart..<(bodyStart + contentLen)])
+
+        let urlComps = URLComponents(string: "http://localhost" + rawTarget)
+        let path = urlComps?.path ?? "/"
+        var query: [String: String] = [:]
+        for item in urlComps?.queryItems ?? [] {
+            query[item.name] = item.value ?? ""
+        }
+
+        return .request(ParsedHTTPRequest(
+            method: method,
+            target: rawTarget,
+            path: path,
+            query: query,
+            headers: headers,
+            body: body,
+            bytesConsumed: (bodyStart - buf.startIndex) + contentLen
+        ))
+    }
+}
+
 final class BookCastServer: @unchecked Sendable {
     private let port: UInt16
     private let token: String
@@ -530,51 +608,25 @@ final class BookCastServer: @unchecked Sendable {
 
     private func tryHandleHTTP(_ session: ClientSession) {
         let buf = session.takeRecvBuffer()
-        let sep = Data("\r\n\r\n".utf8)
-        guard let range = buf.range(of: sep) else {
+        let request: ParsedHTTPRequest
+        switch HTTPRequestParser.parse(buf) {
+        case .incomplete:
             session.putBackRecv(buf)
             return
-        }
-        let headerData = buf[buf.startIndex..<range.lowerBound]
-        let remainder = Data(buf[range.upperBound..<buf.endIndex])
-        guard let headerStr = String(data: headerData, encoding: .utf8) else {
+        case .malformed:
             session.conn.cancel()
             return
-        }
-
-        let lines = headerStr.components(separatedBy: "\r\n")
-        guard let reqLine = lines.first else { session.conn.cancel(); return }
-        let parts = reqLine.split(separator: " ")
-        guard parts.count >= 2 else { session.conn.cancel(); return }
-        let method = String(parts[0]).uppercased()
-        let rawTarget = String(parts[1])
-
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
-            }
-        }
-
-        let contentLen = Int(headers["content-length"] ?? "0") ?? 0
-        if contentLen < 0 || contentLen > 4 * 1024 * 1024 {
+        case .invalidContentLength:
             sendHTTP(session, status: "400 Bad Request", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"invalid_content_length\"}".utf8))
             return
+        case .request(let parsed):
+            request = parsed
         }
-        if remainder.count < contentLen {
-            session.putBackRecv(buf)
-            return
-        }
-        let bodyData = Data(remainder.prefix(contentLen))
-
-        let urlComps = URLComponents(string: "http://localhost" + rawTarget)
-        let path = urlComps?.path ?? "/"
-        var query: [String: String] = [:]
-        for item in urlComps?.queryItems ?? [] {
-            query[item.name] = item.value ?? ""
-        }
+        let method = request.method
+        let headers = request.headers
+        let bodyData = request.body
+        let path = request.path
+        let query = request.query
 
         let remoteHost = remoteHostString(for: session.conn)
         let routeKey = path.hasPrefix("/") ? String(path.dropFirst()) : path
@@ -664,8 +716,8 @@ final class BookCastServer: @unchecked Sendable {
             }
             sendStatusMessage(to: session)
             broadcastStatus()
-            if remainder.count > contentLen {
-                session.appendRecv(Data(remainder.dropFirst(contentLen)))
+            if buf.count > request.bytesConsumed {
+                session.appendRecv(Data(buf.dropFirst(request.bytesConsumed)))
                 drainWebSocketFrames(session)
             }
             return
@@ -688,6 +740,10 @@ final class BookCastServer: @unchecked Sendable {
         }
         if method == "GET" && path == "/app.js" {
             serveResource(session, filename: "app.js", contentType: "application/javascript; charset=utf-8")
+            return
+        }
+        if method == "GET" && path == "/stream-core.js" {
+            serveResource(session, filename: "stream-core.js", contentType: "application/javascript; charset=utf-8")
             return
         }
         if method == "GET" && path == "/manifest.webmanifest" {

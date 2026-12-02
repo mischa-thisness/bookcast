@@ -7,7 +7,7 @@ Thank you for contributing to **BookCast**!
 1. **Prerequisites (macOS Apple Silicon):**
    - macOS 14+ with Xcode Command Line Tools (`swiftc`)
    - Python 3.9+ (for `mcp/bookcast_mcp.py` & self-tests; zero pip dependencies)
-   - Node.js (optional, for `node --check Resources/app.js`)
+   - Node.js 20+ (optional, for `node --check` and the zero-dependency `node --test` PWA unit tests)
    - Optional: `brew install displayplacer` and Tailscale (`tailscale serve`)
 2. **Build locally:**
    ```bash
@@ -17,6 +17,8 @@ Thank you for contributing to **BookCast**!
 3. **Run verification checks before opening a PR:**
    ```bash
    node --check Resources/app.js
+   node --check Resources/stream-core.js
+   node --test Tests/js/stream-core.test.js
    python3 -m json.tool Resources/manifest.webmanifest > /dev/null
    python3 -m py_compile mcp/bookcast_mcp.py
    python3 mcp/bookcast_mcp.py --self-test

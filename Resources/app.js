@@ -1,4 +1,6 @@
 (() => {
+  // Packet parsing and pointer/zoom maths live in stream-core.js (unit-tested with node --test).
+  const Core = window.BookCastCore;
   const canvas = document.getElementById("screen");
   const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
   ctx.imageSmoothingEnabled = true;
@@ -207,12 +209,9 @@
     }
   }
 
-  function playPCM16(buf) {
+  function playPCM16(pkt) {
     if (!audioOn) return;
-    const view = new DataView(buf);
-    const sampleRate = view.getUint32(1, false);
-    const channels = view.getUint8(5);
-    const pcmBytes = new Int16Array(buf, 6);
+    const { sampleRate, channels, samples: pcmBytes } = pkt;
     const frames = Math.floor(pcmBytes.length / channels);
     if (frames <= 0) return;
     if (!audioCtx) {
@@ -240,15 +239,10 @@
 
   function handleBinary(buf) {
     bytesThisSec += buf.byteLength;
-    const view = new DataView(buf);
-    const kind = view.getUint8(0);
-    if (kind === 0x01 || kind === 0x03) {
-      const codecKind = kind === 0x03 ? "hevc" : "h264";
-      const isKey = view.getUint8(1) === 1;
-      const tsMs = view.getUint32(2, false);
-      const w = view.getUint16(6, false);
-      const h = view.getUint16(8, false);
-      const payload = new Uint8Array(buf, 10);
+    const pkt = Core.parsePacket(buf);
+    if (!pkt) return;
+    if (pkt.kind === "video") {
+      const { codec: codecKind, isKey, tsMs, width: w, height: h, payload } = pkt;
       noteFrameArrival(tsMs);
       if (!decoder || !configured || w !== videoW || h !== videoH || codecKind !== activeDecoderCodec) {
         if (!isKey) {
@@ -269,8 +263,8 @@
         configured = false;
         sendJSON({ type: "request_keyframe" });
       }
-    } else if (kind === 0x02) {
-      playPCM16(buf);
+    } else {
+      playPCM16(pkt);
     }
   }
 
@@ -398,16 +392,7 @@
   }, 1000);
 
   function clampPan() {
-    if (zoom <= 1.01) {
-      zoom = 1;
-      panX = 0;
-      panY = 0;
-      return;
-    }
-    const maxPanX = (window.innerWidth * (zoom - 1)) * 0.65;
-    const maxPanY = (window.innerHeight * (zoom - 1)) * 0.65;
-    panX = Math.max(-maxPanX, Math.min(maxPanX, panX));
-    panY = Math.max(-maxPanY, Math.min(maxPanY, panY));
+    ({ zoom, panX, panY } = Core.clampPan({ zoom, panX, panY }, window.innerWidth, window.innerHeight));
   }
 
   function updateTransform() {
@@ -423,11 +408,7 @@
   zoomBadge.onclick = () => { zoom = 1; panX = 0; panY = 0; updateTransform(); };
 
   function normCoords(clientX, clientY) {
-    const r = canvas.getBoundingClientRect();
-    return {
-      nx: Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width))),
-      ny: Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height))),
-    };
+    return Core.normCoords(clientX, clientY, canvas.getBoundingClientRect());
   }
 
   // Polished Trackpad + Pinch-Zoom (midpoint-anchored) + Inertial Scroll + 3-Finger Spaces Engine
@@ -498,8 +479,7 @@
     if (touches.size === 1 && maxTouches === 1) {
       if (inputMode === "trackpad") {
         // Non-linear macOS-like acceleration curve scaled by user sensitivity
-        const mag = Math.hypot(dx, dy);
-        const accel = trackpadSens * (1.0 + Math.min(2.2, Math.pow(mag, 0.55) * 0.18));
+        const accel = Core.pointerAcceleration(dx, dy, trackpadSens);
         sendJSON({ type: "mouse_move", dx: dx * accel, dy: dy * accel, drag: dragging ? "left" : null });
       } else {
         const { nx, ny } = normCoords(e.clientX, e.clientY);

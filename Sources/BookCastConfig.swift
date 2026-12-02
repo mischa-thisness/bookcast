@@ -10,8 +10,18 @@ final class BookCastConfigStore: @unchecked Sendable {
     private let lock = NSLock()
     private var cached: [String: Any] = [:]
     private var loaded = false
+    private let configURLOverride: URL?
+
+    /// `configURL` pins the store to one file and bypasses `BOOKCAST_CONFIG` (used by tests).
+    /// The shared instance passes nil and resolves the path from the environment.
+    init(configURL: URL? = nil) {
+        self.configURLOverride = configURL
+    }
 
     var configURL: URL {
+        if let configURLOverride {
+            return configURLOverride
+        }
         if let env = ProcessInfo.processInfo.environment["BOOKCAST_CONFIG"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
             return URL(fileURLWithPath: (env as NSString).expandingTildeInPath)
         }
@@ -133,13 +143,23 @@ final class BookCastConfigStore: @unchecked Sendable {
                 } else {
                     out[k] = ""
                 }
-            } else if let nested = v as? [String: Any] {
-                out[k] = redactSecrets(nested)
             } else {
-                out[k] = v
+                out[k] = redactNested(v)
             }
         }
         return out
+    }
+
+    /// Redacts dictionaries nested at any depth, including inside arrays (same as the Python
+    /// server's `redact_secrets`).
+    private static func redactNested(_ value: Any) -> Any {
+        if let dict = value as? [String: Any] {
+            return redactSecrets(dict)
+        }
+        if let array = value as? [Any] {
+            return array.map { redactNested($0) }
+        }
+        return value
     }
 
     // MARK: - Typed Accessors
