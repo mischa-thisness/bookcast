@@ -659,10 +659,15 @@ final class BookCastServer: @unchecked Sendable {
     private var curtainHoldGeneration: UInt64 = 0
     /// Set from the menu bar (under clientsLock): new PWA logins are refused until it is cleared.
     private var remoteViewersPaused = false
+    /// Observer for macOS session-lock notifications (the local Privacy Curtain escape).
+    private var sessionLockObserver: NSObjectProtocol?
     /// Called on the server queue whenever a viewer or agent event stream connects or disconnects.
     var onClientsChanged: (() -> Void)?
     private let startedAt = Date()
     private var sseTimer: DispatchSourceTimer?
+    private var idleCaptureTimer: DispatchSourceTimer?
+    /// Monotonic seconds since capture has run with no WebSocket viewer (server queue only).
+    private var captureIdleSince: Double?
     /// Uptime (ns) of the last keyframe requested to resynchronise a back-pressured viewer.
     private var lastRecoveryKeyframeNanos: UInt64 = 0
     private static let recoveryKeyframeIntervalNanos: UInt64 = 500_000_000
@@ -718,6 +723,18 @@ final class BookCastServer: @unchecked Sendable {
         self.capture.onStateChanged = { [weak self] in
             self?.broadcastStatus()
         }
+        // Tell viewers why the picture froze instead of leaving them on a stale frame.
+        self.capture.onCaptureInterrupted = { [weak self] message in
+            guard let self else { return }
+            self.queue.async {
+                guard let data = try? JSONSerialization.data(withJSONObject: ["type": "toast", "message": message]),
+                      let text = String(data: data, encoding: .utf8) else { return }
+                self.clientsLock.lock()
+                let wsList = Array(self.wsClients.values)
+                self.clientsLock.unlock()
+                for c in wsList { c.sendText(text) }
+            }
+        }
         self.input.onStateChanged = { [weak self] in
             self?.broadcastStatus()
         }
@@ -733,6 +750,46 @@ final class BookCastServer: @unchecked Sendable {
         }
         timer.resume()
         self.sseTimer = timer
+
+        // Capture started by an agent or the REST API with nobody watching is stopped after
+        // CaptureIdlePolicy.idleStopSeconds, so the Mac does not record indefinitely.
+        let idleTimer = DispatchSource.makeTimerSource(queue: queue)
+        idleTimer.schedule(deadline: .now() + CaptureIdlePolicy.checkIntervalSeconds, repeating: CaptureIdlePolicy.checkIntervalSeconds)
+        idleTimer.setEventHandler { [weak self] in
+            self?.stopIdleCapture()
+        }
+        idleTimer.resume()
+        self.idleCaptureTimer = idleTimer
+
+        // Local escape from a curtain nobody remote is using: locking the Mac lowers it
+        // (see PrivacyCurtainLocalEscapePolicy).
+        sessionLockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.sessionDidLock()
+        }
+    }
+
+    /// Server queue only. Stops capture that has had no WebSocket viewer for too long.
+    private func stopIdleCapture() {
+        clientsLock.lock()
+        let viewers = wsClients.count
+        clientsLock.unlock()
+        let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+        let decision = CaptureIdlePolicy.evaluate(
+            captureWanted: capture.isCaptureWanted(),
+            viewers: viewers,
+            idleSince: captureIdleSince,
+            now: now
+        )
+        captureIdleSince = decision.idleSince
+        guard decision.stop else { return }
+        fputs("[BookCast] Stopping capture: no viewer for \(Int(CaptureIdlePolicy.idleStopSeconds))s\n", stderr)
+        BookCastAudit.session.notice("capture stopped: no viewer connected idle_s=\(Int(CaptureIdlePolicy.idleStopSeconds), privacy: .public)")
+        capture.stop()
+        broadcastStatus()
     }
 
     /// Binding attempts left before BookCast gives up on a port it cannot get.
@@ -933,6 +990,39 @@ final class BookCastServer: @unchecked Sendable {
         clientsLock.lock()
         defer { clientsLock.unlock() }
         return remoteViewersPaused
+    }
+
+    /// Whether a Privacy Curtain is up (or wanted), for the menu bar.
+    var privacyCurtainRequested: Bool {
+        input.privacyCurtainRequested
+    }
+
+    /// Menu-bar "Lock Screen": locks the session; the lock then lowers a curtain no viewer is
+    /// using (see `sessionDidLock`).
+    func lockScreenForOwner() {
+        let requested = input.requestSessionLock()
+        BookCastAudit.session.notice("owner locked the screen from the menu bar available=\(requested, privacy: .public)")
+    }
+
+    /// Main thread. macOS reported a session lock (Control-Command-Q, the lock key, the menu bar
+    /// or BookCast's own lock). Lowers a curtain no viewer is using once the lock is confirmed.
+    private func sessionDidLock() {
+        guard input.privacyCurtainRequested else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + PrivacyCurtainDisconnectPolicy.lockConfirmSeconds) { [weak self] in
+            guard let self else { return }
+            let locked = self.input.isSessionLocked()
+            self.clientsLock.lock()
+            let viewers = self.wsClients.count
+            self.clientsLock.unlock()
+            guard PrivacyCurtainLocalEscapePolicy.shouldLowerCurtainOnSessionLock(
+                sessionLocked: locked,
+                curtainRequested: self.input.privacyCurtainRequested,
+                remainingViewers: viewers
+            ) else { return }
+            fputs("[BookCast] Session locked with no viewer connected; lowering the Privacy Curtain\n", stderr)
+            BookCastAudit.session.notice("session locked locally, privacy curtain lowered")
+            self.input.setPrivacyCurtain(false)
+        }
     }
 
     /// Starts the Privacy Curtain disconnect grace period (see PrivacyCurtainDisconnectPolicy).
@@ -1391,7 +1481,9 @@ final class BookCastServer: @unchecked Sendable {
             let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
             let preset = (obj["preset"] as? String) ?? "desk"
             let (ok, msg) = input.applyDisplayPreset(preset)
-            if ok { capture.start() }
+            // Refresh capture for the new layout only if it was already running: this route
+            // must not start recording the screen with nobody watching.
+            if ok && capture.isCaptureWanted() { capture.restart() }
             let data = (try? JSONSerialization.data(withJSONObject: ["ok": ok, "preset": input.activePreset, "detail": msg])) ?? Data("{}".utf8)
             sendHTTP(session, status: ok ? "200 OK" : "500 Internal Server Error", contentType: "application/json", body: data, extraHeaders: ["Cache-Control": "no-store"])
             return
@@ -1599,6 +1691,10 @@ final class BookCastServer: @unchecked Sendable {
         session.sendText("{\"type\":\"auth_ok\"}")
         if wasEmpty {
             input.wakeDisplay()
+            capture.start()
+        } else if !capture.isCaptureWanted() {
+            // Others are watching but capture is off (for example after "Stop Sharing" on
+            // the Mac): a viewer joining asks for video, so start it again.
             capture.start()
         } else {
             capture.requestKeyframe()

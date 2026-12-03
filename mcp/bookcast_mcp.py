@@ -131,27 +131,92 @@ def check_config_file_permissions(p: Path) -> Optional[str]:
     return "can be read by other users and could not be changed to mode 0600"
 
 
+# Guardrails forced off while config.json exists but cannot be used, so a typo in a hand edit
+# never turns the agent API, agent input or clipboard reads back on. Mirrors
+# BookCastConfigStore.failClosedValues in Swift.
+CONFIG_FAIL_CLOSED: Dict[str, Any] = {
+    "agent_mcp_enabled": False,
+    "agent_allow_input": False,
+    "agent_allow_clipboard_read": False,
+}
+
+_config_warnings_shown: set = set()
+
+
+class ConfigNotSavedError(RuntimeError):
+    """save_config refused to write because the existing config.json cannot be parsed."""
+
+
+def _warn_config_once(message: str) -> None:
+    if message not in _config_warnings_shown:
+        _config_warnings_shown.add(message)
+        sys.stderr.write(f"[bookcast-mcp] {message}\n")
+
+
+def read_config_file(p: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """(values, problem). A missing or empty file gives (None, None); a file that exists but cannot
+    be read, is not valid JSON or does not hold a JSON object gives (None, why)."""
+    try:
+        text = p.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, None
+    except UnicodeDecodeError:
+        return None, "is not UTF-8 text"
+    except OSError:
+        return None, "cannot be read"
+    if not text.strip():
+        return None, None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        return None, f"is not valid JSON ({e.msg} at line {e.lineno}, column {e.colno})"
+    except ValueError:
+        return None, "is not valid JSON"
+    if not isinstance(data, dict):
+        return None, "does not hold a JSON object"
+    return data, None
+
+
+def config_load_problem() -> Optional[str]:
+    """Why config.json cannot be used (settings then fall back to defaults with the guardrails off),
+    or None when it is fine or missing."""
+    return read_config_file(config_path())[1]
+
+
 def load_config() -> Dict[str, Any]:
     merged = json.loads(json.dumps(DEFAULT_CONFIG))
     p = config_path()
     check_config_file_permissions(p)
-    try:
-        if p.exists():
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                merged.update(data)
-    except Exception:
-        pass
+    data, problem = read_config_file(p)
+    if problem:
+        merged.update(CONFIG_FAIL_CLOSED)
+        _warn_config_once(
+            f"ERROR: {display_config_path()} {problem}. Using defaults with the agent API, agent input and "
+            "clipboard reads turned off; settings are not saved over the file until it is fixed."
+        )
+    elif data:
+        merged.update(data)
     return merged
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
     """Write the config owner-only from the moment the file exists (it can hold agent_remote_token).
     BookCast's own ~/.config/bookcast is created, or tightened, to 0700; a directory picked with
-    BOOKCAST_CONFIG is created 0700 but otherwise left alone. Raises when the write fails."""
+    BOOKCAST_CONFIG is created 0700 but otherwise left alone. Raises when the write fails, and
+    raises ConfigNotSavedError instead of replacing a config.json that cannot be parsed (the
+    owner's presets and token would otherwise be lost to defaults)."""
     p = config_path()
+    problem = read_config_file(p)[1]
+    if problem:
+        raise ConfigNotSavedError(f"{display_config_path()} {problem}; fix or remove it on the Mac before changing settings")
     write_private_file(p, json.dumps(cfg, indent=2, sort_keys=True) + "\n",
                        tighten_directory=_same_path(p.parent, agent_token_file().parent))
+
+
+def _cfg_bool(cfg: Dict[str, Any], key: str, default: bool) -> bool:
+    """Only a JSON true or false counts (bool("false") would be True); anything else is the default."""
+    v = cfg.get(key, default)
+    return v if isinstance(v, bool) else default
 
 
 def redact_secrets(obj: Any) -> Any:
@@ -235,7 +300,12 @@ def is_agent_mcp_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
     if env:
         return env in ("1", "true", "yes", "on")
     c = cfg if cfg is not None else load_config()
-    return bool(c.get("agent_mcp_enabled", True))
+    v = c.get("agent_mcp_enabled", True)
+    if isinstance(v, bool):
+        return v
+    # Fail closed: a value that is not a JSON boolean keeps the agent API off
+    _warn_config_once(f"WARNING: agent_mcp_enabled in {display_config_path()} is not true or false; the agent API stays off until it is fixed")
+    return False
 
 
 def is_agent_input_allowed(cfg: Optional[Dict[str, Any]] = None) -> bool:
@@ -243,7 +313,7 @@ def is_agent_input_allowed(cfg: Optional[Dict[str, Any]] = None) -> bool:
     if env:
         return env in ("1", "true", "yes", "on")
     c = cfg if cfg is not None else load_config()
-    return bool(c.get("agent_allow_input", False))
+    return c.get("agent_allow_input") is True
 
 
 def is_agent_clipboard_read_allowed(cfg: Optional[Dict[str, Any]] = None) -> bool:
@@ -1263,9 +1333,9 @@ def build_standalone_status() -> Dict[str, Any]:
             "fps": _cfg_int(cfg, "default_fps", 60),
             "bitrate_mbps": _cfg_float(cfg, "default_bitrate_mbps", 10.0),
             "live_bitrate_mbps": _cfg_float(cfg, "default_bitrate_mbps", 10.0),
-            "adaptive_bitrate": bool(cfg.get("adaptive_bitrate", True)),
-            "sharp_text_2x": bool(cfg.get("default_sharp_text", False)),
-            "audio_enabled": bool(cfg.get("default_audio_enabled", False)),
+            "adaptive_bitrate": _cfg_bool(cfg, "adaptive_bitrate", True),
+            "sharp_text_2x": _cfg_bool(cfg, "default_sharp_text", False),
+            "audio_enabled": _cfg_bool(cfg, "default_audio_enabled", False),
             "configured_width": _cfg_int(cfg, "default_width", 1600),
             "configured_height": _cfg_int(cfg, "default_height", 900),
         },
@@ -1312,9 +1382,9 @@ def build_standalone_encoder() -> Dict[str, Any]:
         "fps": _cfg_int(cfg, "default_fps", 60),
         "bitrate_mbps": _cfg_float(cfg, "default_bitrate_mbps", 10.0),
         "live_bitrate_mbps": _cfg_float(cfg, "default_bitrate_mbps", 10.0),
-        "adaptive_bitrate": bool(cfg.get("adaptive_bitrate", True)),
-        "sharp_text_2x": bool(cfg.get("default_sharp_text", False)),
-        "audio_enabled": bool(cfg.get("default_audio_enabled", False)),
+        "adaptive_bitrate": _cfg_bool(cfg, "adaptive_bitrate", True),
+        "sharp_text_2x": _cfg_bool(cfg, "default_sharp_text", False),
+        "audio_enabled": _cfg_bool(cfg, "default_audio_enabled", False),
         "configured_width": _cfg_int(cfg, "default_width", 1600),
         "configured_height": _cfg_int(cfg, "default_height", 900),
     }
@@ -1340,6 +1410,12 @@ def build_standalone_diagnostics() -> Dict[str, Any]:
             )
         else:
             issues.append("displayplacer not installed (optional): install via 'brew install displayplacer'.")
+    config_problem = config_load_problem()
+    if config_problem:
+        issues.append(
+            f"{display_config_path()} {config_problem}: defaults are in use with the agent API, agent input and clipboard "
+            "reads off, and settings are not saved until the file is fixed."
+        )
     return {
         "ok": True,
         "mode": "standalone_fallback",
@@ -1352,6 +1428,7 @@ def build_standalone_diagnostics() -> Dict[str, Any]:
         "tailscale": ts,
         "token_source": detect_token_source(),
         "config_path": display_config_path(),
+        "config_error": config_problem or "",
         "actionable_issues": issues,
     }
 
@@ -1615,7 +1692,10 @@ def _dispatch_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Di
             cfg["default_virtual_display_profile"] = "16:9" if v in ("16:9", "16x9") else "phone"
             updated.append("default_virtual_display_profile")
 
-        save_config(cfg)
+        try:
+            save_config(cfg)
+        except ConfigNotSavedError as e:
+            return False, {"ok": False, "error": "config_not_saved", "detail": str(e)}
         return True, {"ok": True, "action": "set", "updated": updated, "config": sanitized_config(cfg)}
 
     if name == "bookcast_input":
@@ -1672,7 +1752,10 @@ def _dispatch_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Di
                 entry["description"] = args["description"].strip()[:200]
             presets[preset] = entry
             cfg["display_presets"] = presets
-            save_config(cfg)
+            try:
+                save_config(cfg)
+            except ConfigNotSavedError as e:
+                return False, {"ok": False, "error": "config_not_saved", "preset": preset, "detail": str(e)}
             return True, {"ok": True, "preset": preset, "detail": f"Saved display preset '{preset}' ({len(cleaned)} specs)"}
         if action == "apply" and args.get("args") is not None:
             # Only saved, validated presets run; an inline argument override is not accepted.
@@ -2561,6 +2644,53 @@ def run_self_test() -> int:
             _assert(owner_on["result"]["structuredContent"]["error"] == "confirmation_required", "file-set agent_allow_input is honoured (confirm acknowledgement still requested)")
             owner_cfg["agent_allow_input"] = False
             save_config(owner_cfg)
+
+            # 3a. A config.json that cannot be parsed fails closed and is never overwritten
+            _assert(
+                not is_agent_input_allowed({"agent_allow_input": "false"}) and not is_agent_input_allowed({"agent_allow_input": 1})
+                and is_agent_input_allowed({"agent_allow_input": True}),
+                "agent_allow_input accepts only a JSON true from the config file",
+            )
+            _assert(not is_agent_mcp_enabled({"agent_mcp_enabled": "false"}) and not is_agent_mcp_enabled({"agent_mcp_enabled": None}),
+                    "agent_mcp_enabled that is not a JSON boolean keeps the agent API off")
+            _assert(is_agent_mcp_enabled({}) and not is_agent_mcp_enabled({"agent_mcp_enabled": False}), "agent_mcp_enabled default and explicit false")
+            good_text = tmp_cfg.read_text(encoding="utf-8")
+            broken_text = good_text.rstrip().rstrip("}") + ',\n  "agent_mcp_enabled": false,\n}\n'
+            tmp_cfg.write_text(broken_text, encoding="utf-8")
+            broken_cfg = load_config()
+            _assert(
+                config_load_problem() is not None and "line" in (config_load_problem() or "")
+                and broken_cfg["agent_mcp_enabled"] is False and broken_cfg["agent_allow_input"] is False
+                and broken_cfg["agent_allow_clipboard_read"] is False and not is_agent_mcp_enabled(broken_cfg),
+                "a config.json with a JSON syntax error fails closed (agent API, input and clipboard reads off)",
+            )
+            os.environ["BOOKCAST_AGENT_MCP_ENABLED"] = "1"
+            try:
+                refused = _dispatch_standalone_tool("bookcast_config", {"action": "set", "default_fps": 30})
+                refused_preset = _dispatch_standalone_tool("bookcast_display_preset", {"action": "save", "preset": "kept", "args": ["id:1 res:1920x1080 hz:60"]})
+                diag_broken = build_standalone_diagnostics()
+            finally:
+                os.environ.pop("BOOKCAST_AGENT_MCP_ENABLED", None)
+            _assert(
+                refused[0] is False and refused[1]["error"] == "config_not_saved"
+                and refused_preset[0] is False and refused_preset[1]["error"] == "config_not_saved"
+                and tmp_cfg.read_text(encoding="utf-8") == broken_text,
+                "settings are not saved over a config.json that cannot be parsed",
+            )
+            _assert(bool(diag_broken["config_error"]) and any("not saved" in i for i in diag_broken["actionable_issues"]),
+                    "diagnostics report a config.json that cannot be parsed")
+            try:
+                save_config(broken_cfg)
+                _assert(False, "save_config refuses to replace an unparsable config.json")
+            except ConfigNotSavedError:
+                _assert(tmp_cfg.read_text(encoding="utf-8") == broken_text, "save_config refuses to replace an unparsable config.json")
+            tmp_cfg.write_text("[1, 2]\n", encoding="utf-8")
+            _assert(config_load_problem() == "does not hold a JSON object" and load_config()["agent_mcp_enabled"] is False,
+                    "a config.json that is not a JSON object fails closed")
+            tmp_cfg.write_text("", encoding="utf-8")
+            _assert(config_load_problem() is None and load_config()["agent_mcp_enabled"] is True, "an empty config.json counts as missing")
+            tmp_cfg.write_text(good_text, encoding="utf-8")
+            _assert(config_load_problem() is None and load_config()["host_name"] == "studio-mac", "the restored config.json is read again")
 
             # 3b. Helper-execution hardening: read-only executable path, validated preset arguments
             def _call(tool: str, arguments: Dict[str, Any]) -> Dict[str, Any]:

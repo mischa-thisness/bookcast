@@ -107,6 +107,9 @@ final class InputAndSystem: @unchecked Sendable {
     private var _activePreset = "desk"
 
     var onStateChanged: (() -> Void)?
+    /// Called on the main thread after curtain windows were created, so capture can refresh
+    /// its content filter and exclude them explicitly (see `CaptureEngine.refreshContentFilter`).
+    var onCurtainWindowsCreated: (() -> Void)?
 
     /// True only while curtain windows actually cover every screen, not merely when one was asked for.
     var privacyCurtainActive: Bool {
@@ -327,8 +330,12 @@ final class InputAndSystem: @unchecked Sendable {
         try? p.run()
     }
 
-    func setKeepAwake(_ enabled: Bool) {
+    /// Turns keep-awake on or off. Returns whether keep-awake is now in the requested state;
+    /// false means caffeinate could not be started (the reason is logged).
+    @discardableResult
+    func setKeepAwake(_ enabled: Bool) -> Bool {
         stateLock.lock()
+        var ok = true
         if enabled {
             if keepAwakeProc == nil || !(keepAwakeProc?.isRunning ?? false) {
                 let p = Process()
@@ -336,10 +343,16 @@ final class InputAndSystem: @unchecked Sendable {
                 // -w ties the assertion to BookCast's lifetime: caffeinate exits when BookCast does,
                 // including after a crash or a pkill, so the Mac is never left awake indefinitely.
                 p.arguments = ["-d", "-i", "-w", String(ProcessInfo.processInfo.processIdentifier)]
-                try? p.run()
-                keepAwakeProc = p
+                do {
+                    try p.run()
+                    keepAwakeProc = p
+                } catch {
+                    fputs("[BookCast] Could not start caffeinate for keep-awake: \(error)\n", stderr)
+                    keepAwakeProc = nil
+                    ok = false
+                }
             }
-            _keepAwakeActive = true
+            _keepAwakeActive = ok
         } else {
             keepAwakeProc?.terminate()
             keepAwakeProc = nil
@@ -347,6 +360,7 @@ final class InputAndSystem: @unchecked Sendable {
         }
         stateLock.unlock()
         onStateChanged?()
+        return ok
     }
 
     /// Raises or lowers the curtain. The windows are built before this returns, so
@@ -404,6 +418,10 @@ final class InputAndSystem: @unchecked Sendable {
         _curtainCoveredScreens = fresh.filter { $0.isVisible }.count
         _curtainScreenCount = screens.count
         stateLock.unlock()
+
+        if !fresh.isEmpty {
+            onCurtainWindowsCreated?()
+        }
     }
 
     // MARK: - Session lock (used when the last viewer leaves with the curtain up)
@@ -669,14 +687,18 @@ final class InputAndSystem: @unchecked Sendable {
         if let problem = Self.validateDisplayplacerArgs(cleaned) {
             return (false, problem)
         }
-        BookCastConfigStore.shared.update { cfg in
-            var presets = (cfg["display_presets"] as? [String: Any]) ?? [:]
-            var entry: [String: Any] = ["args": cleaned]
-            if let desc = description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
-                entry["description"] = String(desc.prefix(200))
+        do {
+            try BookCastConfigStore.shared.update { cfg in
+                var presets = (cfg["display_presets"] as? [String: Any]) ?? [:]
+                var entry: [String: Any] = ["args": cleaned]
+                if let desc = description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+                    entry["description"] = String(desc.prefix(200))
+                }
+                presets[key] = entry
+                cfg["display_presets"] = presets
             }
-            presets[key] = entry
-            cfg["display_presets"] = presets
+        } catch {
+            return (false, "Display preset '\(key)' was not saved: \(error)")
         }
         onStateChanged?()
         return (true, "Saved display preset '\(key)' (\(cleaned.count) display spec\(cleaned.count == 1 ? "" : "s"))")

@@ -39,6 +39,19 @@ final class PrivacyCurtainPolicyTests: XCTestCase {
         XCTAssertFalse(PrivacyCurtainDisconnectPolicy.shouldRetryLock(sessionLocked: false, attempt: 1, curtainRequested: false))
     }
 
+    func testLocalSessionLockLowersACurtainNobodyIsWatching() {
+        XCTAssertTrue(PrivacyCurtainLocalEscapePolicy.shouldLowerCurtainOnSessionLock(
+            sessionLocked: true, curtainRequested: true, remainingViewers: 0))
+        // The lock notification arrived but macOS does not report the session locked: fail closed.
+        XCTAssertFalse(PrivacyCurtainLocalEscapePolicy.shouldLowerCurtainOnSessionLock(
+            sessionLocked: false, curtainRequested: true, remainingViewers: 0))
+        // A connected viewer owns the curtain; a local lock does not lower it.
+        XCTAssertFalse(PrivacyCurtainLocalEscapePolicy.shouldLowerCurtainOnSessionLock(
+            sessionLocked: true, curtainRequested: true, remainingViewers: 1))
+        XCTAssertFalse(PrivacyCurtainLocalEscapePolicy.shouldLowerCurtainOnSessionLock(
+            sessionLocked: true, curtainRequested: false, remainingViewers: 0))
+    }
+
     func testGracePeriodIsShortButAllowsAReconnect() {
         XCTAssertGreaterThanOrEqual(PrivacyCurtainDisconnectPolicy.graceSeconds, 10)
         XCTAssertLessThanOrEqual(PrivacyCurtainDisconnectPolicy.graceSeconds, 120)

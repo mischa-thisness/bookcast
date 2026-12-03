@@ -32,3 +32,10 @@ Thank you for contributing to **BookCast**!
 - **Pinned CI Actions:** Workflow actions are pinned to full commit SHAs with the release tag in a comment, the workflow token is read-only (`permissions: contents: read`), and Dependabot (`.github/dependabot.yml`) proposes pin updates weekly. Keep new actions pinned the same way.
 - **Keep Embedded Swift MCP & Python MCP in 1:1 Parity:** Any new tool, resource, prompt, or safety guardrail added to `Sources/BookCastAgentServer.swift` should be mirrored in `mcp/bookcast_mcp.py`, `mcp/README.md`, `skills/bookcast/SKILL.md`, and `llms.txt`.
 - **Preserve Safety Guardrails:** Never relax the Bearer-token requirement on agent routes (loopback included), browser `Origin:` rejection (`403`), `Cache-Control: no-store`, secret redaction, or the opt-in `agent_allow_input` input gate. Never make `agent_allow_input`, `agent_allow_clipboard_read`, `agent_mcp_enabled`, `agent_remote_token`, or `displayplacer_path` writable through MCP/REST, and never treat the caller-supplied `confirm` flag as an approval.
+
+## Manual Device Checks
+
+Some behaviour can only be checked on a real Mac. Before a release, and after changing capture or the Privacy Curtain, check on each supported macOS version (14, 15.4 or later, 26):
+
+- **Privacy Curtain stays out of the stream:** connect the PWA, start capture, then enable the curtain. The Mac's screens must go black while the phone keeps showing the desktop. Repeat with the curtain enabled before the first viewer connects, and after attaching a display. The log should show `Capture content filter refreshed` when the curtain goes up.
+- **Local escape:** enable the curtain through the agent API with no viewer connected, then press Control-Command-Q. After unlocking, the curtain must be gone.

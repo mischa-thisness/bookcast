@@ -50,7 +50,7 @@ Licensed under the [MIT License](LICENSE).
 
 - **Headless / Clamshell Virtual Displays & System Controls (`Sources/VirtualDisplayManager.swift`, `Sources/InputAndSystem.swift`):**
   - Zero-dependency native `CGVirtualDisplay` creating 120Hz HiDPI virtual screens on demand: **20:9 Mobile OLED** (`1496×672 @2x = 2992×1344 @120Hz`) and **16:9 Desktop** (`1920×1080 @2x = 3840×2160 @120Hz`).
-  - **Native Privacy Curtain:** Borderless black `NSWindow` overlays with `sharingType = .none` across physical monitors so local screens go completely dark while remote viewers still see the live desktop. Displays attached later are covered too, and if the last viewer disconnects the curtain stays up and the Mac locks after 30 seconds without a reconnect (see `SECURITY.md`).
+  - **Native Privacy Curtain:** Borderless black `NSWindow` overlays across physical monitors so local screens go completely dark while remote viewers still see the live desktop. The capture filter excludes BookCast as an application (and is refreshed when the curtain windows appear), with `sharingType = .none` as a second layer, because some macOS releases capture `.none` windows anyway. Displays attached later are covered too, and if the last viewer disconnects the curtain stays up and the Mac locks after 30 seconds without a reconnect. At the Mac, locking the screen (Control-Command-Q or the menu-bar **Lock Screen** item) lowers a curtain no viewer is using (see `SECURITY.md`).
   - Config-driven `displayplacer` presets (`phone`, `desk`, or custom layouts) that automatically adapt across docked, undocked, and clamshell topologies.
   - `caffeinate` display wake pulses & persistent keep-awake, plus bidirectional `NSPasteboard` clipboard sync.
 
@@ -107,7 +107,7 @@ python3 mcp/bookcast_mcp.py --print-config [http|stdio|claude|cursor|antigravity
 | Tool | Read-Only | Controls |
 |---|---|---|
 | `bookcast_status` | Yes | Port, WS/SSE clients, capture state, codec/fps/bitrate/sharp-text, displays, virtual display, curtain, awake, TCC permissions, guardrails |
-| `bookcast_stream` | No | `start`, `stop`, `restart`, `set_encoder`, `request_keyframe`, `status` (`h264`/`hevc`, `15`–`120` fps, bitrate Mbps, `sharp_text_2x`, `audio_enabled`) |
+| `bookcast_stream` | No | `start`, `stop`, `restart`, `set_encoder`, `request_keyframe`, `status` (`h264`/`hevc`, `15`–`120` fps, bitrate Mbps, `sharp_text_2x`, `audio_enabled`); capture started with no viewer connected stops by itself after 60 s |
 | `bookcast_virtual_display` | No | `enable` (`phone`/`pixel` 20:9 or `16:9` 120Hz HiDPI), `disable`, `toggle`, `status` via `CGVirtualDisplay` |
 | `bookcast_display_preset` | No *(Destructive)* | `apply` a saved preset by name, `list`, or `save` physical display presets (`phone`, `desk`, or custom validated `displayplacer` display specs; no inline arguments on `apply`) |
 | `bookcast_privacy_curtain` | No *(Destructive)* | `enable`, `disable`, `toggle`, `status` for native `NSWindow` (`sharingType = .none`) Privacy Curtain |
@@ -166,6 +166,8 @@ See [mcp/README.md](mcp/README.md) for full schemas, Bearer auth details, and se
   <img src="docs/assets/architecture.png" alt="BookCast Architecture & Signal Flow" width="100%" />
 </p>
 <!-- sovereign-studio:arch:end -->
+
+**Capture lifecycle.** Capture starts when the first viewer connects and stops when the last one leaves; capture an agent or the REST API started with no viewer connected stops by itself after 60 seconds. Starts, stops and setting changes run one at a time, so a quick connect-and-disconnect cannot leave the screen recording. If ScreenCaptureKit ends the stream (a display was unplugged or the Mac slept), BookCast restarts it with backoff while capture is wanted, and it also restarts when the captured display is removed, changes size, or a pinned virtual display appears. Choosing **Stop Sharing** in the macOS menu bar is honoured: capture stays off and viewers get a message until a viewer changes a stream setting or reconnects.
 
 ---
 
@@ -311,6 +313,8 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/book
 ```
 
 `capture_excluded_bundle_ids` lists bundle IDs of apps (for example `["com.apple.mail"]`) whose windows and audio are left out of the stream; it applies the next time capture starts and can only be changed in the config file. Only apps already running when capture starts are excluded: an app opened later appears in the stream until capture restarts (for example after the viewer reconnects), so open excluded apps first.
+
+If `config.json` exists but cannot be parsed (for example a trailing comma left by a hand edit), BookCast and `bookcast_mcp.py` log an error, list it under `actionable_issues` and `config_error` in diagnostics, and run on the defaults with `agent_mcp_enabled`, `agent_allow_input` and `agent_allow_clipboard_read` forced off. They also refuse to save settings or presets over the file (`config_not_saved`), so your presets and `agent_remote_token` are kept until you fix it. The guardrail keys count only as JSON `true` or `false`: any other value for `agent_mcp_enabled` keeps the agent API off.
 
 ### Setting Up Custom `displayplacer` Presets
 

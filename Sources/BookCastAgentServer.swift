@@ -608,7 +608,9 @@ final class BookCastAgentServer: @unchecked Sendable {
             let applied = applyEncoderFields(restartIfRunning: false)
             capture.start()
             stateBroadcastHandler()
-            return (true, ["ok": true, "action": "start", "applied": applied, "encoder": buildEncoderSnapshot()])
+            var result: [String: Any] = ["ok": true, "action": "start", "applied": applied, "encoder": buildEncoderSnapshot()]
+            result.merge(viewerlessCaptureNotice()) { _, new in new }
+            return (true, result)
         case "stop":
             capture.stop()
             stateBroadcastHandler()
@@ -617,7 +619,9 @@ final class BookCastAgentServer: @unchecked Sendable {
             let applied = applyEncoderFields(restartIfRunning: false)
             capture.restart()
             stateBroadcastHandler()
-            return (true, ["ok": true, "action": "restart", "applied": applied, "encoder": buildEncoderSnapshot()])
+            var result: [String: Any] = ["ok": true, "action": "restart", "applied": applied, "encoder": buildEncoderSnapshot()]
+            result.merge(viewerlessCaptureNotice()) { _, new in new }
+            return (true, result)
         case "set_encoder":
             let applied = applyEncoderFields(restartIfRunning: true)
             stateBroadcastHandler()
@@ -628,6 +632,18 @@ final class BookCastAgentServer: @unchecked Sendable {
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["status", "start", "stop", "restart", "set_encoder", "request_keyframe"]])
         }
+    }
+
+    /// Fields added to a start/restart result: how many viewers are connected and, when there
+    /// are none, that capture stops by itself after CaptureIdlePolicy.idleStopSeconds.
+    private func viewerlessCaptureNotice() -> [String: Any] {
+        let viewers = activeClientCountsProvider().ws
+        guard viewers == 0 else { return ["viewers": viewers] }
+        return [
+            "viewers": 0,
+            "auto_stop_without_viewers_s": Int(CaptureIdlePolicy.idleStopSeconds),
+            "note": "No viewer is connected. Capture stops by itself after \(Int(CaptureIdlePolicy.idleStopSeconds)) seconds without a viewer.",
+        ]
     }
 
     private func executeVirtualDisplay(_ args: [String: Any]) -> (Bool, [String: Any]) {
@@ -771,9 +787,12 @@ final class BookCastAgentServer: @unchecked Sendable {
             input.wakeDisplay()
             return (true, ["ok": true, "action": "wake", "keep_awake": input.keepAwakeActive, "detail": "Triggered caffeinate -u -t 5 user-activity wake pulse"])
         case "keep_awake_on", "enable", "on":
-            input.setKeepAwake(true)
+            let started = input.setKeepAwake(true)
             stateBroadcastHandler()
-            return (true, ["ok": true, "action": "keep_awake_on", "keep_awake": true])
+            if !started {
+                return (false, ["ok": false, "action": "keep_awake_on", "keep_awake": false, "error": "keep_awake_failed"])
+            }
+            return (true, ["ok": true, "action": "keep_awake_on", "keep_awake": input.keepAwakeActive])
         case "keep_awake_off", "disable", "off":
             input.setKeepAwake(false)
             stateBroadcastHandler()
@@ -962,7 +981,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         }
 
         var updatedKeys: [String] = []
-        BookCastConfigStore.shared.update { cfg in
+        let applyArgs: (inout [String: Any]) -> Void = { cfg in
             if let hn = args["host_name"] as? String {
                 cfg["host_name"] = String(hn.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxHostNameChars))
                 updatedKeys.append("host_name")
@@ -999,6 +1018,16 @@ final class BookCastAgentServer: @unchecked Sendable {
                 cfg["default_virtual_display_profile"] = VirtualDisplayManager.normalizeProfile(vdp)
                 updatedKeys.append("default_virtual_display_profile")
             }
+        }
+        do {
+            try BookCastConfigStore.shared.update(applyArgs)
+        } catch {
+            return (false, [
+                "ok": false,
+                "error": "config_not_saved",
+                "detail": "\(error)",
+                "hint": "Nothing was changed. Fix ~/.config/bookcast/config.json on the Mac (see bookcast_diagnostics), then try again.",
+            ])
         }
 
         stateBroadcastHandler()
@@ -1222,6 +1251,10 @@ final class BookCastAgentServer: @unchecked Sendable {
         if !indexPresent {
             issues.append("PWA index.html missing in resources directory: \(BookCastConfigStore.displayPath(resourceDir))")
         }
+        let configProblem = BookCastConfigStore.shared.configLoadProblem()
+        if let configProblem {
+            issues.append("\(BookCastConfigStore.shared.displayConfigPath) \(configProblem): defaults are in use with the agent API, agent input and clipboard reads off, and settings are not saved until the file is fixed.")
+        }
 
         return [
             "ok": true,
@@ -1244,6 +1277,8 @@ final class BookCastAgentServer: @unchecked Sendable {
             "displayplacer": dp,
             "tailscale": ts,
             "token_source": tokenSource,
+            "config_path": BookCastConfigStore.shared.displayConfigPath,
+            "config_error": configProblem ?? "",
             "resources": [
                 "path": BookCastConfigStore.displayPath(resourceDir),
                 "index_html_present": indexPresent,

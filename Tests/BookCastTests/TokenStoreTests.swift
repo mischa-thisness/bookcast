@@ -69,7 +69,7 @@ final class TokenStoreTests: XCTestCase {
         XCTAssertEqual(try posixPermissions(of: credentials), 0o700, "a new credentials directory is owner-only")
 
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: credentials.path)
-        makeStore().update { $0["default_fps"] = 30 }
+        try makeStore().update { $0["default_fps"] = 30 }
         XCTAssertEqual(try posixPermissions(of: credentials), 0o700, "a config save tightens a directory older versions left at 0755")
         XCTAssertEqual(try posixPermissions(of: configURL), 0o600)
 
@@ -109,6 +109,17 @@ final class TokenStoreTests: XCTestCase {
         XCTAssertEqual(AuthTokenFile.load(store.tokenFileURL(.server)), .value(resolved.value))
         XCTAssertEqual(try posixPermissions(of: store.tokenFileURL(.server)), 0o600)
         XCTAssertEqual(try store.loadOrCreateAuthToken().value, resolved.value, "the second run reads the same token")
+    }
+
+    func testAServerTokenThatCannotBeSavedIsReportedAsInMemory() throws {
+        // A regular file where the credentials directory should be makes every write fail
+        let blocker = scratch.url.appendingPathComponent("not-a-directory")
+        try Data("x".utf8).write(to: blocker)
+        let store = BookCastConfigStore(configURL: configURL, credentialsDirectory: blocker.appendingPathComponent("bookcast", isDirectory: true))
+        let resolved = try store.loadOrCreateAuthToken()
+        XCTAssertEqual(resolved.value.count, 64)
+        XCTAssertTrue(resolved.source.hasPrefix("in memory only"), "the source must not claim the token file: \(resolved.source)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.tokenFileURL(.server).path))
     }
 
     func testTheLegacySharedTokenFileIsNotRead() throws {
