@@ -51,3 +51,17 @@ enum PrivacyCurtainDisconnectPolicy {
         !sessionLocked && curtainRequested && attempt < maxLockAttempts
     }
 }
+
+/// How a person at the Mac gets rid of a Privacy Curtain nobody remote is using.
+///
+/// The curtain windows ignore the mouse and sit above the menu bar, so a curtain raised by an
+/// agent with no viewer connected would otherwise leave black screens and no way out. The local
+/// escape is to lock the Mac with the usual shortcut (Control-Command-Q, the lock key or the
+/// menu-bar "Lock Screen" item): once macOS reports the session locked, the curtain is lowered.
+/// Nothing is revealed, because the lock screen now hides the desktop and unlocking needs the
+/// account password. While a viewer is connected the curtain stays up; that viewer controls it.
+enum PrivacyCurtainLocalEscapePolicy {
+    static func shouldLowerCurtainOnSessionLock(sessionLocked: Bool, curtainRequested: Bool, remainingViewers: Int) -> Bool {
+        sessionLocked && curtainRequested && remainingViewers == 0
+    }
+}

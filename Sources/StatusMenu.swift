@@ -2,7 +2,8 @@ import AppKit
 import Foundation
 
 /// Menu-bar item for the owner at the Mac: shows that BookCast is running and how many viewers
-/// are connected, lists them, and can disconnect everyone, refuse new viewers, or quit.
+/// are connected, lists them, and can disconnect everyone, refuse new viewers, lock the screen,
+/// or quit.
 /// Every action here is written to the session audit log (see `BookCastAudit`).
 final class StatusMenuController: NSObject, NSMenuDelegate {
     private let server: BookCastServer
@@ -72,6 +73,13 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         pause.state = snapshot.paused ? .on : .off
         menu.addItem(pause)
 
+        // Same effect as Control-Command-Q. The lock also lowers a Privacy Curtain that no viewer
+        // is using, so the person at the Mac unlocks with the password and gets the desktop back.
+        let lockTitle = server.privacyCurtainRequested ? "Lock Screen (Lowers Privacy Curtain)" : "Lock Screen"
+        let lock = NSMenuItem(title: lockTitle, action: #selector(lockScreen), keyEquivalent: "")
+        lock.target = self
+        menu.addItem(lock)
+
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit BookCast", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
@@ -91,6 +99,10 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
     @objc private func togglePause() {
         let paused = server.connectedClientsSnapshot().paused
         server.setRemoteViewersPaused(!paused)
+    }
+
+    @objc private func lockScreen() {
+        server.lockScreenForOwner()
     }
 
     @objc private func quit() {

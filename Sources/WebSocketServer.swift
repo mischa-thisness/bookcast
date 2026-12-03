@@ -659,6 +659,8 @@ final class BookCastServer: @unchecked Sendable {
     private var curtainHoldGeneration: UInt64 = 0
     /// Set from the menu bar (under clientsLock): new PWA logins are refused until it is cleared.
     private var remoteViewersPaused = false
+    /// Observer for macOS session-lock notifications (the local Privacy Curtain escape).
+    private var sessionLockObserver: NSObjectProtocol?
     /// Called on the server queue whenever a viewer or agent event stream connects or disconnects.
     var onClientsChanged: (() -> Void)?
     private let startedAt = Date()
@@ -758,6 +760,16 @@ final class BookCastServer: @unchecked Sendable {
         }
         idleTimer.resume()
         self.idleCaptureTimer = idleTimer
+
+        // Local escape from a curtain nobody remote is using: locking the Mac lowers it
+        // (see PrivacyCurtainLocalEscapePolicy).
+        sessionLockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.sessionDidLock()
+        }
     }
 
     /// Server queue only. Stops capture that has had no WebSocket viewer for too long.
@@ -978,6 +990,39 @@ final class BookCastServer: @unchecked Sendable {
         clientsLock.lock()
         defer { clientsLock.unlock() }
         return remoteViewersPaused
+    }
+
+    /// Whether a Privacy Curtain is up (or wanted), for the menu bar.
+    var privacyCurtainRequested: Bool {
+        input.privacyCurtainRequested
+    }
+
+    /// Menu-bar "Lock Screen": locks the session; the lock then lowers a curtain no viewer is
+    /// using (see `sessionDidLock`).
+    func lockScreenForOwner() {
+        let requested = input.requestSessionLock()
+        BookCastAudit.session.notice("owner locked the screen from the menu bar available=\(requested, privacy: .public)")
+    }
+
+    /// Main thread. macOS reported a session lock (Control-Command-Q, the lock key, the menu bar
+    /// or BookCast's own lock). Lowers a curtain no viewer is using once the lock is confirmed.
+    private func sessionDidLock() {
+        guard input.privacyCurtainRequested else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + PrivacyCurtainDisconnectPolicy.lockConfirmSeconds) { [weak self] in
+            guard let self else { return }
+            let locked = self.input.isSessionLocked()
+            self.clientsLock.lock()
+            let viewers = self.wsClients.count
+            self.clientsLock.unlock()
+            guard PrivacyCurtainLocalEscapePolicy.shouldLowerCurtainOnSessionLock(
+                sessionLocked: locked,
+                curtainRequested: self.input.privacyCurtainRequested,
+                remainingViewers: viewers
+            ) else { return }
+            fputs("[BookCast] Session locked with no viewer connected; lowering the Privacy Curtain\n", stderr)
+            BookCastAudit.session.notice("session locked locally, privacy curtain lowered")
+            self.input.setPrivacyCurtain(false)
+        }
     }
 
     /// Starts the Privacy Curtain disconnect grace period (see PrivacyCurtainDisconnectPolicy).
