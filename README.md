@@ -57,6 +57,7 @@ Licensed under the [MIT License](LICENSE).
 - **Installable Zero-Build Mobile WebCodecs PWA (`Resources/`):**
   - Hardware-decoded Chrome `WebCodecs` `VideoDecoder` (H.264 + auto-probed HEVC) + Web Audio PCM16 playback.
   - Polished macOS-style **Trackpad** & **Direct Touch** modes: non-linear pointer acceleration, double- and triple-tap clicks, double-tap-and-move drag, 2-finger right-click, 2-finger inertial scroll, midpoint-anchored pinch-zoom & pan, 3-finger swipe Spaces / Mission Control, and a sticky macOS modifier bar (`⌘ ⌥ ⌃ ⇧`).
+  - Direct Touch: hold a finger still for about half a second to press and drag (move windows, select text). A desktop browser's mouse positions the Mac's pointer directly in either mode: hovering moves it, and the left, middle and right buttons (with their drags) map to the Mac's.
   - Hardware (Bluetooth or desktop) keyboards send the physical key (`KeyboardEvent.code`), so shifted symbols and punctuation type through the Mac's own keyboard layout, as with a keyboard plugged into the Mac; characters with no key code fall back to Unicode text, and an unsupported key shows a notice instead of being dropped.
 
 ---

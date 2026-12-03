@@ -181,7 +181,18 @@ final class InputAndSystem: @unchecked Sendable {
         return cursorPos
     }
 
-    func moveAbsolute(nx: Double, ny: Double, bounds: CGRect) {
+    /// Event type and button for pointer motion: a drag while `draggingButton` ("left",
+    /// "right" or "middle") is held, a plain move otherwise.
+    static func motionEvent(draggingButton: String?) -> (CGEventType, CGMouseButton) {
+        switch draggingButton {
+        case "left": return (.leftMouseDragged, .left)
+        case "right": return (.rightMouseDragged, .right)
+        case "middle": return (.otherMouseDragged, .center)
+        default: return (.mouseMoved, .left)
+        }
+    }
+
+    func moveAbsolute(nx: Double, ny: Double, bounds: CGRect, draggingButton: String? = nil) {
         let x = bounds.origin.x + max(0.0, min(1.0, nx)) * bounds.size.width
         let y = bounds.origin.y + max(0.0, min(1.0, ny)) * bounds.size.height
         let pt = CGPoint(x: x, y: y)
@@ -189,7 +200,8 @@ final class InputAndSystem: @unchecked Sendable {
         cursorPos = pt
         stateLock.unlock()
         CGWarpMouseCursorPosition(pt)
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        let (eventType, btn) = Self.motionEvent(draggingButton: draggingButton)
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: pt, mouseButton: btn) {
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -202,19 +214,7 @@ final class InputAndSystem: @unchecked Sendable {
         stateLock.lock()
         cursorPos = pt
         stateLock.unlock()
-        let eventType: CGEventType
-        let btn: CGMouseButton
-        switch draggingButton {
-        case "left":
-            eventType = .leftMouseDragged
-            btn = .left
-        case "right":
-            eventType = .rightMouseDragged
-            btn = .right
-        default:
-            eventType = .mouseMoved
-            btn = .left
-        }
+        let (eventType, btn) = Self.motionEvent(draggingButton: draggingButton)
         if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: pt, mouseButton: btn) {
             ev.setDoubleValueField(.mouseEventDeltaX, value: dx)
             ev.setDoubleValueField(.mouseEventDeltaY, value: dy)

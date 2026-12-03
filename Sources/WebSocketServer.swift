@@ -1752,7 +1752,8 @@ final class BookCastServer: @unchecked Sendable {
             }
         case "mouse_move":
             if let nx = msg["nx"] as? Double, let ny = msg["ny"] as? Double {
-                input.moveAbsolute(nx: nx, ny: ny, bounds: bounds)
+                // A held button (desktop mouse, or a Direct Touch long-press) makes it a drag.
+                input.moveAbsolute(nx: nx, ny: ny, bounds: bounds, draggingButton: msg["drag"] as? String)
             } else if let dx = msg["dx"] as? Double, let dy = msg["dy"] as? Double {
                 input.moveRelative(dx: dx, dy: dy, bounds: bounds, draggingButton: msg["drag"] as? String)
             }

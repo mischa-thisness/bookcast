@@ -460,6 +460,10 @@
   let pendingDX = 0, pendingDY = 0;
   const TAP_SLOP_PX = 14;
   const DOUBLE_TAP_MS = 260;
+  // Direct Touch mode: holding one finger still for LONG_PRESS_MS presses the left button
+  // there, so the finger can then drag windows or select text.
+  const LONG_PRESS_MS = 450;
+  let longPressTimer = 0;
   let lastPinchDist = 0;
   let lastMidX = 0, lastMidY = 0;
   let threeStartX = 0, threeStartY = 0, threeTriggered = false;
@@ -481,9 +485,54 @@
     momentumRAF = requestAnimationFrame(runMomentum);
   }
 
+  function cancelLongPress() {
+    if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = 0; }
+  }
+
+  // A desktop mouse (pointerType "mouse") positions the Mac's pointer absolutely in either
+  // mode: hovering moves it, and the left, middle and right buttons press their Mac
+  // counterparts (chorded presses arrive as pointermove events with a changed button).
+  const mouseHeld = new Set();
+  let mouseClicks = 0, mouseLastUp = 0;
+
+  function mouseDragButton() {
+    for (const name of ["left", "right", "middle"]) if (mouseHeld.has(name)) return name;
+    return null;
+  }
+
+  function mouseButtonChange(e, down) {
+    const b = Core.mouseButton(e.button);
+    if (!b) return;
+    const { nx, ny } = normCoords(e.clientX, e.clientY);
+    if (down) {
+      if (mouseHeld.has(b.name)) return;
+      if (mouseHeld.size === 0) {
+        mouseClicks = Core.nextClickCount(mouseClicks, performance.now() - mouseLastUp, 500);
+      }
+      mouseHeld.add(b.name);
+      sendJSON({ type: "mouse_down", button: b.name, clicks: mouseClicks, nx, ny });
+    } else {
+      if (!mouseHeld.delete(b.name)) return;
+      sendJSON({ type: "mouse_up", button: b.name, clicks: mouseClicks, nx, ny });
+      if (mouseHeld.size === 0) mouseLastUp = performance.now();
+    }
+  }
+
+  function releaseMouseButtons() {
+    for (const name of Array.from(mouseHeld)) sendJSON({ type: "mouse_up", button: name });
+    mouseHeld.clear();
+  }
+
   const stage = document.getElementById("stage");
+  stage.addEventListener("contextmenu", (e) => e.preventDefault());
+
   stage.addEventListener("pointerdown", (e) => {
     if (e.target !== stage && e.target !== canvas) return;
+    if (e.pointerType === "mouse") {
+      stage.setPointerCapture(e.pointerId);
+      mouseButtonChange(e, true);
+      return;
+    }
     stopMomentum();
     stage.setPointerCapture(e.pointerId);
     touches.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY });
@@ -496,9 +545,21 @@
       if (inputMode === "trackpad" && performance.now() - lastTapTime < DOUBLE_TAP_MS) {
         pressPending = Core.nextClickCount(tapCount, performance.now() - lastTapTime, DOUBLE_TAP_MS);
         pendingDX = 0; pendingDY = 0;
+      } else if (inputMode === "touch") {
+        const startX = e.clientX, startY = e.clientY;
+        cancelLongPress();
+        longPressTimer = setTimeout(() => {
+          longPressTimer = 0;
+          if (touches.size !== 1 || maxTouches !== 1 || movedDist >= TAP_SLOP_PX || dragging) return;
+          dragging = true;
+          const { nx, ny } = normCoords(startX, startY);
+          sendJSON({ type: "mouse_down", button: "left", nx, ny });
+          if (navigator.vibrate) navigator.vibrate(10);
+        }, LONG_PRESS_MS);
       }
     } else if (touches.size === 2) {
       pressPending = 0; // a second finger makes it a scroll, pinch or right-click instead
+      cancelLongPress();
       const pts = Array.from(touches.values());
       lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       lastMidX = (pts[0].x + pts[1].x) * 0.5;
@@ -512,6 +573,18 @@
   });
 
   stage.addEventListener("pointermove", (e) => {
+    if (e.pointerType === "mouse") {
+      // Hovering over the toolbar or drawer must not move the Mac's pointer.
+      if (mouseHeld.size === 0 && e.target !== stage && e.target !== canvas) return;
+      // e.button is -1 for plain movement and names the button for a chorded press/release.
+      if (e.button >= 0) {
+        const b = Core.mouseButton(e.button);
+        if (b) mouseButtonChange(e, (e.buttons & b.bit) !== 0);
+      }
+      const { nx, ny } = normCoords(e.clientX, e.clientY);
+      sendJSON({ type: "mouse_move", nx, ny, drag: mouseDragButton() });
+      return;
+    }
     const prev = touches.get(e.pointerId);
     if (!prev) return;
     const dx = e.clientX - prev.x;
@@ -537,8 +610,9 @@
           sendJSON({ type: "mouse_move", dx: dx * accel, dy: dy * accel, drag: dragging ? "left" : null });
         }
       } else {
+        if (movedDist >= TAP_SLOP_PX) cancelLongPress();
         const { nx, ny } = normCoords(e.clientX, e.clientY);
-        sendJSON({ type: "mouse_move", nx, ny });
+        sendJSON({ type: "mouse_move", nx, ny, drag: dragging ? "left" : null });
       }
     } else if (touches.size === 2 && maxTouches === 2) {
       const pts = Array.from(touches.values());
@@ -595,14 +669,24 @@
   });
 
   stage.addEventListener("pointerup", (e) => {
+    if (e.pointerType === "mouse") {
+      mouseButtonChange(e, false);
+      return;
+    }
     const countBefore = touches.size;
     const t = touches.get(e.pointerId);
     touches.delete(e.pointerId);
     const dur = performance.now() - gestureStart;
+    if (touches.size === 0) cancelLongPress();
 
     if (dragging && touches.size === 0) {
       dragging = false;
-      sendJSON({ type: "mouse_up", button: "left" });
+      if (inputMode === "touch") {
+        const { nx, ny } = normCoords(e.clientX, e.clientY);
+        sendJSON({ type: "mouse_up", button: "left", nx, ny });
+      } else {
+        sendJSON({ type: "mouse_up", button: "left" });
+      }
       maxTouches = 0;
       lastTapTime = 0; // a drag ends the click sequence
       tapCount = 0;
@@ -647,9 +731,14 @@
   });
 
   stage.addEventListener("pointercancel", (e) => {
+    if (e.pointerType === "mouse") {
+      releaseMouseButtons();
+      return;
+    }
     touches.delete(e.pointerId);
     if (touches.size === 0) {
       pressPending = 0;
+      cancelLongPress();
       if (dragging) { dragging = false; sendJSON({ type: "mouse_up", button: "left" }); }
       maxTouches = 0;
     }
@@ -657,7 +746,8 @@
 
   stage.addEventListener("wheel", (e) => {
     e.preventDefault();
-    sendJSON({ type: "scroll", dx: -e.deltaX, dy: -e.deltaY });
+    const { dx, dy } = Core.wheelPixels(e.deltaX, e.deltaY, e.deltaMode, window.innerHeight);
+    sendJSON({ type: "scroll", dx: -dx, dy: -dy });
   }, { passive: false });
 
   // Physical / Bluetooth keyboard support

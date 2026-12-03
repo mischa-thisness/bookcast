@@ -204,3 +204,17 @@ test("nextClickCount continues a tap sequence inside the window and caps at a tr
   assert.equal(core.nextClickCount(2, 260, 260), 1);
   assert.equal(core.nextClickCount(1, -5, 260), 1);
 });
+
+test("mouseButton maps PointerEvent button indexes to Mac buttons and buttons bits", () => {
+  assert.deepEqual(core.mouseButton(0), { name: "left", bit: 1 });
+  assert.deepEqual(core.mouseButton(1), { name: "middle", bit: 4 });
+  assert.deepEqual(core.mouseButton(2), { name: "right", bit: 2 });
+  assert.equal(core.mouseButton(3), null);
+  assert.equal(core.mouseButton(-1), null);
+});
+
+test("wheelPixels scales line and page deltas to pixels", () => {
+  assert.deepEqual(core.wheelPixels(2, -3, 0, 800), { dx: 2, dy: -3 });
+  assert.deepEqual(core.wheelPixels(0, 3, 1, 800), { dx: 0, dy: 48 });
+  assert.deepEqual(core.wheelPixels(0, 1, 2, 800), { dx: 0, dy: 800 });
+});

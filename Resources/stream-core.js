@@ -128,6 +128,25 @@
     return 1;
   }
 
+  // PointerEvent.button index to the Mac button name and its PointerEvent.buttons bit.
+  // Back/forward (3, 4) and anything else have no Mac counterpart here and return null.
+  const MOUSE_BUTTONS = [
+    { name: "left", bit: 1 },
+    { name: "middle", bit: 4 },
+    { name: "right", bit: 2 },
+  ];
+  function mouseButton(index) {
+    return MOUSE_BUTTONS[index] || null;
+  }
+
+  // Converts wheel deltas to pixels. Firefox and some mice report lines (deltaMode 1) or
+  // pages (deltaMode 2) instead of pixels (0); a line is taken as 16 px, a page as the
+  // viewport height.
+  function wheelPixels(deltaX, deltaY, deltaMode, pageHeight) {
+    const unit = deltaMode === 1 ? 16 : deltaMode === 2 ? Math.max(1, pageHeight || 0) : 1;
+    return { dx: deltaX * unit, dy: deltaY * unit };
+  }
+
   return Object.freeze({
     PACKET_H264,
     PACKET_PCM16,
@@ -141,5 +160,7 @@
     keyMessage,
     compositionEdit,
     nextClickCount,
+    mouseButton,
+    wheelPixels,
   });
 });
