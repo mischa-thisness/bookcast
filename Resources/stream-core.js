@@ -191,6 +191,30 @@
     return null;
   }
 
+  // The "config" message fields for one settings-drawer control. Only the changed setting
+  // is sent, so the Mac keeps every other value (from config.json, an agent or another
+  // viewer). Returns null for an empty or malformed value, which must not be sent.
+  function configFieldsForControl(controlId, value) {
+    if (typeof value !== "string" || value === "") return null;
+    const num = Number(value);
+    switch (controlId) {
+      case "selDisplay":
+        return Number.isInteger(num) && num >= 0 ? { displayIndex: num } : null;
+      case "selRes": {
+        const m = /^(\d+)x(\d+)$/.exec(value);
+        return m ? { width: Number(m[1]), height: Number(m[2]) } : null;
+      }
+      case "selCodec":
+        return value === "h264" || value === "hevc" ? { codec: value } : null;
+      case "selFps":
+        return Number.isInteger(num) && num > 0 ? { fps: num } : null;
+      case "selBitrate":
+        return Number.isFinite(num) && num > 0 ? { bitrateMbps: num } : null;
+      default:
+        return null;
+    }
+  }
+
   return Object.freeze({
     PACKET_H264,
     PACKET_PCM16,
@@ -210,5 +234,6 @@
     keyframeRequestDue,
     H264_FALLBACK_CODEC,
     h264CodecString,
+    configFieldsForControl,
   });
 });

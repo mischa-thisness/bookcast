@@ -978,21 +978,11 @@
   function pushConfig(fields) {
     sendJSON(Object.assign({ type: "config" }, fields));
   }
-  const configFromControl = {
-    selDisplay: (v) => ({ displayIndex: Number(v) }),
-    selRes: (v) => {
-      const [width, height] = v.split("x").map(Number);
-      return { width, height };
-    },
-    selCodec: (v) => ({ codec: v }),
-    selFps: (v) => ({ fps: Number(v) }),
-    selBitrate: (v) => ({ bitrateMbps: Number(v) }),
-  };
-  Object.keys(configFromControl).forEach((id) => {
+  ["selDisplay", "selRes", "selCodec", "selFps", "selBitrate"].forEach((id) => {
     const sel = document.getElementById(id);
     sel.onchange = () => {
-      if (sel.value === "") return;
-      pushConfig(configFromControl[id](sel.value));
+      const fields = Core.configFieldsForControl(id, sel.value);
+      if (fields) pushConfig(fields);
     };
   });
 

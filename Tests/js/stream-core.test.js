@@ -252,3 +252,22 @@ test("h264CodecString returns null without an SPS before the picture data", () =
   assert.equal(core.h264CodecString(new Uint8Array([])), null);
   assert.equal(core.h264CodecString(null), null);
 });
+
+test("configFieldsForControl sends only the changed setting", () => {
+  assert.deepEqual(core.configFieldsForControl("selRes", "1920x1080"), { width: 1920, height: 1080 });
+  assert.deepEqual(core.configFieldsForControl("selRes", "0x0"), { width: 0, height: 0 });
+  assert.deepEqual(core.configFieldsForControl("selFps", "75"), { fps: 75 });
+  assert.deepEqual(core.configFieldsForControl("selBitrate", "12.5"), { bitrateMbps: 12.5 });
+  assert.deepEqual(core.configFieldsForControl("selCodec", "hevc"), { codec: "hevc" });
+  assert.deepEqual(core.configFieldsForControl("selDisplay", "2"), { displayIndex: 2 });
+});
+
+test("configFieldsForControl never turns an empty select into 0", () => {
+  for (const id of ["selDisplay", "selRes", "selCodec", "selFps", "selBitrate"]) {
+    assert.equal(core.configFieldsForControl(id, ""), null, id);
+  }
+  assert.equal(core.configFieldsForControl("selFps", "abc"), null);
+  assert.equal(core.configFieldsForControl("selRes", "1920"), null);
+  assert.equal(core.configFieldsForControl("selCodec", "vp9"), null);
+  assert.equal(core.configFieldsForControl("selUnknown", "1"), null);
+});
