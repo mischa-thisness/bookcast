@@ -32,6 +32,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import hmac
 import http.server
@@ -679,8 +680,34 @@ RPC_ERROR_LIVE_UNREACHABLE = -32002
 RPC_ERROR_LIVE_HTTP = -32001
 RPC_ERROR_AGENT_DISABLED = -32003
 RPC_ERROR_LIVE_IDENTITY = -32004
+RPC_ERROR_LIVE_NO_REPLY = -32005
 # proxy_to_live_mcp status meaning "something answered but did not prove it holds the token"
 LIVE_IDENTITY_FAILED = 0
+# proxy_to_live_mcp status meaning "a connection was made but no complete reply arrived" (timeout,
+# reset): BookCast may be busy and may still act on the request, so it is never re-run locally
+LIVE_NO_REPLY = -1
+LIVE_MCP_TIMEOUT_SECONDS = 8.0
+LIVE_IDENTITY_TIMEOUT_SECONDS = 4.0
+
+# OS errors that mean no connection was made, so nothing can have reached BookCast
+_UNREACHABLE_ERRNOS = frozenset(
+    code for code in (
+        getattr(errno, name, None)
+        for name in ("ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "EHOSTDOWN", "ENETDOWN", "EADDRNOTAVAIL")
+    ) if code is not None
+)
+
+
+def is_unreachable_error(exc: BaseException) -> bool:
+    """True when `exc` (from urllib) shows the connection was never established: refused, no
+    route, or the host name did not resolve. Timeouts and resets are not unreachable: the server
+    may have accepted, and even started handling, the request."""
+    reason: Any = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
+        return True
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return False
+    return isinstance(reason, OSError) and reason.errno in _UNREACHABLE_ERRNOS
 
 
 def _env_flag(name: str) -> bool:
@@ -733,7 +760,22 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_LIVE_OPENER = urllib.request.build_opener(_NoRedirect)
+def build_live_opener(loopback: bool) -> urllib.request.OpenerDirector:
+    """Opener for the live endpoint. Loopback requests never go through HTTP(S)_PROXY or the
+    system proxy (both read when the opener is built): a proxy cannot reach this machine's
+    127.0.0.1 and would make a running BookCast.app look unreachable."""
+    if loopback:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    return urllib.request.build_opener(_NoRedirect)
+
+
+_LIVE_OPENER = build_live_opener(loopback=False)
+_LOOPBACK_OPENER = build_live_opener(loopback=True)
+
+
+def live_opener(base_url: str) -> urllib.request.OpenerDirector:
+    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    return _LOOPBACK_OPENER if host in LOOPBACK_URL_HOSTS else _LIVE_OPENER
 
 
 def identity_proof(token: str, label: str, nonce: str) -> str:
@@ -751,7 +793,8 @@ def verify_live_identity(base_url: str, token: str) -> Tuple[Optional[bool], str
     """Ask the server at base_url to prove it holds `token` before the token is sent to it.
     Returns (True, "") when it does, (False, reason) when something answered without a valid proof
     (wrong token, an older BookCast without /api/identity, or another program on the port), and
-    (None, reason) when nothing answered. The token itself never crosses the connection here."""
+    (None, reason) when no connection could be made. Other transport errors (a timeout, a reset)
+    are raised for the caller to classify. The token itself never crosses the connection here."""
     if _env_flag("BOOKCAST_SKIP_IDENTITY_CHECK"):
         return True, ""
     nonce = secrets.token_hex(16)
@@ -759,13 +802,15 @@ def verify_live_identity(base_url: str, token: str) -> Tuple[Optional[bool], str
         f"{base_url}/api/identity?nonce={nonce}", headers={"Accept": "application/json"}, method="GET"
     )
     try:
-        with _LIVE_OPENER.open(req, timeout=4.0) as resp:
+        with live_opener(base_url).open(req, timeout=LIVE_IDENTITY_TIMEOUT_SECONDS) as resp:
             payload = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as e:
         return False, f"/api/identity answered HTTP {e.code}"
     except ValueError:
         return False, "/api/identity did not return JSON"
     except Exception as e:
+        if not is_unreachable_error(e):
+            raise
         reason = getattr(e, "reason", None) or e
         return None, f"{type(e).__name__}: {reason}"
     if not isinstance(payload, dict):
@@ -780,8 +825,9 @@ def verify_live_identity(base_url: str, token: str) -> Tuple[Optional[bool], str
 def proxy_to_live_mcp(raw_line: str) -> Tuple[Optional[int], str]:
     """POST one JSON-RPC message to the live BookCast MCP endpoint. Returns (status, body) for any
     HTTP response, error statuses included, (LIVE_IDENTITY_FAILED, reason) when the server did not
-    prove it holds the token (which is then not sent), or (None, reason) when no HTTP response
-    arrived."""
+    prove it holds the token (which is then not sent), (None, reason) when no connection could be
+    made (nothing reached BookCast), or (LIVE_NO_REPLY, reason) when a connection was made but no
+    complete reply arrived (BookCast may be busy and may still carry the request out)."""
     base_url = live_base_url()
     if remote_url_configured():
         problem = validate_live_url(base_url)
@@ -794,7 +840,11 @@ def proxy_to_live_mcp(raw_line: str) -> Tuple[Optional[int], str]:
         token = configured_agent_token()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
-        verified, why = verify_live_identity(base_url, token)
+        try:
+            verified, why = verify_live_identity(base_url, token)
+        except Exception as e:
+            reason = getattr(e, "reason", None) or e
+            return LIVE_NO_REPLY, f"/api/identity: {type(e).__name__}: {reason}"
         if verified is None:
             return None, why
         if not verified:
@@ -807,7 +857,7 @@ def proxy_to_live_mcp(raw_line: str) -> Tuple[Optional[int], str]:
         method="POST",
     )
     try:
-        with _LIVE_OPENER.open(req, timeout=8.0) as resp:
+        with live_opener(base_url).open(req, timeout=LIVE_MCP_TIMEOUT_SECONDS) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         try:
@@ -817,7 +867,9 @@ def proxy_to_live_mcp(raw_line: str) -> Tuple[Optional[int], str]:
         return e.code, body
     except Exception as e:
         reason = getattr(e, "reason", None) or e
-        return None, f"{type(e).__name__}: {reason}"
+        if is_unreachable_error(e):
+            return None, f"{type(e).__name__}: {reason}"
+        return LIVE_NO_REPLY, f"{type(e).__name__}: {reason}"
 
 
 def probe_live_health(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -830,7 +882,7 @@ def probe_live_health(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     url = f"{live_base_url(cfg)}/health"
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
+        with live_opener(url).open(req, timeout=1.5) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
             return {"reachable": True, "url": url, "health": payload}
     except Exception:
@@ -2646,6 +2698,23 @@ def label_local_response(resp: Dict[str, Any], reason: str) -> Dict[str, Any]:
     return resp
 
 
+_stdio_backend: Optional[str] = None
+
+
+def note_stdio_backend(backend: str) -> None:
+    """Log to stderr whenever the backend answering stdio requests changes (BookCast.app, the local
+    engine, or none), so a switch between them is never silent."""
+    global _stdio_backend
+    if backend == _stdio_backend:
+        return
+    _stdio_backend = backend
+    try:
+        sys.stderr.write(f"[bookcast-mcp] requests now served by: {backend}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 def stdio_handle_line(line: str, local_fallback: bool) -> Optional[Dict[str, Any]]:
     """Handle one stdio JSON-RPC line. Requests go to the live BookCast.app; the local engine runs
     only with BOOKCAST_OFFLINE, or with the local fallback opted in while the default loopback app
@@ -2662,15 +2731,31 @@ def stdio_handle_line(line: str, local_fallback: bool) -> Optional[Dict[str, Any
     remote = remote_url_configured()
 
     if _env_flag("BOOKCAST_OFFLINE") and not remote:
+        note_stdio_backend("local engine (BOOKCAST_OFFLINE is set)")
         resp = handle_standalone_rpc(req)
         if resp is not None and method not in STATIC_LOCAL_METHODS:
             label_local_response(resp, "BOOKCAST_OFFLINE is set")
         return resp
 
     status, body = proxy_to_live_mcp(line)
+    target = live_base_url() + "/mcp"
+    if status == LIVE_NO_REPLY:
+        # A connection was made, so BookCast (or whatever listens) may be handling the request:
+        # running it again locally could apply a preset or write the config twice.
+        note_stdio_backend(f"none: {target} accepted the connection but did not reply")
+        if method in STATIC_LOCAL_METHODS or "id" not in req or method.startswith("notifications/"):
+            return handle_standalone_rpc(req)
+        return _rpc_error(
+            req.get("id"),
+            RPC_ERROR_LIVE_NO_REPLY,
+            f"bookcast_no_reply: {target} accepted the connection but did not reply in time. The call was not "
+            "run locally; if it reached BookCast it may still take effect, so check bookcast_status before retrying.",
+            {"url": target, "reason": body[:300]},
+        )
     if status == LIVE_IDENTITY_FAILED:
         # Never fall back to local execution here: something is listening, it just is not a
         # BookCast that holds this token.
+        note_stdio_backend(f"none: {target} did not prove it holds the token")
         return _rpc_error(
             req.get("id"),
             RPC_ERROR_LIVE_IDENTITY,
@@ -2680,12 +2765,13 @@ def stdio_handle_line(line: str, local_fallback: bool) -> Optional[Dict[str, Any
             {"url": live_base_url() + "/mcp", "reason": body[:300]},
         )
     if status is not None:
+        note_stdio_backend(f"BookCast at {target}")
         return relay_live_response(status, body, req)
 
-    target = live_base_url() + "/mcp"
     if method in STATIC_LOCAL_METHODS or "id" not in req or method.startswith("notifications/"):
         return handle_standalone_rpc(req)
     if local_fallback and not remote:
+        note_stdio_backend(f"local fallback ({target} unreachable)")
         resp = handle_standalone_rpc(req)
         if resp is not None:
             label_local_response(resp, f"{target} was unreachable")
@@ -2696,6 +2782,7 @@ def stdio_handle_line(line: str, local_fallback: bool) -> Optional[Dict[str, Any
         "Start BookCast.app, or run this script with --local-fallback (BOOKCAST_LOCAL_FALLBACK=1) to use the "
         "limited local engine on this machine."
     )
+    note_stdio_backend(f"none: {target} unreachable")
     return _rpc_error(
         req.get("id"),
         RPC_ERROR_LIVE_UNREACHABLE,
@@ -2728,7 +2815,8 @@ def serve_stdio(local_fallback: bool = False) -> int:
 def run_self_test() -> int:
     """Isolated end-to-end verification using a temporary config directory (zero mutation to user config)."""
     # Some checks swap these module functions for the duration of one block (and put them back)
-    global agent_token_file, configured_agent_token
+    global agent_token_file, configured_agent_token, LIVE_MCP_TIMEOUT_SECONDS, LIVE_IDENTITY_TIMEOUT_SECONDS
+    global _LIVE_OPENER, _LOOPBACK_OPENER
     orig_cfg_env = os.environ.get("BOOKCAST_CONFIG")
     orig_offline = os.environ.get("BOOKCAST_OFFLINE")
     orig_token = os.environ.get("BOOKCAST_AGENT_TOKEN")
@@ -3561,6 +3649,89 @@ def run_self_test() -> int:
                         proxied is not None and proxied.get("id") == 78 and not proxied["result"]["isError"]
                         and LOCAL_FALLBACK_META_KEY not in proxied["result"].get("_meta", {}),
                         "reachable BOOKCAST_URL proxies the call unchanged",
+                    )
+                    # Loopback calls ignore HTTP(S)_PROXY: a proxy cannot reach this machine's 127.0.0.1
+                    proxy_keys = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY")
+                    saved_proxy = {k: os.environ.get(k) for k in proxy_keys}
+                    try:
+                        for k in proxy_keys:
+                            os.environ.pop(k, None)
+                        os.environ["http_proxy"] = f"http://127.0.0.1:{closed_port}"
+                        # Proxy settings are read when an opener is built, as at startup
+                        saved_openers = (_LIVE_OPENER, _LOOPBACK_OPENER)
+                        _LIVE_OPENER, _LOOPBACK_OPENER = build_live_opener(False), build_live_opener(True)
+                        try:
+                            via_proxy = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 81, "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), False)
+                            remote_opener = live_opener("https://mac.example-tailnet.ts.net:8444")
+                        finally:
+                            _LIVE_OPENER, _LOOPBACK_OPENER = saved_openers
+                        _assert(
+                            via_proxy is not None and via_proxy.get("id") == 81 and "result" in via_proxy,
+                            "loopback BookCast is reached directly even with http_proxy set",
+                        )
+                        _assert(
+                            any(isinstance(h, urllib.request.ProxyHandler) and h.proxies.get("http") for h in remote_opener.handlers),
+                            "remote BOOKCAST_URL requests still honour the configured proxy",
+                        )
+                    finally:
+                        for k, v in saved_proxy.items():
+                            os.environ.pop(k, None)
+                            if v is not None:
+                                os.environ[k] = v
+                    os.environ.pop("BOOKCAST_AGENT_TOKEN", None)
+                    os.environ.pop("BOOKCAST_URL", None)
+
+                    # A live app that accepts the connection but does not reply in time: the call is
+                    # never re-run locally, even with the local fallback on
+                    slow_hits: List[str] = []
+                    slow_release = threading.Event()
+
+                    class _SlowHandler(http.server.BaseHTTPRequestHandler):
+                        def log_message(self, format: str, *args: Any) -> None:
+                            return
+
+                        def _stall(self) -> None:
+                            slow_hits.append(self.command)
+                            slow_release.wait(5)
+
+                        def do_GET(self) -> None:
+                            self._stall()
+
+                        def do_POST(self) -> None:
+                            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                            self._stall()
+
+                    slow = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+                    slow.daemon_threads = True
+                    threading.Thread(target=slow.serve_forever, daemon=True).start()
+                    saved_timeouts = (LIVE_MCP_TIMEOUT_SECONDS, LIVE_IDENTITY_TIMEOUT_SECONDS)
+                    try:
+                        LIVE_MCP_TIMEOUT_SECONDS, LIVE_IDENTITY_TIMEOUT_SECONDS = 0.5, 0.5
+                        os.environ["BOOKCAST_PORT"] = str(slow.server_address[1])
+                        for skip_identity, stage in (("1", "the MCP call"), ("", "the identity check")):
+                            os.environ["BOOKCAST_SKIP_IDENTITY_CHECK"] = skip_identity
+                            slow_hits.clear()
+                            before_slow = load_config()
+                            stalled = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 82, "method": "tools/call", "params": {"name": "bookcast_config", "arguments": {"action": "set", "host_name": "ran-twice"}}}), True)
+                            _assert(
+                                stalled is not None and stalled.get("id") == 82 and stalled["error"]["code"] == RPC_ERROR_LIVE_NO_REPLY
+                                and load_config() == before_slow and len(slow_hits) == 1,
+                                f"a timeout during {stage} returns bookcast_no_reply and never runs the tool locally",
+                            )
+                        stalled_init = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 83, "method": "initialize", "params": {}}), True)
+                        _assert(stalled_init is not None and "result" in stalled_init, "initialize is still answered while BookCast does not reply")
+                    finally:
+                        LIVE_MCP_TIMEOUT_SECONDS, LIVE_IDENTITY_TIMEOUT_SECONDS = saved_timeouts
+                        slow_release.set()
+                        slow.shutdown()
+                        slow.server_close()
+                        os.environ.pop("BOOKCAST_PORT", None)
+                        os.environ.pop("BOOKCAST_SKIP_IDENTITY_CHECK", None)
+                    _assert(
+                        is_unreachable_error(urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused")))
+                        and not is_unreachable_error(urllib.error.URLError(socket.timeout("timed out")))
+                        and not is_unreachable_error(ConnectionResetError(errno.ECONNRESET, "reset")),
+                        "only refused/unreachable connections count as unreachable (timeouts and resets do not)",
                     )
                 finally:
                     for k, v in saved_env.items():
