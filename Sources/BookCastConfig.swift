@@ -373,7 +373,7 @@ final class BookCastConfigStore: @unchecked Sendable {
             return env == "1" || env == "true" || env == "yes" || env == "on"
         }
         let value = loadRaw(forceReload: true)["agent_mcp_enabled"]
-        if let enabled = value as? Bool {
+        if let enabled = Self.jsonBool(value) {
             return enabled
         }
         if value == nil {
@@ -389,7 +389,15 @@ final class BookCastConfigStore: @unchecked Sendable {
             return env == "1" || env == "true" || env == "yes" || env == "on"
         }
         let cfg = loadRaw(forceReload: true)
-        return (cfg["agent_allow_input"] as? Bool) ?? false
+        return Self.jsonBool(cfg["agent_allow_input"]) ?? false
+    }
+
+    /// A JSON `true` or `false` from the config file, else nil. `as? Bool` alone would also accept
+    /// the numbers 0 and 1 (JSONSerialization returns both as NSNumber); the guardrails count only
+    /// real booleans, like `bookcast_mcp.py`.
+    static func jsonBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
     }
 
     /// Owner opt-in for `bookcast_clipboard(action="get")` (default off): whatever was last copied on
@@ -400,7 +408,7 @@ final class BookCastConfigStore: @unchecked Sendable {
             return env == "1" || env == "true" || env == "yes" || env == "on"
         }
         let cfg = loadRaw(forceReload: true)
-        return (cfg["agent_allow_clipboard_read"] as? Bool) ?? false
+        return Self.jsonBool(cfg["agent_allow_clipboard_read"]) ?? false
     }
 
     /// Whether the encoder bitrate follows viewer congestion feedback (default on). When off

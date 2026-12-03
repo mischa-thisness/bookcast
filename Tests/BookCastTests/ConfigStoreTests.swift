@@ -237,6 +237,19 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertFalse(makeStore().isAgentMcpEnabled(), "null keeps the agent API off")
     }
 
+    func testGuardrailsCountOnlyJSONBooleansNotNumbers() throws {
+        try writeJSON(["agent_mcp_enabled": 1, "agent_allow_input": 1, "agent_allow_clipboard_read": 1], to: configURL)
+        let store = makeStore()
+        XCTAssertFalse(store.isAgentMcpEnabled(), "the number 1 is not JSON true")
+        XCTAssertFalse(store.isAgentInputAllowed())
+        XCTAssertFalse(store.isAgentClipboardReadAllowed())
+
+        try writeJSON(["agent_mcp_enabled": true, "agent_allow_input": true, "agent_allow_clipboard_read": true], to: configURL)
+        XCTAssertTrue(store.isAgentMcpEnabled())
+        XCTAssertTrue(store.isAgentInputAllowed())
+        XCTAssertTrue(store.isAgentClipboardReadAllowed())
+    }
+
     func testOneMalformedPresetDoesNotHideTheOthers() throws {
         try writeJSON([
             "display_presets": [
