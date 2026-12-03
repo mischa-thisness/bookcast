@@ -15,7 +15,7 @@
 ## MCP Tools (10)
 
 - `bookcast_status` (read-only): Listener port, WS/SSE clients, capture state, codec/fps/bitrate/sharp-text, displays & virtual display, Privacy Curtain, keep-awake, TCC permissions, guardrails
-- `bookcast_stream`: Start, stop, restart, request keyframe, or configure codec (`h264`/`hevc`), fps (`15`–`120`), bitrate Mbps, resolution, `sharp_text_2x`, `audio_enabled`, `display_index`; capture started with no viewer connected stops by itself after 60 s
+- `bookcast_stream`: Start, stop, restart, request keyframe, or configure codec (`h264`/`hevc`), fps (`15`–`120`), bitrate Mbps, resolution, `sharp_text_2x`, `audio_enabled`, `display_id` or `display_index`; capture started with no viewer connected stops by itself after 60 s
 - `bookcast_virtual_display`: Enable (`phone`/`pixel` 20:9 HiDPI 2992x1344 @120Hz or `16:9` 3840x2160 @120Hz), disable, toggle, or inspect `CGVirtualDisplay`
 - `bookcast_display_preset` (destructive): Apply a saved preset by name, list, or save physical display resolution/layout presets (`phone`, `desk`, or custom validated `displayplacer` display specs; no inline `args` on apply)
 - `bookcast_privacy_curtain` (destructive): Enable, disable, toggle, or inspect native borderless black `NSWindow` (`sharingType = .none`) Privacy Curtain

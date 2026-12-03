@@ -43,7 +43,7 @@ Licensed under the [MIT License](LICENSE).
 - **Hardware-Accelerated Apple Silicon Capture & Encode (`Sources/CaptureEngine.swift`):**
   - Native `ScreenCaptureKit` (`SCStream`) + `VideoToolbox` real-time **H.264 High Profile** and **HEVC / H.265 Main Profile** Annex-B streaming up to **120 fps** with zero B-frame reordering latency and automatic keyframe parameter-set prepending.
   - **Retina Sharp Text 2x Mode:** Full-range NV12 (`420YpCbCr8BiPlanarFullRange`) native 2x Retina pixel capture for razor-sharp dark-mode terminals and IDEs on high-DPI mobile OLED screens.
-  - Optional `48 kHz` stereo PCM16 system audio capture over the same WebSocket connection.
+  - Optional `48 kHz` stereo PCM16 system audio capture over the same WebSocket connection. Audio capture is shared: while it is on (from any viewer's Audio button, `bookcast_stream audio_enabled` or `default_audio_enabled`) every connected viewer receives it and shows Audio On, and a viewer that reconnects with audio on turns it back on.
   - **Live reconfiguration:** bitrate, frame rate and the audio toggle are applied to the running stream; a resolution or codec change swaps only the encoder. The stream is rebuilt only when the display or Sharp Text mode changes.
   - **Adaptive bitrate:** the PWA reports how late frames arrive and how deep its decoder queue is four times a second; on congestion the Mac cuts the live encoder bitrate by 30% and climbs back after a few clean seconds. The bitrate you pick is the ceiling. Set `"adaptive_bitrate": false` to hold a fixed bitrate.
   - **Backpressure without corruption:** when a viewer cannot keep up, frames are skipped before encoding (never mid-GOP), and a viewer that did miss frames is resynchronised with a keyframe.

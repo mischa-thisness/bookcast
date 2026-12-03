@@ -21,6 +21,12 @@
   let decoder = null;
   let configured = false;
   let activeDecoderCodec = "h264";
+  // Codec string the decoder was configured with. For H.264 it comes from the keyframe's SPS
+  // (profile and level), so a 3K / 120 fps stream is not announced as level 5.0.
+  let activeCodecString = "";
+  // Set once this browser's decoder refused a codec string read from an SPS (it reports that
+  // through the error callback, not by throwing): later H.264 decoders use the fixed string.
+  let spsCodecRejected = false;
   let hevcSupported = false;
   let videoW = 1600, videoH = 900;
   let inputMode = "trackpad"; // "trackpad" | "touch"
@@ -153,7 +159,27 @@
     }
   }
 
-  function initDecoder(w, h, codecKind) {
+  // Asks the Mac for a keyframe, at most once per KEYFRAME_REQUEST_INTERVAL_MS: every delta
+  // that arrives while the decoder waits for a keyframe would otherwise ask again, and each
+  // request makes the Mac encode another large keyframe.
+  let lastKeyframeRequestAt = -Infinity;
+  function requestKeyframe() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const now = performance.now();
+    if (!Core.keyframeRequestDue(lastKeyframeRequestAt, now)) return;
+    lastKeyframeRequestAt = now;
+    sendJSON({ type: "request_keyframe" });
+  }
+
+  // A new connection starts a new stream: the old decoder's reference frames do not belong
+  // to it, so nothing is decoded until the next keyframe rebuilds the decoder.
+  function resetStreamState() {
+    configured = false;
+    lastKeyframeRequestAt = -Infinity;
+  }
+
+  // `h264Codec` is the codec string read from the keyframe's SPS (null if none was found).
+  function initDecoder(w, h, codecKind, h264Codec) {
     if (decoder) {
       try { decoder.close(); } catch {}
     }
@@ -163,9 +189,14 @@
       statsEl.textContent = "WebCodecs unsupported (use Chrome)";
       return;
     }
-    const codecString = codecKind === "hevc"
+    const requestedCodec = codecKind === "hevc"
       ? (typeof hevcSupported === "string" ? hevcSupported : "hvc1.1.6.L123.B0")
-      : "avc1.640032";
+      : (h264Codec || Core.H264_FALLBACK_CODEC);
+    // Compared with the next keyframe's SPS, so it stays the requested string even when the
+    // fixed one is used instead (otherwise every keyframe would rebuild the decoder).
+    activeCodecString = requestedCodec;
+    const codecString = codecKind === "h264" && spsCodecRejected ? Core.H264_FALLBACK_CODEC : requestedCodec;
+    let configuredCodec = codecString;
 
     decoder = new VideoDecoder({
       output: (frame) => {
@@ -180,31 +211,46 @@
       error: (e) => {
         console.error("VideoDecoder error:", e);
         configured = false;
+        if (codecKind === "h264" && configuredCodec !== Core.H264_FALLBACK_CODEC && e && e.name === "NotSupportedError") {
+          // An unsupported configuration is reported here, asynchronously: without this the
+          // same SPS string would be retried on every keyframe and never decode.
+          console.warn(`Decoder does not support ${configuredCodec}, using ${Core.H264_FALLBACK_CODEC}`);
+          spsCodecRejected = true;
+        }
         if (codecKind === "hevc" && hevcKeepsFailing()) {
           hevcErrorTimes = [];
           showToast("HEVC decode fallback -> H.264");
           document.getElementById("selCodec").value = "h264";
-          pushConfig();
+          pushConfig({ codec: "h264" });
         } else {
-          sendJSON({ type: "request_keyframe" });
+          requestKeyframe();
         }
       },
     });
+    const configure = (codec) => decoder.configure({
+      codec,
+      codedWidth: w,
+      codedHeight: h,
+      hardwareAcceleration: "prefer-hardware",
+      optimizeForLatency: true,
+    });
     try {
-      decoder.configure({
-        codec: codecString,
-        codedWidth: w,
-        codedHeight: h,
-        hardwareAcceleration: "prefer-hardware",
-        optimizeForLatency: true,
-      });
+      try {
+        configure(codecString);
+      } catch (e) {
+        // A codec string this browser does not parse: retry with the fixed High profile one.
+        if (codecKind !== "h264" || codecString === Core.H264_FALLBACK_CODEC) throw e;
+        console.warn(`Decoder rejected ${codecString}, using ${Core.H264_FALLBACK_CODEC}:`, e);
+        configuredCodec = Core.H264_FALLBACK_CODEC;
+        configure(Core.H264_FALLBACK_CODEC);
+      }
       configured = true;
     } catch (e) {
       console.error("Decoder configure failed:", e);
       if (codecKind === "hevc") {
         showToast("HEVC unsupported -> switching to H.264");
         document.getElementById("selCodec").value = "h264";
-        pushConfig();
+        pushConfig({ codec: "h264" });
       }
     }
   }
@@ -244,13 +290,17 @@
     if (pkt.kind === "video") {
       const { codec: codecKind, isKey, tsMs, width: w, height: h, payload } = pkt;
       noteFrameArrival(tsMs);
-      if (!decoder || !configured || w !== videoW || h !== videoH || codecKind !== activeDecoderCodec) {
+      // A keyframe whose SPS announces another profile or level (the Mac changed fps or size)
+      // rebuilds the decoder too.
+      const h264Codec = isKey && codecKind === "h264" ? Core.h264CodecString(payload) : null;
+      const codecChanged = h264Codec !== null && configured && h264Codec !== activeCodecString;
+      if (!decoder || !configured || codecChanged || w !== videoW || h !== videoH || codecKind !== activeDecoderCodec) {
         if (!isKey) {
-          sendJSON({ type: "request_keyframe" });
+          requestKeyframe();
           return;
         }
         videoW = w; videoH = h;
-        initDecoder(w, h, codecKind);
+        initDecoder(w, h, codecKind, h264Codec);
       }
       if (!configured) return;
       try {
@@ -261,31 +311,70 @@
         }));
       } catch (e) {
         configured = false;
-        sendJSON({ type: "request_keyframe" });
+        requestKeyframe();
       }
     } else {
       playPCM16(pkt);
     }
   }
 
+  // Selects `value` in a drawer <select>. A value with no preset gets a single "custom"
+  // option, so the control never reads back as "" (which would send 0 to the Mac).
+  function syncSelect(id, value, label) {
+    const sel = document.getElementById(id);
+    let custom = sel.querySelector("option[data-custom]");
+    const preset = Array.from(sel.options).find((o) => o.value === value && !o.dataset.custom);
+    if (preset) {
+      if (custom) custom.remove();
+      sel.value = value;
+      return;
+    }
+    if (!custom) {
+      custom = document.createElement("option");
+      custom.dataset.custom = "1";
+      sel.appendChild(custom);
+    }
+    custom.value = value;
+    custom.textContent = `${label} (custom)`;
+    sel.value = value;
+  }
+
   function applyStatus(st) {
     const selD = document.getElementById("selDisplay");
     if (Array.isArray(st.displays)) {
       selD.innerHTML = "";
+      // Displays are identified by their CGDirectDisplayID; mark the one being captured
+      // (or, before capture runs, the configured index into this same list).
+      const activeId = st.config && st.config.activeDisplayID;
+      const shownId = st.displays.some((d) => d.id === activeId) ? activeId : null;
       st.displays.forEach((d) => {
         const opt = document.createElement("option");
-        opt.value = d.index;
+        opt.value = String(d.id);
         opt.textContent = `${d.index + 1}: ${d.name} (${d.width}×${d.height})`;
-        if (st.config && st.config.displayIndex === d.index) opt.selected = true;
+        if (shownId !== null ? d.id === shownId : (st.config && st.config.displayIndex === d.index)) opt.selected = true;
         selD.appendChild(opt);
       });
     }
     if (st.config) {
+      // Audio capture is shared by every viewer and agent: show what the Mac is doing
+      if (typeof st.config.audioEnabled === "boolean") setAudioButton(st.config.audioEnabled);
       sharpTextOn = !!st.config.sharpText;
       document.getElementById("btnSharp").classList.toggle("on", sharpTextOn);
       canvas.classList.toggle("sharp", sharpTextOn);
-      if (st.config.codec) document.getElementById("selCodec").value = st.config.codec;
-      if (st.config.fps) document.getElementById("selFps").value = String(st.config.fps);
+      // Show what the Mac is actually using, including values set in config.json or by an
+      // agent that the drawer has no preset for.
+      if (st.config.codec) syncSelect("selCodec", st.config.codec, String(st.config.codec).toUpperCase());
+      if (Number.isFinite(st.config.fps) && st.config.fps > 0) {
+        syncSelect("selFps", String(st.config.fps), `${st.config.fps} fps`);
+      }
+      if (Number.isFinite(st.config.bitrateMbps) && st.config.bitrateMbps > 0) {
+        const mbps = Number(st.config.bitrateMbps);
+        syncSelect("selBitrate", String(mbps), `${mbps}M`);
+      }
+      if (Number.isFinite(st.config.width) && Number.isFinite(st.config.height)) {
+        const res = `${st.config.width}x${st.config.height}`;
+        syncSelect("selRes", res, st.config.width > 0 ? `${st.config.width}×${st.config.height}` : "Native 2x (Retina)");
+      }
     }
     if (typeof st.hostname === "string" && st.hostname.trim()) {
       hostName = st.hostname.trim();
@@ -342,6 +431,7 @@
     ws = new WebSocket(`${proto}//${location.host}/ws`);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
+      resetStreamState();
       statsEl.textContent = "Signing in...";
       ws.send(JSON.stringify({ type: "auth", token }));
     };
@@ -355,7 +445,9 @@
             dot.className = "dot live";
             statsEl.textContent = "Live";
             resetLagBaseline();
-            sendJSON({ type: "request_keyframe" });
+            requestKeyframe();
+            // After a reconnect (or a Mac restart) put audio back on if it was on here
+            if (audioOn) sendJSON({ type: "config", audioEnabled: true });
           } else if (msg.type === "status") applyStatus(msg);
           else if (msg.type === "pong") rttMs = Math.max(1, Math.round(performance.now() - msg.t));
           else if (msg.type === "toast") showToast(msg.message);
@@ -369,6 +461,7 @@
     };
     ws.onclose = (ev) => {
       dot.className = "dot err";
+      resetStreamState();
       // The Mac released whatever this session held; forget it here too (nothing is sent).
       releaseHeldInput();
       if (ev.code === 4401) {
@@ -898,43 +991,48 @@
     };
   });
 
-  function pushConfig() {
-    const [w, h] = document.getElementById("selRes").value.split("x").map(Number);
-    const chosenCodec = document.getElementById("selCodec").value;
-    sendJSON({
-      type: "config",
-      displayIndex: Number(document.getElementById("selDisplay").value || 0),
-      width: w,
-      height: h,
-      fps: Number(document.getElementById("selFps").value),
-      bitrateMbps: Number(document.getElementById("selBitrate").value),
-      codec: chosenCodec,
-      sharpText: sharpTextOn,
-      audioEnabled: audioOn,
-    });
+  // Sends only the settings this viewer changed: the Mac keeps everything else as it is
+  // (values from config.json, an agent or another viewer are never overwritten).
+  function pushConfig(fields) {
+    sendJSON(Object.assign({ type: "config" }, fields));
   }
   ["selDisplay", "selRes", "selCodec", "selFps", "selBitrate"].forEach((id) => {
-    document.getElementById(id).onchange = pushConfig;
+    const sel = document.getElementById(id);
+    sel.onchange = () => {
+      const fields = Core.configFieldsForControl(id, sel.value);
+      if (fields) pushConfig(fields);
+    };
   });
 
   document.getElementById("btnSharp").onclick = () => {
     sharpTextOn = !sharpTextOn;
     document.getElementById("btnSharp").classList.toggle("on", sharpTextOn);
     canvas.classList.toggle("sharp", sharpTextOn);
+    const fields = { sharpText: sharpTextOn };
     if (sharpTextOn && Number(document.getElementById("selBitrate").value) < 18) {
       document.getElementById("selBitrate").value = "28";
+      fields.bitrateMbps = 28;
     }
-    pushConfig();
+    pushConfig(fields);
     showToast(sharpTextOn ? "Retina Sharp Text 2x ON" : "Sharp Text OFF");
   };
 
-  document.getElementById("btnAudio").onclick = (e) => {
-    audioOn = !audioOn;
-    e.target.textContent = audioOn ? "🔊 Audio On" : "🔇 Audio Off";
-    e.target.classList.toggle("on", audioOn);
+  function setAudioButton(on) {
+    audioOn = on;
+    const btn = document.getElementById("btnAudio");
+    btn.textContent = audioOn ? "🔊 Audio On" : "🔇 Audio Off";
+    btn.classList.toggle("on", audioOn);
+  }
+
+  document.getElementById("btnAudio").onclick = () => {
+    setAudioButton(!audioOn);
     if (audioOn && !audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
-    pushConfig();
+    pushConfig({ audioEnabled: audioOn });
   };
+  // Audio turned on from the Mac or by an agent starts suspended until the page gets a gesture
+  document.addEventListener("pointerdown", () => {
+    if (audioOn && audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+  }, { passive: true, capture: true });
 
   document.getElementById("btnVDispPixel").onclick = () => {
     sendJSON({ type: "virtual_display", action: (vdispProfile === "phone" || vdispProfile === "pixel") ? "off" : "phone" });

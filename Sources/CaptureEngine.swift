@@ -16,6 +16,15 @@ struct DisplayInfo: Codable {
     let isMain: Bool
 }
 
+/// An explicit display choice from a viewer or an agent. `index` counts positions in the
+/// list `listDisplays()` returns (the one status reports); `id` is a CGDirectDisplayID and
+/// stays valid when displays are added or reordered.
+enum DisplaySelection: Equatable {
+    case unchanged
+    case index(Int)
+    case id(CGDirectDisplayID)
+}
+
 struct StreamConfig: Codable, Equatable {
     var displayIndex: Int = 0
     var width: Int = 1600
@@ -143,6 +152,37 @@ struct AdaptiveBitrateController {
     }
 }
 
+/// Converts VideoToolbox's length-prefixed NAL units (AVCC / HVCC) to Annex-B start codes.
+/// Pure, so it can be unit-tested without an encoder.
+enum AnnexB {
+    static let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+
+    /// Appends every NAL unit in `source` to `packet`, each behind a 4-byte start code.
+    /// `lengthSize` is the size of each big-endian length prefix (1, 2 or 4 bytes, from the
+    /// format description). Stops at the first truncated or empty unit and returns how many
+    /// units were appended.
+    @discardableResult
+    static func appendNALUnits(from source: UnsafeRawBufferPointer, lengthSize: Int, to packet: inout Data) -> Int {
+        guard lengthSize == 1 || lengthSize == 2 || lengthSize == 4, let base = source.baseAddress else { return 0 }
+        let total = source.count
+        var offset = 0
+        var units = 0
+        while offset + lengthSize <= total {
+            var len = 0
+            for i in 0..<lengthSize {
+                len = (len << 8) | Int(source[offset + i])
+            }
+            offset += lengthSize
+            if len <= 0 || len > total - offset { break }
+            packet.append(contentsOf: startCode)
+            packet.append(base.advanced(by: offset).assumingMemoryBound(to: UInt8.self), count: len)
+            offset += len
+            units += 1
+        }
+        return units
+    }
+}
+
 struct CaptureSnapshot {
     let isRunning: Bool
     let activeCodec: String
@@ -175,6 +215,10 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var activeDisplayBounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
     private var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private var preferredDisplayID: CGDirectDisplayID?
+    /// Display pinned by `selectDisplay(byID:)` (the virtual display) and the display that was
+    /// captured before it, restored when the pin is lifted (stateLock).
+    private var selectPinnedDisplayID: CGDirectDisplayID?
+    private var displayBeforeSelectPin: CGDirectDisplayID?
     /// What the running stream and encoder were last built or updated from (stateLock).
     private var appliedConfig: StreamConfig?
     private var appliedPreferredDisplayID: CGDirectDisplayID?
@@ -207,6 +251,17 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let tsMs: UInt32
     }
     private var heldFrame: HeldFrame?
+    /// The newest captured image, encoded or not (capture queue only). ScreenCaptureKit sends
+    /// no new image while the screen is static, so a keyframe request is answered by encoding
+    /// this one again. Cleared whenever the stream or encoder is torn down.
+    private var lastCapturedFrame: HeldFrame?
+    /// A repeat of `lastCapturedFrame` is scheduled (capture queue only).
+    private var keyframeRepeatPending = false
+    /// How long a keyframe request waits for a fresh frame before the last one is re-encoded.
+    private static let keyframeRepeatDelaySeconds = 0.05
+    /// A stream whose startCapture() is in flight (stateLock). Its frames are accepted while
+    /// capture is still wanted, so the first complete frame after a start is not dropped.
+    private var startingStream: SCStream?
 
     var onVideoPacket: ((Data) -> Void)?
     /// Asked on the capture queue before each frame is encoded. Returning false skips the
@@ -439,8 +494,46 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     func requestKeyframe() {
         queue.async { [weak self] in
-            self?.forceNextKeyframe = true
+            guard let self else { return }
+            self.forceNextKeyframe = true
+            self.scheduleKeyframeRepeat()
         }
+    }
+
+    /// Capture queue only. If no new frame has consumed a pending keyframe request after a
+    /// short wait (the screen is static), encodes the newest captured image again as a
+    /// keyframe, so a viewer that joins or recovers does not wait for the screen to change.
+    private func scheduleKeyframeRepeat() {
+        guard !keyframeRepeatPending else { return }
+        keyframeRepeatPending = true
+        queue.asyncAfter(deadline: .now() + CaptureEngine.keyframeRepeatDelaySeconds) { [weak self] in
+            guard let self else { return }
+            self.keyframeRepeatPending = false
+            self.repeatLastFrameAsKeyframe()
+        }
+    }
+
+    /// Capture queue only.
+    private func repeatLastFrameAsKeyframe() {
+        // A frame held back under backpressure is encoded (as the keyframe) once a viewer drains.
+        guard forceNextKeyframe, compressionSession != nil, heldFrame == nil,
+              let last = lastCapturedFrame, isCaptureRunning() else { return }
+        // A presentation time just after the original keeps the encoder's timestamps rising;
+        // a real frame is always at least one frame interval (8 ms or more) later.
+        let pts = last.pts.isValid ? CMTimeAdd(last.pts, CMTime(value: 1, timescale: 1000)) : last.pts
+        let frame = HeldFrame(imageBuffer: last.imageBuffer, pts: pts, duration: .invalid, tsMs: captureTimestampMs())
+        lastCapturedFrame = frame
+        if let gate = shouldEncodeVideoFrame, !gate() {
+            heldFrame = frame
+            return
+        }
+        encodeVideoFrame(frame.imageBuffer, pts: frame.pts, duration: frame.duration, tsMs: frame.tsMs)
+    }
+
+    /// Milliseconds since the current stream started, as carried in each video packet.
+    /// Capture queue only (startMonotonic is written there). Wraps instead of trapping.
+    private func captureTimestampMs() -> UInt32 {
+        UInt32(truncatingIfNeeded: (DispatchTime.now().uptimeNanoseconds &- startMonotonic) / 1_000_000)
     }
 
     /// Tells the engine a viewer has room again. If the newest captured frame was skipped
@@ -505,10 +598,12 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// Changes the stream configuration. While capture is running the change is applied to
     /// the live stream where possible (see `reconcile`); nothing is rebuilt for a no-op.
-    func updateConfig(_ mutate: (inout StreamConfig) -> Void, restartIfRunning: Bool = true) -> StreamConfig {
+    func updateConfig(_ mutate: (inout StreamConfig) -> Void, display: DisplaySelection = .unchanged,
+                      restartIfRunning: Bool = true) -> StreamConfig {
         stateLock.lock()
         mutate(&currentConfig)
         currentConfig = currentConfig.normalized()
+        applyDisplaySelectionLocked(display)
         let updated = currentConfig
         // A start still in flight counts as running: the step queued here runs after it and
         // applies whatever that start did not pick up.
@@ -525,31 +620,78 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// Replaces the stream configuration (the PWA's "config" message) and applies only what
     /// changed. Starts capture if it is not running. A display pinned by ID (for example the
-    /// virtual display) stays pinned unless the display index itself was changed.
-    func applyConfig(_ config: StreamConfig) {
-        let cfg = config.normalized()
+    /// virtual display) stays pinned unless `display` names one, or (legacy clients that send
+    /// every field) the display index in `config` differs from the current one.
+    func applyConfig(_ config: StreamConfig, display: DisplaySelection = .unchanged) {
+        var cfg = config.normalized()
         stateLock.lock()
-        if cfg.displayIndex != currentConfig.displayIndex {
-            preferredDisplayID = nil
+        var selection = display
+        if selection == .unchanged && cfg.displayIndex != currentConfig.displayIndex {
+            selection = .index(cfg.displayIndex)
         }
+        cfg.displayIndex = currentConfig.displayIndex
         currentConfig = cfg
+        applyDisplaySelectionLocked(selection)
         desiredRunning = true
         stateLock.unlock()
         scheduleReconcile(forceRestart: false)
+    }
+
+    /// Applies an explicit display choice to `currentConfig` and the pin (stateLock held).
+    /// An index clears any pin; capture resolves it through the same list status reports.
+    private func applyDisplaySelectionLocked(_ selection: DisplaySelection) {
+        switch selection {
+        case .unchanged:
+            return
+        case .index(let idx):
+            preferredDisplayID = nil
+            currentConfig.displayIndex = max(0, idx)
+        case .id(let displayID):
+            preferredDisplayID = displayID
+            if let match = listDisplays().first(where: { $0.id == displayID }) {
+                currentConfig.displayIndex = match.index
+            }
+        }
     }
 
     func selectDisplay(byID displayID: CGDirectDisplayID?) {
         queue.async { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
-            self.preferredDisplayID = displayID
+            let list = self.listDisplays()
             if let targetID = displayID {
-                let list = self.listDisplays()
+                // Remember what was captured before the first pin, to go back to it later.
+                if self.selectPinnedDisplayID == nil {
+                    if self.isRunning {
+                        self.displayBeforeSelectPin = self.activeDisplayID
+                    } else if let pref = self.preferredDisplayID {
+                        self.displayBeforeSelectPin = pref
+                    } else if self.currentConfig.displayIndex < list.count {
+                        self.displayBeforeSelectPin = list[self.currentConfig.displayIndex].id
+                    } else {
+                        self.displayBeforeSelectPin = nil
+                    }
+                }
+                self.selectPinnedDisplayID = targetID
+                self.preferredDisplayID = targetID
                 if let match = list.first(where: { $0.id == targetID }) {
                     self.currentConfig.displayIndex = match.index
                 }
-            } else {
-                self.currentConfig.displayIndex = 0
+            } else if let pinned = self.selectPinnedDisplayID {
+                // Lifting the pin: go back to the earlier display, unless a viewer or agent
+                // has chosen another display since (that choice stays).
+                if self.preferredDisplayID == pinned {
+                    if let previous = self.displayBeforeSelectPin,
+                       let match = list.first(where: { $0.id == previous }) {
+                        self.preferredDisplayID = previous
+                        self.currentConfig.displayIndex = match.index
+                    } else {
+                        self.preferredDisplayID = nil
+                        self.currentConfig.displayIndex = list.firstIndex(where: { $0.isMain }) ?? 0
+                    }
+                }
+                self.selectPinnedDisplayID = nil
+                self.displayBeforeSelectPin = nil
             }
             // Capture that is wanted but not running (ScreenCaptureKit stopped it when the old
             // display went away, or a start is in flight) is (re)started on the new display too.
@@ -614,6 +756,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         await onCaptureQueue { [weak self] in
             guard let self else { return }
             self.heldFrame = nil
+            self.lastCapturedFrame = nil
             // The next session starts from the configured bitrate again.
             self.bitrateController = nil
             if let sess = self.compressionSession {
@@ -744,6 +887,9 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 CaptureEngine.applyBitrate(to: encoder.session, bitrateBps: self.resolveTargetBitrate(ceilingMbps: plan.bitrateMbps))
                 self.forceNextKeyframe = true
                 self.heldFrame = nil
+                // A static screen sends no new frame: re-encode the last one with the new
+                // encoder (VideoToolbox scales it if the size changed).
+                self.scheduleKeyframeRepeat()
                 self.stateLock.lock()
                 self.activeCodec = encoder.codec
                 self.encodedWidth = plan.width
@@ -824,7 +970,8 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         scCfg.height = outH
         scCfg.scalesToFit = true
         scCfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
-        scCfg.queueDepth = clampedFps >= 90 ? 4 : 3
+        // One surface more than the pipeline needs: the newest frame is kept for keyframe repeats.
+        scCfg.queueDepth = clampedFps >= 90 ? 5 : 4
         scCfg.showsCursor = true
         // Full-range NV12 when Sharp Text is enabled for crisp dark-mode terminal/IDE subpixel edges
         scCfg.pixelFormat = cfg.sharpText
@@ -858,6 +1005,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         await onCaptureQueue { [weak self] in
             guard let self else { return }
             self.heldFrame = nil
+            self.lastCapturedFrame = nil
             if let sess = self.compressionSession {
                 VTCompressionSessionInvalidate(sess)
                 self.compressionSession = nil
@@ -894,15 +1042,26 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
             var cfg = loadedConfig
 
+            // `displayIndex` counts positions in listDisplays() (CGGetActiveDisplayList order,
+            // what status reports), not in SCShareableContent.displays, whose order Apple does
+            // not document: resolve it to a display ID, then find that SCDisplay.
+            let cgDisplays = self.listDisplays()
             let scDisplay: SCDisplay
             if let pref = preferred,
-               let matchIdx = content.displays.firstIndex(where: { $0.displayID == pref }) {
-                scDisplay = content.displays[matchIdx]
-                cfg.displayIndex = matchIdx
+               let match = content.displays.first(where: { $0.displayID == pref }) {
+                scDisplay = match
+            } else if !cgDisplays.isEmpty,
+                      let match = content.displays.first(where: {
+                          $0.displayID == cgDisplays[max(0, min(cfg.displayIndex, cgDisplays.count - 1))].id
+                      }) {
+                scDisplay = match
             } else {
-                let idx = max(0, min(cfg.displayIndex, content.displays.count - 1))
-                scDisplay = content.displays[idx]
-                cfg.displayIndex = idx
+                scDisplay = content.displays[max(0, min(cfg.displayIndex, content.displays.count - 1))]
+            }
+            if let listed = cgDisplays.first(where: { $0.id == scDisplay.displayID }) {
+                cfg.displayIndex = listed.index
+            } else {
+                cfg.displayIndex = max(0, min(cfg.displayIndex, max(0, cgDisplays.count - 1)))
             }
 
             let bounds = CGDisplayBounds(scDisplay.displayID)
@@ -946,11 +1105,14 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             if cfg.audioEnabled {
                 try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.audioQueue)
             }
+            // The first frame can arrive before startCapture() returns: accept it.
+            self.stateLock.withLock { self.startingStream = newStream }
             try await newStream.startCapture()
 
             // Install the stream only if capture is still wanted: a stop() that arrived while
             // this start was in flight has already cleared `desiredRunning`.
             let install: (installed: Bool, configChanged: Bool, codec: String) = self.stateLock.withLock {
+                self.startingStream = nil
                 guard self.desiredRunning else { return (false, false, self.activeCodec) }
                 self.stream = newStream
                 // A setting changed while this start was in flight is kept, not overwritten
@@ -990,6 +1152,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             }
         } catch {
             self.stateLock.withLock {
+                self.startingStream = nil
                 self.isRunning = false
                 self.appliedConfig = nil
                 self.appliedPreferredDisplayID = nil
@@ -1172,6 +1335,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             await self.onCaptureQueue { [weak self] in
                 guard let self else { return }
                 self.heldFrame = nil
+                self.lastCapturedFrame = nil
                 if let sess = self.compressionSession {
                     VTCompressionSessionInvalidate(sess)
                     self.compressionSession = nil
@@ -1191,7 +1355,10 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         // Drop samples from a stream that is not (or no longer) the installed one, so a frame
         // is never encoded by an encoder built for another stream.
-        let accept: Bool = stateLock.withLock { self.isRunning && self.stream === stream }
+        let accept: Bool = stateLock.withLock {
+            (self.isRunning && self.stream === stream)
+                || (self.desiredRunning && self.startingStream === stream)
+        }
         guard accept else { return }
         if type == .screen {
             handleVideoSample(sampleBuffer)
@@ -1206,13 +1373,15 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let dur = CMSampleBufferGetDuration(sampleBuffer)
-        let tsMs = UInt32(truncatingIfNeeded: (DispatchTime.now().uptimeNanoseconds &- startMonotonic) / 1_000_000)
+        let tsMs = captureTimestampMs()
+        let frame = HeldFrame(imageBuffer: imageBuffer, pts: pts, duration: dur, tsMs: tsMs)
+        lastCapturedFrame = frame
 
         // Drop before encoding, not after: when every viewer is saturated the frame is held
         // back un-encoded (a pending keyframe request stays pending) and replaced by the
         // next capture, so the encoder never references a frame the viewers did not get.
         if let gate = shouldEncodeVideoFrame, !gate() {
-            heldFrame = HeldFrame(imageBuffer: imageBuffer, pts: pts, duration: dur, tsMs: tsMs)
+            heldFrame = frame
             // Every viewer's socket is full: the link is slower than the encoder.
             noteCongestionSignal(congested: true)
             return
@@ -1280,7 +1449,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         withUnsafeBytes(of: &wBE) { packet.append(contentsOf: $0) }
         withUnsafeBytes(of: &hBE) { packet.append(contentsOf: $0) }
 
-        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+        let startCode = AnnexB.startCode
 
         // Prepend parameter sets (SPS/PPS for H.264; VPS/SPS/PPS for HEVC) on every keyframe
         if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
@@ -1310,26 +1479,50 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             }
         }
 
-        // Convert AVCC/HVCC length-prefixed NALUs -> Annex-B
-        var totalLength: Int = 0
-        var dataPtr: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &dataPtr) == noErr,
-              let rawPtr = dataPtr, totalLength > 4 else { return }
-
-        var offset = 0
-        while offset + 4 <= totalLength {
-            var naluLen: UInt32 = 0
-            memcpy(&naluLen, rawPtr.advanced(by: offset), 4)
-            naluLen = CFSwapInt32BigToHost(naluLen)
-            offset += 4
-            let len = Int(naluLen)
-            if len <= 0 || offset + len > totalLength { break }
-            packet.append(contentsOf: startCode)
-            rawPtr.advanced(by: offset).withMemoryRebound(to: UInt8.self, capacity: len) { u8 in
-                packet.append(u8, count: len)
+        // Convert AVCC/HVCC length-prefixed NALUs -> Annex-B. The length prefix size comes from
+        // the format description (VideoToolbox uses 4 bytes today).
+        var nalLengthSize: Int32 = 4
+        if let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            var headerLength: Int32 = 0
+            let status: OSStatus
+            if isHEVC {
+                status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: nil, nalUnitHeaderLengthOut: &headerLength)
+            } else {
+                status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: nil, nalUnitHeaderLengthOut: &headerLength)
             }
-            offset += len
+            if status == noErr, headerLength == 1 || headerLength == 2 || headerLength == 4 {
+                nalLengthSize = headerLength
+            }
         }
+
+        // The data pointer is only valid for the first contiguous segment of a block buffer:
+        // flatten a segmented buffer before reading it as one range.
+        let totalLength = CMBlockBufferGetDataLength(dataBuffer)
+        guard totalLength > Int(nalLengthSize) else { return }
+        var flatBuffer = dataBuffer
+        if !CMBlockBufferIsRangeContiguous(dataBuffer, atOffset: 0, length: totalLength) {
+            var contiguousOut: CMBlockBuffer?
+            guard CMBlockBufferCreateContiguous(
+                allocator: kCFAllocatorDefault,
+                sourceBuffer: dataBuffer,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: totalLength,
+                flags: 0,
+                blockBufferOut: &contiguousOut
+            ) == noErr, let contiguous = contiguousOut else { return }
+            flatBuffer = contiguous
+        }
+        var lengthAtOffset: Int = 0
+        var dataPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(flatBuffer, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: nil, dataPointerOut: &dataPtr) == noErr,
+              let rawPtr = dataPtr, lengthAtOffset >= totalLength else { return }
+        AnnexB.appendNALUnits(
+            from: UnsafeRawBufferPointer(start: UnsafeRawPointer(rawPtr), count: totalLength),
+            lengthSize: Int(nalLengthSize),
+            to: &packet
+        )
 
         stateLock.lock()
         frameCount &+= 1

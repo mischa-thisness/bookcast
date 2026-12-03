@@ -122,7 +122,9 @@ final class HTTPRequestParserTests: XCTestCase {
 
     func testContentLengthAboveTheLimitIsRejectedBeforeTheBodyArrives() {
         let tooLarge = HTTPRequestParser.maxBodyBytes + 1
-        XCTAssertTrue(isInvalidContentLength(Data("POST /mcp HTTP/1.1\r\nContent-Length: \(tooLarge)\r\n\r\n".utf8)))
+        guard case .bodyTooLarge = HTTPRequestParser.parse(Data("POST /mcp HTTP/1.1\r\nContent-Length: \(tooLarge)\r\n\r\n".utf8)) else {
+            return XCTFail("a body over the limit is refused as too large (413), not as malformed")
+        }
     }
 
     func testContentLengthAtTheLimitWaitsForTheBody() {

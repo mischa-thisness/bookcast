@@ -94,7 +94,7 @@ python3 mcp/bookcast_mcp.py --print-config vscode
 | Tool | Read-Only | Destructive | What It Controls |
 |---|---|---|---|
 | `bookcast_status` | Yes | No | Unified live snapshot: port, WS/SSE clients, capture state, encoder, displays, virtual display, Privacy Curtain, keep-awake, TCC permissions, safety flags |
-| `bookcast_stream` | No | No | `start`, `stop`, `restart`, `set_encoder`, `request_keyframe`, `status` — codec (`h264`/`hevc`), fps (`15`–`120`), bitrate Mbps, resolution, `sharp_text_2x`, `audio_enabled`, `display_index`; capture started with no viewer connected stops by itself after 60 s |
+| `bookcast_stream` | No | No | `start`, `stop`, `restart`, `set_encoder`, `request_keyframe`, `status` — codec (`h264`/`hevc`), fps (`15`–`120`), bitrate Mbps, resolution, `sharp_text_2x`, `audio_enabled`, `display_id` or `display_index`; capture started with no viewer connected stops by itself after 60 s |
 | `bookcast_virtual_display` | No | No | `enable` (`phone`/`pixel` 20:9 HiDPI `2992x1344@120Hz` or `16:9` `3840x2160@120Hz`), `disable`, `toggle`, `status` via `CGVirtualDisplay` |
 | `bookcast_display_preset` | No | **Yes** | `apply` a saved preset by name (changes display resolution and arrangement), `list`, or `save` physical display layout presets (`phone`, `desk`, or custom validated `displayplacer` display specs; `apply` takes no inline `args`) |
 | `bookcast_privacy_curtain` | No | **Yes** | `enable`, `disable`, `toggle`, `status` on native borderless black `NSWindow` (`sharingType = .none`) Privacy Curtain |

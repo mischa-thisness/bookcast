@@ -125,6 +125,19 @@ final class VideoSendGateTests: XCTestCase {
         XCTAssertEqual(gate.highWaterBytes, 1)
     }
 
+    func testNewViewerGetsNoDeltaBeforeItsFirstKeyframe() {
+        var gate = VideoSendGate(highWaterBytes: 1000, startsAwaitingKeyframe: true)
+        XCTAssertTrue(gate.awaitingKeyframe)
+        let early = gate.offer(delta, isKeyframe: false)
+        XCTAssertFalse(early.send, "a delta from before the viewer joined cannot be decoded")
+        XCTAssertTrue(early.needsKeyframe)
+        XCTAssertEqual(gate.pendingBytes, 0)
+
+        XCTAssertTrue(gate.offer(keyframe, isKeyframe: true).send)
+        XCTAssertFalse(gate.awaitingKeyframe)
+        XCTAssertTrue(gate.offer(delta, isKeyframe: false).send)
+    }
+
     func testCompletedNeverDrivesPendingBytesNegative() {
         var gate = VideoSendGate(highWaterBytes: 100)
         _ = gate.offer(delta, isKeyframe: false)
@@ -310,5 +323,36 @@ final class AdaptiveBitrateControllerTests: XCTestCase {
 
         controller.setCeiling(2_000_000)
         XCTAssertEqual(controller.targetBps, 2_000_000, "but it is capped by a lower ceiling")
+    }
+}
+
+/// Length-prefixed (AVCC / HVCC) to Annex-B conversion of encoder output.
+final class AnnexBTests: XCTestCase {
+    private func convert(_ bytes: [UInt8], lengthSize: Int) -> (Data, Int) {
+        var packet = Data()
+        let units = bytes.withUnsafeBytes { AnnexB.appendNALUnits(from: $0, lengthSize: lengthSize, to: &packet) }
+        return (packet, units)
+    }
+
+    func testFourByteLengthPrefixesBecomeStartCodes() {
+        let (out, units) = convert([0, 0, 0, 2, 0x65, 0xAA, 0, 0, 0, 1, 0x41], lengthSize: 4)
+        XCTAssertEqual(units, 2)
+        XCTAssertEqual(out, Data([0, 0, 0, 1, 0x65, 0xAA, 0, 0, 0, 1, 0x41]))
+    }
+
+    func testOneAndTwoBytePrefixesAreHonoured() {
+        XCTAssertEqual(convert([0, 2, 0x65, 0xAA], lengthSize: 2).0, Data([0, 0, 0, 1, 0x65, 0xAA]))
+        XCTAssertEqual(convert([1, 0x41, 1, 0x42], lengthSize: 1).0, Data([0, 0, 0, 1, 0x41, 0, 0, 0, 1, 0x42]))
+    }
+
+    func testTruncatedUnitStopsWithoutReadingPastTheEnd() {
+        let (out, units) = convert([0, 0, 0, 1, 0x41, 0, 0, 0, 9, 0x01], lengthSize: 4)
+        XCTAssertEqual(units, 1)
+        XCTAssertEqual(out, Data([0, 0, 0, 1, 0x41]))
+    }
+
+    func testInvalidLengthSizeAppendsNothing() {
+        XCTAssertEqual(convert([0, 0, 1, 0x41], lengthSize: 3).1, 0)
+        XCTAssertEqual(convert([], lengthSize: 4).1, 0)
     }
 }
