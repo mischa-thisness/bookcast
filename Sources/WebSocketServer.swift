@@ -115,6 +115,9 @@ final class ClientSession: @unchecked Sendable {
     let conn: NWConnection
     var isWebSocket = false
     var isSSE = false
+    /// Bearer token an SSE stream was opened with. The stream is closed at the next keepalive once
+    /// that is no longer the agent token (for example after `--rotate-token agent`).
+    var sseCredential = ""
     var authenticated = false
     var wantsAudio = false
     /// `remote_view_only` as it was when this WebSocket connected: control commands are refused.
@@ -1052,6 +1055,7 @@ final class BookCastServer: @unchecked Sendable {
                 return
             }
             session.isSSE = true
+            session.sseCredential = extractToken(headers: headers)
             let sseHdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
             session.sendRawHTTP(Data(sseHdr.utf8), closeAfter: false)
 
@@ -1696,7 +1700,15 @@ final class BookCastServer: @unchecked Sendable {
         let sseList = Array(sseClients.values)
         clientsLock.unlock()
         guard !sseList.isEmpty else { return }
+        // A stream outlives the request that opened it: close those whose token was rotated out
+        let current = BookCastConfigStore.shared.agentCredential()?.value ?? ""
         for c in sseList {
+            guard constantTimeEquals(c.sseCredential, current) else {
+                fputs("[BookCast] Closing an SSE stream: its agent token is no longer valid\n", stderr)
+                removeClient(c)
+                c.conn.cancel()
+                continue
+            }
             c.sendSSEChunk(": keepalive\n\n")
         }
     }
