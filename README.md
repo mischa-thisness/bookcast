@@ -288,6 +288,7 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/book
       "args": []
     }
   },
+  "remote_view_only": false,
   "agent_mcp_enabled": true,
   "agent_allow_input": false,
   "agent_remote_token": "",
@@ -318,6 +319,7 @@ BookCast also refuses to run a `displayplacer` whose file or any parent director
 | `BOOKCAST_AGENT_TOKEN` | `agent_remote_token` in config | Optional separate Bearer token for MCP & `/api/v1/*` callers; when set it replaces `BOOKCAST_TOKEN` on those routes |
 | `BOOKCAST_AGENT_ALLOWED_HOSTS` | `agent_allowed_hosts` in config (`*.ts.net`) | Comma-separated `Host` names (besides loopback) that MCP & `/api/v1/*` answer to; `*.suffix` matches sub-domains. Add the name you use if you reach the Mac by anything other than a `*.ts.net` name |
 | `BOOKCAST_AGENT_MCP_ENABLED` | `true` | Override master kill switch for `/mcp`, `/api/v1/*`, `/openapi.json`, and `/.well-known/agent.json` |
+| `BOOKCAST_VIEW_ONLY` | `remote_view_only` in config (`false`) | Set to `true` to make PWA sessions view-only: the stream works, but mouse, keyboard, text, clipboard, display preset, virtual display, Privacy Curtain and keep-awake commands are refused. Read when a viewer connects; applies to every token holder |
 | `BOOKCAST_AGENT_ALLOW_INPUT` | `false` | Override opt-in gate for `bookcast_input` (set on the Mac; not changeable through the API) |
 
 ---

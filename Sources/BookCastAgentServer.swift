@@ -462,6 +462,10 @@ final class BookCastAgentServer: @unchecked Sendable {
 
     /// Most characters of clipboard text one `bookcast_clipboard(action="get")` returns.
     static let maxClipboardReadChars = 16_384
+    /// Most characters of text one input call may type (agent API and the PWA WebSocket alike).
+    static let maxInputTextChars = 4096
+    /// Largest clipboard text, in UTF-8 bytes, one write may set (agent API and the PWA WebSocket alike).
+    static let maxClipboardWriteBytes = 262_144
     /// Longest `host_name` the agent API stores.
     static let maxHostNameChars = 64
     /// Longest display name returned in status and display snapshots.
@@ -789,8 +793,8 @@ final class BookCastAgentServer: @unchecked Sendable {
             guard let text = args["text"] as? String else {
                 return (false, ["ok": false, "error": "missing_text", "hint": "Provide 'text' string for clipboard set."])
             }
-            guard text.utf8.count <= 262_144 else {
-                return (false, ["ok": false, "error": "payload_too_large", "max_bytes": 262_144])
+            guard text.utf8.count <= Self.maxClipboardWriteBytes else {
+                return (false, ["ok": false, "error": "payload_too_large", "max_bytes": Self.maxClipboardWriteBytes])
             }
             input.setClipboard(text)
             return (true, ["ok": true, "action": "set", "length": text.count])
@@ -890,8 +894,8 @@ final class BookCastAgentServer: @unchecked Sendable {
             guard let text = args["text"] as? String, !text.isEmpty else {
                 return (false, ["ok": false, "error": "missing_text"])
             }
-            guard text.count <= 4096 else {
-                return (false, ["ok": false, "error": "text_too_long", "max_chars": 4096])
+            guard text.count <= Self.maxInputTextChars else {
+                return (false, ["ok": false, "error": "text_too_long", "max_chars": Self.maxInputTextChars])
             }
             input.sendText(text)
             return (true, ["ok": true, "action": "text", "length": text.count])

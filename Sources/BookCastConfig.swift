@@ -69,6 +69,7 @@ final class BookCastConfigStore: @unchecked Sendable {
                     "args": [] as [String],
                 ],
             ],
+            "remote_view_only": false,
             "agent_mcp_enabled": true,
             "agent_allow_input": false,
             "agent_allow_clipboard_read": false,
@@ -144,7 +145,7 @@ final class BookCastConfigStore: @unchecked Sendable {
         "host_name", "bundle_id", "port",
         "default_codec", "default_width", "default_height", "default_fps", "default_bitrate_mbps",
         "default_sharp_text", "default_audio_enabled", "adaptive_bitrate", "default_virtual_display_profile",
-        "displayplacer_path", "displayplacer_allow_user_writable", "display_presets",
+        "displayplacer_path", "displayplacer_allow_user_writable", "display_presets", "remote_view_only",
         "agent_mcp_enabled", "agent_allow_input", "agent_allow_clipboard_read", "agent_allowed_hosts",
     ]
 
@@ -279,6 +280,18 @@ final class BookCastConfigStore: @unchecked Sendable {
         }
         let cfg = loadRaw(forceReload: true)
         return (cfg["adaptive_bitrate"] as? Bool) ?? true
+    }
+
+    /// Owner opt-in (default off) that makes PWA WebSocket sessions view-only: the stream and its
+    /// settings work, but input, clipboard, display, curtain and keep-awake commands are refused.
+    /// Read when a session connects. Applies to every token holder (per-token roles need per-device
+    /// tokens). Not writable through the agent API.
+    func isRemoteViewOnly() -> Bool {
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_VIEW_ONLY"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !env.isEmpty {
+            return env == "1" || env == "true" || env == "yes" || env == "on"
+        }
+        let cfg = loadRaw(forceReload: true)
+        return (cfg["remote_view_only"] as? Bool) ?? false
     }
 
     func agentRemoteToken() -> String {

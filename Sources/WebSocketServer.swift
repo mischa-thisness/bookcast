@@ -117,6 +117,9 @@ final class ClientSession: @unchecked Sendable {
     var isSSE = false
     var authenticated = false
     var wantsAudio = false
+    /// `remote_view_only` as it was when this WebSocket connected: control commands are refused.
+    var viewOnly = false
+    var viewOnlyNoticeSent = false
     /// Set once a final (non-upgrade) HTTP response is queued, or a WebSocket close is under way:
     /// every later byte from the peer is discarded unread, so input that arrives before the
     /// asynchronous cancel lands is never parsed as a new request.
@@ -905,6 +908,7 @@ final class BookCastServer: @unchecked Sendable {
             let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
             session.isWebSocket = true
             session.authenticated = true
+            session.viewOnly = BookCastConfigStore.shared.isRemoteViewOnly()
             session.onVideoBacklogDrained = { [weak self] needsKeyframe in
                 guard let self else { return }
                 if needsKeyframe { self.requestRecoveryKeyframe() }
@@ -990,6 +994,12 @@ final class BookCastServer: @unchecked Sendable {
             let payload = buildStatusDict()
             let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])) ?? Data("{}".utf8)
             sendHTTP(session, status: "200 OK", contentType: "application/json", body: data, extraHeaders: ["Cache-Control": "no-store"])
+            return
+        }
+
+        if method == "POST" && (path == "/api/display-preset" || path == "/api/virtual-display"),
+           BookCastConfigStore.shared.isRemoteViewOnly() {
+            sendHTTPError(session, code: 403, error: "view_only")
             return
         }
 
@@ -1096,6 +1106,14 @@ final class BookCastServer: @unchecked Sendable {
               let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = msg["type"] as? String else { return }
 
+        if session.viewOnly && Self.viewOnlyRefusedCommands.contains(type) {
+            if !session.viewOnlyNoticeSent {
+                session.viewOnlyNoticeSent = true
+                sendToast(to: session, "View-only mode: input, clipboard and display controls are disabled on this Mac")
+            }
+            return
+        }
+
         let bounds = capture.getActiveBounds()
 
         switch type {
@@ -1154,6 +1172,11 @@ final class BookCastServer: @unchecked Sendable {
             _ = input.sendCombo(key: key, modifiers: mods)
         case "text":
             if let s = msg["text"] as? String {
+                // Same limit as the agent API's bookcast_input text action
+                guard s.count <= BookCastAgentServer.maxInputTextChars else {
+                    sendToast(to: session, "Text not sent: longer than \(BookCastAgentServer.maxInputTextChars) characters")
+                    break
+                }
                 input.sendText(s)
             }
         case "clipboard_get":
@@ -1164,6 +1187,11 @@ final class BookCastServer: @unchecked Sendable {
             }
         case "clipboard_set":
             if let clip = msg["text"] as? String {
+                // Same limit as the agent API's bookcast_clipboard set action
+                guard clip.utf8.count <= BookCastAgentServer.maxClipboardWriteBytes else {
+                    sendToast(to: session, "Clipboard not synced: larger than \(BookCastAgentServer.maxClipboardWriteBytes / 1024) KB")
+                    break
+                }
                 input.setClipboard(clip)
                 if let d = try? JSONSerialization.data(withJSONObject: ["type": "toast", "message": "Synced to Mac clipboard (\(clip.count) chars)"]),
                    let s = String(data: d, encoding: .utf8) {
@@ -1218,6 +1246,21 @@ final class BookCastServer: @unchecked Sendable {
             capture.requestKeyframe()
         default:
             break
+        }
+    }
+
+    /// WebSocket commands refused when `remote_view_only` is on: anything that injects input, reads
+    /// or writes the clipboard, or changes displays, the Privacy Curtain or keep-awake. Viewing
+    /// (ping, stream settings, keyframe requests, waking the display) keeps working.
+    static let viewOnlyRefusedCommands: Set<String> = [
+        "mouse_move", "mouse_down", "mouse_up", "mouse_click", "scroll", "key", "combo", "text",
+        "clipboard_get", "clipboard_set", "virtual_display", "display_preset", "privacy_curtain", "keep_awake",
+    ]
+
+    private func sendToast(to session: ClientSession, _ message: String) {
+        if let d = try? JSONSerialization.data(withJSONObject: ["type": "toast", "message": message]),
+           let s = String(data: d, encoding: .utf8) {
+            session.sendText(s)
         }
     }
 
