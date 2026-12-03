@@ -71,8 +71,14 @@ final class BookCastConfigStore: @unchecked Sendable {
             "agent_mcp_enabled": true,
             "agent_allow_input": false,
             "agent_remote_token": "",
+            "agent_allowed_hosts": defaultAgentAllowedHosts,
         ]
     }
+
+    /// Host names (besides 127.0.0.1, localhost and [::1], which are always accepted) that agent
+    /// routes answer to. `*.suffix` matches any sub-domain. The default covers `tailscale serve`,
+    /// which forwards the original `<machine>.<tailnet>.ts.net` Host header.
+    static let defaultAgentAllowedHosts: [String] = ["*.ts.net"]
 
     func loadRaw(forceReload: Bool = false) -> [String: Any] {
         lock.lock()
@@ -225,6 +231,23 @@ final class BookCastConfigStore: @unchecked Sendable {
         }
         let cfg = loadRaw(forceReload: true)
         return (cfg["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    /// Extra Host header names accepted on agent routes (DNS-rebinding defence), from
+    /// `BOOKCAST_AGENT_ALLOWED_HOSTS` (comma-separated) or `agent_allowed_hosts` in config.
+    /// Set on the Mac only; the agent API cannot write it.
+    func agentAllowedHosts() -> [String] {
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_AGENT_ALLOWED_HOSTS"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            return env.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        let cfg = loadRaw(forceReload: true)
+        if let list = cfg["agent_allowed_hosts"] as? [Any] {
+            return list.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        return Self.defaultAgentAllowedHosts
     }
 
     /// Fixed allow-list of locations the `displayplacer` helper may be launched from

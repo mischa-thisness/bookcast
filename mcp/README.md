@@ -72,7 +72,7 @@ python3 mcp/bookcast_mcp.py --print-config vscode
 ```
 
 **Remote Tailscale / LAN Agent Connection:**
-1. Optionally set `"agent_remote_token"` to a strong random secret in `~/.config/bookcast/config.json` (or export `BOOKCAST_AGENT_TOKEN`) so agents use a credential separate from the PWA token. Once set, it is the only Bearer token the agent routes accept.
+1. Optionally set `"agent_remote_token"` to a strong random secret in `~/.config/bookcast/config.json` (or export `BOOKCAST_AGENT_TOKEN`) so agents use a credential separate from the PWA token. Once set, it is the only Bearer token the agent routes accept. If you reach the Mac by a name other than `*.ts.net` (a LAN name or your own reverse proxy), add that name to `"agent_allowed_hosts"` (or `BOOKCAST_AGENT_ALLOWED_HOSTS`), or agent requests get `403 host_not_allowed`.
 2. Point your stdio proxy at the remote host:
    ```bash
    BOOKCAST_URL="https://studio-mac.tailnet.ts.net:8444" \
@@ -145,7 +145,7 @@ curl -N -H "$AUTH" http://127.0.0.1:18790/api/v1/events
 ## Safety & Security Guardrails
 
 - **Loopback-Only Listener, Bearer Always:** Binds strictly to `127.0.0.1:18790`. Every agent request requires a constant-time-checked `Authorization: Bearer <token>`, whether it arrives directly over loopback or through a reverse proxy; missing or wrong tokens get `401` (`bearer_token_required` / `invalid_bearer_token`). Only `GET /health` is public and it omits the host name. `python3 mcp/bookcast_mcp.py --http` enforces the same rule and creates `~/.config/bookcast/token` on first start if no credential exists.
-- **Browser CSRF / DNS-Rebinding Defense:** Any request carrying a browser `Origin:` header is immediately rejected with `403 Forbidden` (`browser_origin_forbidden`), and all responses carry `Cache-Control: no-store`.
+- **Browser CSRF / DNS-Rebinding Defense:** Any request carrying a browser `Origin:` header is immediately rejected with `403 Forbidden` (`browser_origin_forbidden`), as is any request a web page initiated (`Sec-Fetch-Site` other than `none`, `browser_fetch_forbidden`). The `Host` header must be `127.0.0.1`, `localhost`, `[::1]`, or match `agent_allowed_hosts` (default `["*.ts.net"]`, env `BOOKCAST_AGENT_ALLOWED_HOSTS`), otherwise `403` (`host_not_allowed`). All responses carry `Cache-Control: no-store`.
 - **Master Kill Switch (`agent_mcp_enabled`):** Set `"agent_mcp_enabled": false` in `~/.config/bookcast/config.json` (or `BOOKCAST_AGENT_MCP_ENABLED=false`) to immediately disable `/mcp` and `/api/v1/*` (`503`). The switch cannot be changed through the API in either direction.
 - **Opt-In Synthetic Input (`agent_allow_input`):** Disabled by default (`false`). Only the Mac's owner can enable it, by editing `~/.config/bookcast/config.json` (or `BOOKCAST_AGENT_ALLOW_INPUT=true`); `bookcast_config(action="set")` and `POST /api/v1/config` reject the key. `bookcast_input` also needs macOS Accessibility permission and `"confirm": true` on every call. `confirm` is sent by the caller itself, so it guards against accidental calls only and is not a security control.
 - **Read-Only Guardrail Settings:** `agent_allow_input`, `agent_mcp_enabled`, and `agent_remote_token` cannot be written through MCP or REST (`read_only_config_key`), so an API caller cannot loosen the controls that restrain it.

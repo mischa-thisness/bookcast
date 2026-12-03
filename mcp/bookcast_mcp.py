@@ -77,7 +77,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "agent_mcp_enabled": True,
     "agent_allow_input": False,
     "agent_remote_token": "",
+    "agent_allowed_hosts": ["*.ts.net"],
 }
+
+# Host names (besides 127.0.0.1, localhost and [::1], always accepted) that agent routes answer to.
+# "*.suffix" matches any sub-domain; the default covers `tailscale serve`, which forwards the
+# original <machine>.<tailnet>.ts.net Host header. Mirrors defaultAgentAllowedHosts in Swift.
+DEFAULT_AGENT_ALLOWED_HOSTS: Tuple[str, ...] = ("*.ts.net",)
 
 
 def config_path() -> Path:
@@ -167,6 +173,73 @@ def is_agent_input_allowed(cfg: Optional[Dict[str, Any]] = None) -> bool:
         return env in ("1", "true", "yes", "on")
     c = cfg if cfg is not None else load_config()
     return bool(c.get("agent_allow_input", False))
+
+
+def agent_allowed_hosts(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Extra Host names accepted on agent routes: BOOKCAST_AGENT_ALLOWED_HOSTS (comma-separated)
+    or agent_allowed_hosts in config. Set on the Mac only; the agent API cannot write it."""
+    env = os.environ.get("BOOKCAST_AGENT_ALLOWED_HOSTS", "").strip()
+    if env:
+        return [h.strip() for h in env.split(",") if h.strip()]
+    c = cfg if cfg is not None else load_config()
+    val = c.get("agent_allowed_hosts")
+    if isinstance(val, list):
+        return [str(h).strip() for h in val if isinstance(h, str) and h.strip()]
+    return list(DEFAULT_AGENT_ALLOWED_HOSTS)
+
+
+def host_name_from_header(value: str) -> Optional[str]:
+    """Host name from a Host header value (name, name:port, [v6], [v6]:port), lower-cased and
+    without a trailing dot. None for a malformed value. Mirrors hostName(fromHostHeader:) in Swift."""
+    v = value.strip().lower()
+    port: Optional[str] = None
+    if v.startswith("["):
+        close = v.find("]")
+        if close < 0:
+            return None
+        rest = v[close + 1:]
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port = rest[1:]
+        v = v[1:close]
+    elif ":" in v:
+        v, port = v.split(":", 1)
+    if port is not None and not (port and len(port) <= 5 and port.isascii() and port.isdigit()):
+        return None
+    v = v.rstrip(".")
+    if not v or any(ch in "/@" or ch.isspace() for ch in v):
+        return None
+    return v
+
+
+def is_allowed_agent_host(host_header: Optional[str], allowed_hosts: List[str]) -> bool:
+    """DNS-rebinding defence: agent routes answer only to a loopback Host or an owner-allowed name.
+    A request without Host is accepted (browsers always send one)."""
+    if host_header is None or not host_header.strip():
+        return True
+    name = host_name_from_header(host_header)
+    if name is None:
+        return False
+    if name in ("127.0.0.1", "localhost", "::1"):
+        return True
+    for entry in allowed_hosts:
+        pattern = entry.strip().lower().rstrip(".")
+        if pattern.startswith("*."):
+            suffix = pattern[1:]
+            if len(suffix) > 1 and name.endswith(suffix) and len(name) > len(suffix):
+                return True
+        elif pattern and pattern == name:
+            return True
+    return False
+
+
+def is_browser_initiated_fetch(sec_fetch_site: Optional[str]) -> bool:
+    """Browsers send Sec-Fetch-Site on every request ('none' only for a typed URL); agent clients
+    never do. Any other value means a web page made the request, even a same-origin one after
+    DNS rebinding, which carries no Origin header."""
+    site = (sec_fetch_site or "").strip().lower()
+    return bool(site) and site != "none"
 
 
 TOKEN_PLACEHOLDER = "<contents of ~/.config/bookcast/token>"
@@ -1255,6 +1328,18 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                     "error": "browser_origin_forbidden",
                     "hint": "Browser Origin headers are rejected to prevent CSRF and DNS-rebinding.",
                 }
+            if is_browser_initiated_fetch(self.headers.get("Sec-Fetch-Site")):
+                return 403, {
+                    "ok": False,
+                    "error": "browser_fetch_forbidden",
+                    "hint": "Requests initiated by a web page (Sec-Fetch-Site other than none) are rejected on MCP and /api/v1/* endpoints.",
+                }
+            if not is_allowed_agent_host(self.headers.get("Host"), agent_allowed_hosts()):
+                return 403, {
+                    "ok": False,
+                    "error": "host_not_allowed",
+                    "hint": "The Host header must be 127.0.0.1, localhost or [::1], or match agent_allowed_hosts (default *.ts.net) in ~/.config/bookcast/config.json.",
+                }
 
             auth_hdr = (self.headers.get("Authorization") or "").strip()
             supplied = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
@@ -1762,6 +1847,31 @@ def run_self_test() -> int:
                 # Check Origin CSRF rejection -> 403 (even with a valid Bearer token)
                 code, _hdrs, _raw = _get("/api/v1/status", {"Origin": "https://evil.example", **good_auth})
                 _assert(code == 403, "HTTP Origin header CSRF blocked with 403")
+
+                # DNS rebinding: a foreign Host, or browser fetch metadata, is refused even with a valid token
+                for bad_host in ("evil.example", "evil.example:18790", "127.0.0.1.evil.example", "ts.net", "[::1", "127.0.0.1:abc"):
+                    code, _hdrs, raw_body = _get("/api/v1/status", {"Host": bad_host, **good_auth})
+                    _assert(
+                        code == 403 and json.loads(raw_body.decode("utf-8")).get("error") == "host_not_allowed",
+                        f"HTTP foreign Host '{bad_host}' rejected with 403",
+                    )
+                for ok_host in (f"localhost:{ephemeral_port}", "[::1]", "mac.example-tailnet.ts.net"):
+                    code, _hdrs, _raw = _get("/api/v1/status", {"Host": ok_host, **good_auth})
+                    _assert(code == 200, f"HTTP allowed Host '{ok_host}' accepted")
+                for site in ("same-origin", "cross-site"):
+                    code, _hdrs, raw_body = _get("/api/v1/config", {"Sec-Fetch-Site": site, **good_auth})
+                    _assert(
+                        code == 403 and json.loads(raw_body.decode("utf-8")).get("error") == "browser_fetch_forbidden",
+                        f"HTTP Sec-Fetch-Site {site} rejected with 403",
+                    )
+                host_cfg = load_config()
+                host_cfg["agent_allowed_hosts"] = ["bookcast.example.internal"]
+                save_config(host_cfg)
+                code, _hdrs, _raw = _get("/api/v1/status", {"Host": "bookcast.example.internal", **good_auth})
+                code_ts, _hdrs, _raw = _get("/api/v1/status", {"Host": "mac.example-tailnet.ts.net", **good_auth})
+                _assert(code == 200 and code_ts == 403, "agent_allowed_hosts replaces the default Host allow-list")
+                host_cfg["agent_allowed_hosts"] = ["*.ts.net"]
+                save_config(host_cfg)
 
                 # Check invalid Bearer token -> 401
                 code, _hdrs, raw_body = _get("/api/v1/status", {"Authorization": "Bearer wrong-token"})

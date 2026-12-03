@@ -24,5 +24,6 @@
   },
   "agent_mcp_enabled": true,
   "agent_allow_input": false,
-  "agent_remote_token": ""
+  "agent_remote_token": "",
+  "agent_allowed_hosts": ["*.ts.net"]
 }

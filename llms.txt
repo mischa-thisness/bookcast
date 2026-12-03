@@ -4,7 +4,7 @@
 
 ## Quick AI Agent Connection
 
-- **Authentication:** every MCP, REST, and SSE request requires `Authorization: Bearer <token>` (contents of `~/.config/bookcast/token`, or `agent_remote_token` when configured), including loopback requests; only `GET /health` is public
+- **Authentication:** every MCP, REST, and SSE request requires `Authorization: Bearer <token>` (contents of `~/.config/bookcast/token`, or `agent_remote_token` when configured), including loopback requests; only `GET /health` is public. The `Host` must be `127.0.0.1`, `localhost`, `[::1]` or match `agent_allowed_hosts` (default `*.ts.net`), and browser-initiated requests (`Origin` or `Sec-Fetch-Site`) get `403`
 - **Streamable HTTP MCP (embedded in BookCast.app):** `http://127.0.0.1:18790/mcp`
 - **Stdio MCP (cross-platform Python 3.9+ stdlib, zero deps; attaches the local token itself):** `python3 mcp/bookcast_mcp.py`
 - **Standalone HTTP MCP (Python fallback):** `python3 mcp/bookcast_mcp.py --http --port 18790`

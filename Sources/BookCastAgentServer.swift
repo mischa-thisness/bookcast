@@ -72,6 +72,68 @@ final class BookCastAgentServer: @unchecked Sendable {
         return false
     }
 
+    /// Browsers send `Sec-Fetch-Site` on every request they make (`none` only for a URL typed by the
+    /// user). Agent clients never send it, so any other value means a web page initiated the
+    /// request, including a same-origin read after DNS rebinding, which carries no `Origin`.
+    static func isBrowserInitiatedFetch(_ headers: [String: String]) -> Bool {
+        guard let site = headers["sec-fetch-site"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !site.isEmpty else {
+            return false
+        }
+        return site != "none"
+    }
+
+    /// Host name from a `Host` header value (`name`, `name:port`, `[v6]`, `[v6]:port`), lower-cased
+    /// and without a trailing dot. Returns nil for a malformed value.
+    static func hostName(fromHostHeader value: String) -> String? {
+        var v = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var port: String? = nil
+        if v.hasPrefix("[") {
+            guard let close = v.firstIndex(of: "]") else { return nil }
+            let rest = String(v[v.index(after: close)...])
+            if !rest.isEmpty {
+                guard rest.hasPrefix(":") else { return nil }
+                port = String(rest.dropFirst())
+            }
+            v = String(v[v.index(after: v.startIndex)..<close])
+        } else if let colon = v.firstIndex(of: ":") {
+            port = String(v[v.index(after: colon)...])
+            v = String(v[..<colon])
+        }
+        if let port {
+            guard !port.isEmpty, port.count <= 5, port.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        }
+        while v.hasSuffix(".") { v.removeLast() }
+        guard !v.isEmpty, !v.contains(where: { $0 == "/" || $0 == "@" || $0.isWhitespace }) else { return nil }
+        return v
+    }
+
+    /// DNS-rebinding defence: agent routes only answer to a loopback Host or a name the owner
+    /// allowed (`agent_allowed_hosts`, `*.suffix` wildcards). A request without a Host header is
+    /// accepted: browsers always send one, so its absence does not indicate a web page.
+    static func isAllowedAgentHost(_ hostHeader: String?, allowedHosts: [String]) -> Bool {
+        guard let raw = hostHeader, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return true
+        }
+        guard let name = hostName(fromHostHeader: raw) else { return false }
+        if name == "127.0.0.1" || name == "localhost" || name == "::1" {
+            return true
+        }
+        for entry in allowedHosts {
+            var pattern = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            while pattern.hasSuffix(".") { pattern.removeLast() }
+            if pattern.hasPrefix("*.") {
+                let suffix = String(pattern.dropFirst())  // keeps the leading "."
+                if suffix.count > 1, name.hasSuffix(suffix), name.count > suffix.count {
+                    return true
+                }
+            } else if !pattern.isEmpty, pattern == name {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Placeholder printed by `--mcp-config` when the real credential is not requested.
     static let tokenPlaceholder = "<contents of ~/.config/bookcast/token>"
 
@@ -84,19 +146,30 @@ final class BookCastAgentServer: @unchecked Sendable {
         Self.evaluateAgentAuth(
             headers: headers,
             serverAuthToken: serverAuthToken,
-            agentRemoteToken: BookCastConfigStore.shared.agentRemoteToken()
+            agentRemoteToken: BookCastConfigStore.shared.agentRemoteToken(),
+            allowedHosts: BookCastConfigStore.shared.agentAllowedHosts()
         )
     }
 
     /// The agent auth policy as a pure function of its inputs so it can be unit-tested.
     /// `headers` must use lower-cased names (as produced by `HTTPRequestParser`).
+    /// Order: browser Origin, browser fetch metadata, Host allow-list, then the bearer token.
     static func evaluateAgentAuth(
         headers: [String: String],
         serverAuthToken: String,
-        agentRemoteToken: String
+        agentRemoteToken: String,
+        allowedHosts: [String] = BookCastConfigStore.defaultAgentAllowedHosts
     ) -> (allowed: Bool, status: Int, error: String, hint: String) {
         if isBrowserOriginPresent(headers) {
             return (false, 403, "browser_origin_forbidden", "Browser Origin headers are rejected on MCP and /api/v1/* endpoints to prevent CSRF and DNS-rebinding.")
+        }
+
+        if isBrowserInitiatedFetch(headers) {
+            return (false, 403, "browser_fetch_forbidden", "Requests initiated by a web page (Sec-Fetch-Site other than none) are rejected on MCP and /api/v1/* endpoints.")
+        }
+
+        if !isAllowedAgentHost(headers["host"], allowedHosts: allowedHosts) {
+            return (false, 403, "host_not_allowed", "The Host header must be 127.0.0.1, localhost or [::1], or match agent_allowed_hosts (default *.ts.net) in ~/.config/bookcast/config.json on the Mac.")
         }
 
         let expected = agentRemoteToken.isEmpty ? serverAuthToken : agentRemoteToken
