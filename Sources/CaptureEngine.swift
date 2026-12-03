@@ -207,6 +207,17 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let tsMs: UInt32
     }
     private var heldFrame: HeldFrame?
+    /// The newest captured image, encoded or not (capture queue only). ScreenCaptureKit sends
+    /// no new image while the screen is static, so a keyframe request is answered by encoding
+    /// this one again. Cleared whenever the stream or encoder is torn down.
+    private var lastCapturedFrame: HeldFrame?
+    /// A repeat of `lastCapturedFrame` is scheduled (capture queue only).
+    private var keyframeRepeatPending = false
+    /// How long a keyframe request waits for a fresh frame before the last one is re-encoded.
+    private static let keyframeRepeatDelaySeconds = 0.05
+    /// A stream whose startCapture() is in flight (stateLock). Its frames are accepted while
+    /// capture is still wanted, so the first complete frame after a start is not dropped.
+    private var startingStream: SCStream?
 
     var onVideoPacket: ((Data) -> Void)?
     /// Asked on the capture queue before each frame is encoded. Returning false skips the
@@ -439,8 +450,46 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     func requestKeyframe() {
         queue.async { [weak self] in
-            self?.forceNextKeyframe = true
+            guard let self else { return }
+            self.forceNextKeyframe = true
+            self.scheduleKeyframeRepeat()
         }
+    }
+
+    /// Capture queue only. If no new frame has consumed a pending keyframe request after a
+    /// short wait (the screen is static), encodes the newest captured image again as a
+    /// keyframe, so a viewer that joins or recovers does not wait for the screen to change.
+    private func scheduleKeyframeRepeat() {
+        guard !keyframeRepeatPending else { return }
+        keyframeRepeatPending = true
+        queue.asyncAfter(deadline: .now() + CaptureEngine.keyframeRepeatDelaySeconds) { [weak self] in
+            guard let self else { return }
+            self.keyframeRepeatPending = false
+            self.repeatLastFrameAsKeyframe()
+        }
+    }
+
+    /// Capture queue only.
+    private func repeatLastFrameAsKeyframe() {
+        // A frame held back under backpressure is encoded (as the keyframe) once a viewer drains.
+        guard forceNextKeyframe, compressionSession != nil, heldFrame == nil,
+              let last = lastCapturedFrame, isCaptureRunning() else { return }
+        // A presentation time just after the original keeps the encoder's timestamps rising;
+        // a real frame is always at least one frame interval (8 ms or more) later.
+        let pts = last.pts.isValid ? CMTimeAdd(last.pts, CMTime(value: 1, timescale: 1000)) : last.pts
+        let frame = HeldFrame(imageBuffer: last.imageBuffer, pts: pts, duration: .invalid, tsMs: captureTimestampMs())
+        lastCapturedFrame = frame
+        if let gate = shouldEncodeVideoFrame, !gate() {
+            heldFrame = frame
+            return
+        }
+        encodeVideoFrame(frame.imageBuffer, pts: frame.pts, duration: frame.duration, tsMs: frame.tsMs)
+    }
+
+    /// Milliseconds since the current stream started, as carried in each video packet.
+    /// Capture queue only (startMonotonic is written there). Wraps instead of trapping.
+    private func captureTimestampMs() -> UInt32 {
+        UInt32(truncatingIfNeeded: (DispatchTime.now().uptimeNanoseconds &- startMonotonic) / 1_000_000)
     }
 
     /// Tells the engine a viewer has room again. If the newest captured frame was skipped
@@ -614,6 +663,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         await onCaptureQueue { [weak self] in
             guard let self else { return }
             self.heldFrame = nil
+            self.lastCapturedFrame = nil
             // The next session starts from the configured bitrate again.
             self.bitrateController = nil
             if let sess = self.compressionSession {
@@ -744,6 +794,9 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 CaptureEngine.applyBitrate(to: encoder.session, bitrateBps: self.resolveTargetBitrate(ceilingMbps: plan.bitrateMbps))
                 self.forceNextKeyframe = true
                 self.heldFrame = nil
+                // A static screen sends no new frame: re-encode the last one with the new
+                // encoder (VideoToolbox scales it if the size changed).
+                self.scheduleKeyframeRepeat()
                 self.stateLock.lock()
                 self.activeCodec = encoder.codec
                 self.encodedWidth = plan.width
@@ -824,7 +877,8 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         scCfg.height = outH
         scCfg.scalesToFit = true
         scCfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
-        scCfg.queueDepth = clampedFps >= 90 ? 4 : 3
+        // One surface more than the pipeline needs: the newest frame is kept for keyframe repeats.
+        scCfg.queueDepth = clampedFps >= 90 ? 5 : 4
         scCfg.showsCursor = true
         // Full-range NV12 when Sharp Text is enabled for crisp dark-mode terminal/IDE subpixel edges
         scCfg.pixelFormat = cfg.sharpText
@@ -858,6 +912,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         await onCaptureQueue { [weak self] in
             guard let self else { return }
             self.heldFrame = nil
+            self.lastCapturedFrame = nil
             if let sess = self.compressionSession {
                 VTCompressionSessionInvalidate(sess)
                 self.compressionSession = nil
@@ -946,11 +1001,14 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             if cfg.audioEnabled {
                 try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.audioQueue)
             }
+            // The first frame can arrive before startCapture() returns: accept it.
+            self.stateLock.withLock { self.startingStream = newStream }
             try await newStream.startCapture()
 
             // Install the stream only if capture is still wanted: a stop() that arrived while
             // this start was in flight has already cleared `desiredRunning`.
             let install: (installed: Bool, configChanged: Bool, codec: String) = self.stateLock.withLock {
+                self.startingStream = nil
                 guard self.desiredRunning else { return (false, false, self.activeCodec) }
                 self.stream = newStream
                 // A setting changed while this start was in flight is kept, not overwritten
@@ -990,6 +1048,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             }
         } catch {
             self.stateLock.withLock {
+                self.startingStream = nil
                 self.isRunning = false
                 self.appliedConfig = nil
                 self.appliedPreferredDisplayID = nil
@@ -1172,6 +1231,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             await self.onCaptureQueue { [weak self] in
                 guard let self else { return }
                 self.heldFrame = nil
+                self.lastCapturedFrame = nil
                 if let sess = self.compressionSession {
                     VTCompressionSessionInvalidate(sess)
                     self.compressionSession = nil
@@ -1191,7 +1251,10 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         // Drop samples from a stream that is not (or no longer) the installed one, so a frame
         // is never encoded by an encoder built for another stream.
-        let accept: Bool = stateLock.withLock { self.isRunning && self.stream === stream }
+        let accept: Bool = stateLock.withLock {
+            (self.isRunning && self.stream === stream)
+                || (self.desiredRunning && self.startingStream === stream)
+        }
         guard accept else { return }
         if type == .screen {
             handleVideoSample(sampleBuffer)
@@ -1206,13 +1269,15 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let dur = CMSampleBufferGetDuration(sampleBuffer)
-        let tsMs = UInt32(truncatingIfNeeded: (DispatchTime.now().uptimeNanoseconds &- startMonotonic) / 1_000_000)
+        let tsMs = captureTimestampMs()
+        let frame = HeldFrame(imageBuffer: imageBuffer, pts: pts, duration: dur, tsMs: tsMs)
+        lastCapturedFrame = frame
 
         // Drop before encoding, not after: when every viewer is saturated the frame is held
         // back un-encoded (a pending keyframe request stays pending) and replaced by the
         // next capture, so the encoder never references a frame the viewers did not get.
         if let gate = shouldEncodeVideoFrame, !gate() {
-            heldFrame = HeldFrame(imageBuffer: imageBuffer, pts: pts, duration: dur, tsMs: tsMs)
+            heldFrame = frame
             // Every viewer's socket is full: the link is slower than the encoder.
             noteCongestionSignal(congested: true)
             return
