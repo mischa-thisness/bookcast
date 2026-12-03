@@ -2090,8 +2090,10 @@ final class BookCastServer: @unchecked Sendable {
         case "config":
             var cfg = capture.getConfig()
             if let d = msg["displayIndex"] as? Int { cfg.displayIndex = d }
-            if let w = msg["width"] as? Int { cfg.width = w }
-            if let h = msg["height"] as? Int { cfg.height = h }
+            // The PWA sends only the fields a viewer changed; everything else keeps its value.
+            // Same limits as bookcast_stream set_encoder (0 = native 2x).
+            if let w = msg["width"] as? Int { cfg.width = max(0, min(3840, w)) }
+            if let h = msg["height"] as? Int { cfg.height = max(0, min(2160, h)) }
             if let f = msg["fps"] as? Int { cfg.fps = f }
             if let b = msg["bitrateMbps"] as? Double { cfg.bitrateMbps = b }
             if let c = msg["codec"] as? String { cfg.codec = c.lowercased() }

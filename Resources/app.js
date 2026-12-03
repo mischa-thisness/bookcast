@@ -208,7 +208,7 @@
           hevcErrorTimes = [];
           showToast("HEVC decode fallback -> H.264");
           document.getElementById("selCodec").value = "h264";
-          pushConfig();
+          pushConfig({ codec: "h264" });
         } else {
           requestKeyframe();
         }
@@ -236,7 +236,7 @@
       if (codecKind === "hevc") {
         showToast("HEVC unsupported -> switching to H.264");
         document.getElementById("selCodec").value = "h264";
-        pushConfig();
+        pushConfig({ codec: "h264" });
       }
     }
   }
@@ -304,6 +304,27 @@
     }
   }
 
+  // Selects `value` in a drawer <select>. A value with no preset gets a single "custom"
+  // option, so the control never reads back as "" (which would send 0 to the Mac).
+  function syncSelect(id, value, label) {
+    const sel = document.getElementById(id);
+    let custom = sel.querySelector("option[data-custom]");
+    const preset = Array.from(sel.options).find((o) => o.value === value && !o.dataset.custom);
+    if (preset) {
+      if (custom) custom.remove();
+      sel.value = value;
+      return;
+    }
+    if (!custom) {
+      custom = document.createElement("option");
+      custom.dataset.custom = "1";
+      sel.appendChild(custom);
+    }
+    custom.value = value;
+    custom.textContent = `${label} (custom)`;
+    sel.value = value;
+  }
+
   function applyStatus(st) {
     const selD = document.getElementById("selDisplay");
     if (Array.isArray(st.displays)) {
@@ -322,8 +343,20 @@
       sharpTextOn = !!st.config.sharpText;
       document.getElementById("btnSharp").classList.toggle("on", sharpTextOn);
       canvas.classList.toggle("sharp", sharpTextOn);
-      if (st.config.codec) document.getElementById("selCodec").value = st.config.codec;
-      if (st.config.fps) document.getElementById("selFps").value = String(st.config.fps);
+      // Show what the Mac is actually using, including values set in config.json or by an
+      // agent that the drawer has no preset for.
+      if (st.config.codec) syncSelect("selCodec", st.config.codec, String(st.config.codec).toUpperCase());
+      if (Number.isFinite(st.config.fps) && st.config.fps > 0) {
+        syncSelect("selFps", String(st.config.fps), `${st.config.fps} fps`);
+      }
+      if (Number.isFinite(st.config.bitrateMbps) && st.config.bitrateMbps > 0) {
+        const mbps = Number(st.config.bitrateMbps);
+        syncSelect("selBitrate", String(mbps), `${mbps}M`);
+      }
+      if (Number.isFinite(st.config.width) && Number.isFinite(st.config.height)) {
+        const res = `${st.config.width}x${st.config.height}`;
+        syncSelect("selRes", res, st.config.width > 0 ? `${st.config.width}×${st.config.height}` : "Native 2x (Retina)");
+      }
     }
     if (typeof st.hostname === "string" && st.hostname.trim()) {
       hostName = st.hostname.trim();
@@ -940,33 +973,39 @@
     };
   });
 
-  function pushConfig() {
-    const [w, h] = document.getElementById("selRes").value.split("x").map(Number);
-    const chosenCodec = document.getElementById("selCodec").value;
-    sendJSON({
-      type: "config",
-      displayIndex: Number(document.getElementById("selDisplay").value || 0),
-      width: w,
-      height: h,
-      fps: Number(document.getElementById("selFps").value),
-      bitrateMbps: Number(document.getElementById("selBitrate").value),
-      codec: chosenCodec,
-      sharpText: sharpTextOn,
-      audioEnabled: audioOn,
-    });
+  // Sends only the settings this viewer changed: the Mac keeps everything else as it is
+  // (values from config.json, an agent or another viewer are never overwritten).
+  function pushConfig(fields) {
+    sendJSON(Object.assign({ type: "config" }, fields));
   }
-  ["selDisplay", "selRes", "selCodec", "selFps", "selBitrate"].forEach((id) => {
-    document.getElementById(id).onchange = pushConfig;
+  const configFromControl = {
+    selDisplay: (v) => ({ displayIndex: Number(v) }),
+    selRes: (v) => {
+      const [width, height] = v.split("x").map(Number);
+      return { width, height };
+    },
+    selCodec: (v) => ({ codec: v }),
+    selFps: (v) => ({ fps: Number(v) }),
+    selBitrate: (v) => ({ bitrateMbps: Number(v) }),
+  };
+  Object.keys(configFromControl).forEach((id) => {
+    const sel = document.getElementById(id);
+    sel.onchange = () => {
+      if (sel.value === "") return;
+      pushConfig(configFromControl[id](sel.value));
+    };
   });
 
   document.getElementById("btnSharp").onclick = () => {
     sharpTextOn = !sharpTextOn;
     document.getElementById("btnSharp").classList.toggle("on", sharpTextOn);
     canvas.classList.toggle("sharp", sharpTextOn);
+    const fields = { sharpText: sharpTextOn };
     if (sharpTextOn && Number(document.getElementById("selBitrate").value) < 18) {
       document.getElementById("selBitrate").value = "28";
+      fields.bitrateMbps = 28;
     }
-    pushConfig();
+    pushConfig(fields);
     showToast(sharpTextOn ? "Retina Sharp Text 2x ON" : "Sharp Text OFF");
   };
 
@@ -980,7 +1019,7 @@
   document.getElementById("btnAudio").onclick = () => {
     setAudioButton(!audioOn);
     if (audioOn && !audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
-    pushConfig();
+    pushConfig({ audioEnabled: audioOn });
   };
   // Audio turned on from the Mac or by an agent starts suspended until the page gets a gesture
   document.addEventListener("pointerdown", () => {
