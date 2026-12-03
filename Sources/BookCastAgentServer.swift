@@ -203,6 +203,25 @@ final class BookCastAgentServer: @unchecked Sendable {
         return (true, 200, "", "")
     }
 
+    /// Absolute path of the stdio proxy script: the copy build.sh puts in the app bundle, else the
+    /// working copy next to a development binary (.build/BookCast) or in the current directory.
+    /// The repository-relative path is the last resort.
+    static func stdioScriptPath() -> String {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if Bundle.main.bundleURL.pathExtension == "app", let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent("mcp/bookcast_mcp.py"))
+        } else {
+            let execDir = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+            candidates.append(execDir.appendingPathComponent("../mcp/bookcast_mcp.py").standardizedFileURL)
+            candidates.append(URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("mcp/bookcast_mcp.py"))
+        }
+        for candidate in candidates where fm.fileExists(atPath: candidate.path) {
+            return candidate.path
+        }
+        return "mcp/bookcast_mcp.py"
+    }
+
     /// Prints a ready-to-paste MCP client snippet. `token` nil emits a placeholder instead of the credential.
     static func formatMcpClientConfig(client: String = "http", port: UInt16 = 18790, token: String? = nil) -> String {
         let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -226,7 +245,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "mcpServers": [
                     "bookcast": [
                         "command": "python3",
-                        "args": ["mcp/bookcast_mcp.py"],
+                        "args": [stdioScriptPath()],
                     ]
                 ]
             ]
@@ -709,7 +728,8 @@ final class BookCastAgentServer: @unchecked Sendable {
 
     private func executeVirtualDisplay(_ args: [String: Any]) -> (Bool, [String: Any]) {
         let action = ((args["action"] as? String) ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let profile = ((args["profile"] as? String) ?? "phone").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // A call that names no profile uses the owner's default_virtual_display_profile.
+        let profile = ((args["profile"] as? String) ?? BookCastConfigStore.shared.defaultVirtualDisplayProfile()).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         switch action {
         case "status":
@@ -769,7 +789,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         case "list", "status":
             return (true, [
                 "ok": true,
-                "active_preset": input.activePreset,
+                "active_preset": input.activePresetJSON,
                 "displayplacer": input.inspectDisplayplacer(),
                 "presets": BookCastConfigStore.shared.displayPresets(),
             ])
@@ -812,7 +832,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "ok": outcome.ok,
                 "action": "apply",
                 "preset": outcome.preset,
-                "active_preset": input.activePreset,
+                "active_preset": input.activePresetJSON,
                 "detail": outcome.detail,
             ]
             if let error = outcome.error { result["error"] = error }
@@ -1179,7 +1199,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "profile": vSnap.profile,
                 "display_id": vSnap.displayID,
             ],
-            "active_preset": input.activePreset,
+            "active_preset": input.activePresetJSON,
             "displays": displays,
             "privacy_curtain": input.privacyCurtainActive,
             "keep_awake": input.keepAwakeActive,
@@ -1224,7 +1244,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             "ok": true,
             "mode": "native",
             "active_display_id": capture.snapshot().activeDisplayID,
-            "active_preset": input.activePreset,
+            "active_preset": input.activePresetJSON,
             "virtual_display": [
                 "supported": VirtualDisplayManager.isSupported,
                 "active": vSnap.active,
@@ -1397,7 +1417,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             "mcp": [
                 "streamable_http": "http://127.0.0.1:\(port)/mcp",
                 "transport": "streamable-http",
-                "stdio_command": ["python3", "mcp/bookcast_mcp.py"],
+                "stdio_command": ["python3", Self.stdioScriptPath()],
                 "enabled": BookCastConfigStore.shared.isAgentMcpEnabled(),
                 "protocols": Array(Self.supportedProtocols).sorted(),
             ],
@@ -1555,7 +1575,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             description: "Create, switch, disable, or inspect a native CoreGraphics CGVirtualDisplay for headless/clamshell 120Hz HiDPI streaming (20:9 mobile OLED or 16:9).",
             properties: [
                 "action": prop("string", "Virtual display operation.", enumVals: ["status", "enable", "disable", "toggle"]),
-                "profile": prop("string", "Virtual display profile ('phone'/'pixel' for 20:9 2992x1344 HiDPI @120Hz, or '16:9' for 3840x2160 HiDPI @120Hz).", enumVals: ["phone", "pixel", "16:9"]),
+                "profile": prop("string", "Virtual display profile ('phone'/'pixel' for 20:9 2992x1344 HiDPI @120Hz, or '16:9' for 3840x2160 HiDPI @120Hz). Default: the config's default_virtual_display_profile.", enumVals: ["phone", "pixel", "16:9"]),
             ],
             required: ["action"],
             readOnly: false,
@@ -1640,7 +1660,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         makeTool(
             "bookcast_config",
             title: "Read or Update BookCast Config",
-            description: "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. agent_allow_input, agent_allow_clipboard_read, agent_mcp_enabled, agent_remote_token, displayplacer_path and displayplacer_allow_user_writable are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
+            description: "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. The default_* encoder values are read when BookCast starts, so a change applies after the next launch (use bookcast_stream set_encoder for the running stream); default_virtual_display_profile applies to the next bookcast_virtual_display call that names no profile. agent_allow_input, agent_allow_clipboard_read, agent_mcp_enabled, agent_remote_token, displayplacer_path and displayplacer_allow_user_writable are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
             properties: [
                 "action": prop("string", "Config operation (default: get).", enumVals: ["get", "set"]),
                 "host_name": prop("string", "Custom display hostname shown in PWA & status (blank = macOS localizedName)."),

@@ -106,7 +106,11 @@ final class InputAndSystem: @unchecked Sendable {
     private var screenObserver: NSObjectProtocol?
     private var terminateObserver: NSObjectProtocol?
     private var _keepAwakeActive = false
-    private var _activePreset = "desk"
+    /// Empty until a preset has been applied in this process (nothing is assumed about the layout).
+    private var _activePreset = ""
+    /// The display layout from before this process first applied a preset (display specs parsed
+    /// from `displayplacer list`), so an unsaved `desk` preset can put it back. Guarded by stateLock.
+    private var _layoutBeforePresets: [String]?
 
     var onStateChanged: (() -> Void)?
     /// Called on the main thread after curtain windows were created, so capture can refresh
@@ -169,6 +173,13 @@ final class InputAndSystem: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         return _activePreset
+    }
+
+    /// `activePreset` for agent replies: null until a preset has been applied, as in bookcast_mcp.py.
+    var activePresetJSON: Any {
+        let preset = activePreset
+        if preset.isEmpty { return NSNull() }
+        return preset
     }
 
     func currentMousePoint(bounds: CGRect) -> CGPoint {
@@ -732,6 +743,32 @@ final class InputAndSystem: @unchecked Sendable {
     static let displayplacerListTimeout: TimeInterval = 5
     static let displayplacerApplyTimeout: TimeInterval = 20
 
+    /// The quoted display specs of the `displayplacer "id:..." "id:..."` command that
+    /// `displayplacer list` prints for the current layout.
+    static func parseDisplayplacerCommand(_ command: String) -> [String] {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("displayplacer "),
+              let regex = try? NSRegularExpression(pattern: #""([^"]+)""#) else { return [] }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        return regex.matches(in: trimmed, options: [], range: range).compactMap { match in
+            guard let r = Range(match.range(at: 1), in: trimmed) else { return nil }
+            let spec = trimmed[r].trimmingCharacters(in: .whitespacesAndNewlines)
+            return spec.isEmpty ? nil : spec
+        }
+    }
+
+    /// The persistent ID of the main display (the spec at origin (0,0)) in the current layout.
+    static func mainDisplayID(inSpecs specs: [String]) -> String? {
+        for spec in specs {
+            let tokens = spec.split(separator: " ", omittingEmptySubsequences: true)
+            if tokens.contains("origin:(0,0)"), let first = tokens.first, first.hasPrefix("id:") {
+                let id = String(first.dropFirst(3))
+                if !id.isEmpty { return id }
+            }
+        }
+        return nil
+    }
+
     private func extractPersistentID(from arg: String) -> String? {
         let trimmed = arg.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("id:") else { return nil }
@@ -786,14 +823,26 @@ final class InputAndSystem: @unchecked Sendable {
         let info = inspectDisplayplacer()
         let attachedList = (info["persistent_ids"] as? [String]) ?? []
         let attached = Set(attachedList)
+        let currentSpecs = Self.parseDisplayplacerCommand((info["current_command"] as? String) ?? "")
+        let currentLayoutUsable = !currentSpecs.isEmpty && Self.validateDisplayplacerArgs(currentSpecs) == nil
+        stateLock.lock()
+        let layoutBeforePresets = _layoutBeforePresets
+        stateLock.unlock()
 
         var rawArgs: [String] = []
+        var restoringLayout = false
         let presets = BookCastConfigStore.shared.displayPresets()
         if let entry = presets[presetKey] ?? presets[presetKey.lowercased()],
            let arr = entry["args"] as? [String], !arr.isEmpty {
             rawArgs = arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             if let problem = Self.validateDisplayplacerArgs(rawArgs) {
                 return failure("invalid_preset_args", "Display preset '\(presetKey)' was not applied: \(problem) Fix display_presets in ~/.config/bookcast/config.json.")
+            }
+        } else if presetKey.lowercased() == "desk" {
+            // An unsaved 'desk' puts back the layout from before the first preset BookCast applied.
+            if let saved = layoutBeforePresets {
+                rawArgs = saved
+                restoringLayout = true
             }
         }
 
@@ -812,8 +861,11 @@ final class InputAndSystem: @unchecked Sendable {
             if args.count == 1 && rawArgs.count > 1 {
                 args[0] = normalizeOriginToZero(args[0])
             }
-        } else if presetKey.lowercased() == "phone", let primaryID = attachedList.first {
-            // Sensible zero-config mobile fallback for the primary attached display
+        } else if presetKey.lowercased() == "phone",
+                  layoutBeforePresets != nil || currentLayoutUsable,
+                  let primaryID = Self.mainDisplayID(inSpecs: currentSpecs).flatMap({ attached.contains($0) ? $0 : nil }) ?? attachedList.first {
+            // Zero-config mobile fallback for the main display. Used only when the current layout can
+            // be remembered, so an unsaved 'desk' can put it back.
             args = [
                 "id:\(primaryID) res:1920x1080 hz:60 color_depth:8 enabled:true scaling:on origin:(0,0) degree:0"
             ]
@@ -833,6 +885,16 @@ final class InputAndSystem: @unchecked Sendable {
             return failure("invalid_preset_args", "Display preset '\(presetKey)' was not applied: \(problem)")
         }
 
+        // Remember the layout as it is before BookCast changes it for the first time. Kept only
+        // when it passes the same grammar check, since it is handed to displayplacer later.
+        if !restoringLayout, currentLayoutUsable {
+            stateLock.lock()
+            if _layoutBeforePresets == nil {
+                _layoutBeforePresets = currentSpecs
+            }
+            stateLock.unlock()
+        }
+
         do {
             let result = try HelperProcess.run(bin, arguments: args, timeout: Self.displayplacerApplyTimeout)
             // Any run may have changed the layout (a timed-out one partly), so list afresh next time
@@ -846,7 +908,8 @@ final class InputAndSystem: @unchecked Sendable {
                 _activePreset = presetKey
                 stateLock.unlock()
                 onStateChanged?()
-                return DisplayPresetOutcome(ok: true, preset: presetKey, detail: "Applied preset '\(presetKey)' (\(args.count) display\(args.count == 1 ? "" : "s"))", error: nil)
+                let what = restoringLayout ? "Restored the display layout from before the first preset" : "Applied preset '\(presetKey)'"
+                return DisplayPresetOutcome(ok: true, preset: presetKey, detail: "\(what) (\(args.count) display\(args.count == 1 ? "" : "s"))", error: nil)
             }
             // Helper output reaches the agent; keep it short
             return failure("displayplacer_failed", "displayplacer exit \(result.status): \(String(msg.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000)))")

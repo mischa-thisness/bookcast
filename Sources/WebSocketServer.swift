@@ -711,7 +711,7 @@ enum HTTPRequestParser {
 }
 
 /// Cross-site WebSocket hijacking and CSRF defence for the PWA routes (`/ws`, `/api/auth` and the
-/// legacy `/api/*` routes). Pure logic with no I/O so it can be unit-tested.
+/// identity route). Pure logic with no I/O so it can be unit-tested.
 ///
 /// A request a browser sends on behalf of a page always carries `Origin` (WebSocket handshakes and
 /// POSTs) and usually `Sec-Fetch-Site`. Such a request is only accepted when it comes from the
@@ -1201,7 +1201,7 @@ final class BookCastServer: @unchecked Sendable {
         }
     }
 
-    /// While paused, PWA logins and legacy `/api/*` calls are refused, and pausing disconnects
+    /// While paused, PWA logins are refused, and pausing disconnects
     /// current viewers. The agent API is unaffected (it has its own kill switch, `agent_mcp_enabled`).
     func setRemoteViewersPaused(_ paused: Bool) {
         clientsLock.lock()
@@ -1656,7 +1656,7 @@ final class BookCastServer: @unchecked Sendable {
             return
         }
 
-        // PWA login and the legacy routes only answer the page BookCast served (or non-browser clients)
+        // PWA login only answers the page BookCast served (or non-browser clients)
         if path.hasPrefix("/api/") {
             if let refusal = BrowserOriginPolicy.refusal(headers: headers) {
                 sendHTTPError(session, code: 403, error: refusal)
@@ -1707,70 +1707,8 @@ final class BookCastServer: @unchecked Sendable {
             return
         }
 
-        // Legacy authenticated REST endpoints (preserved for PWA & direct script compatibility)
-        switch checkServerToken(extractToken(headers: headers)) {
-        case .valid:
-            if viewersPaused {
-                sendHTTPError(session, code: 403, error: "paused_on_mac")
-                return
-            }
-            if method == "POST" {
-                BookCastAudit.session.notice("legacy api call route=\(BookCastAudit.token(path), privacy: .public) source=\(remoteHost, privacy: .public)")
-            }
-        case .invalid:
-            sendHTTP(session, status: "401 Unauthorized", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
-            return
-        case .throttled:
-            sendHTTPError(session, code: 429, error: "too_many_failed_attempts")
-            return
-        }
-
-        if method == "GET" && path == "/api/status" {
-            let payload = buildStatusDict()
-            let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])) ?? Data("{}".utf8)
-            sendHTTP(session, status: "200 OK", contentType: "application/json", body: data, extraHeaders: ["Cache-Control": "no-store"])
-            return
-        }
-
-        if method == "POST" && (path == "/api/display-preset" || path == "/api/virtual-display"),
-           BookCastConfigStore.shared.isRemoteViewOnly() {
-            sendHTTPError(session, code: 403, error: "view_only")
-            return
-        }
-
-        if method == "POST" && path == "/api/display-preset" {
-            let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
-            let preset = (obj["preset"] as? String) ?? "desk"
-            let (ok, msg) = input.applyDisplayPreset(preset)
-            // Refresh capture for the new layout only if it was already running: this route
-            // must not start recording the screen with nobody watching.
-            if ok && capture.isCaptureWanted() { capture.restart() }
-            let data = (try? JSONSerialization.data(withJSONObject: ["ok": ok, "preset": input.activePreset, "detail": msg])) ?? Data("{}".utf8)
-            sendHTTP(session, status: ok ? "200 OK" : "500 Internal Server Error", contentType: "application/json", body: data, extraHeaders: ["Cache-Control": "no-store"])
-            return
-        }
-
-        if method == "POST" && path == "/api/wake" {
-            input.wakeDisplay()
-            sendHTTP(session, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true,\"action\":\"wake\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
-            return
-        }
-
-        if method == "POST" && path == "/api/virtual-display" {
-            let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
-            let action = ((obj["action"] as? String) ?? "toggle").lowercased()
-            let (ok, msg) = handleVirtualDisplayAction(action)
-            let data = (try? JSONSerialization.data(withJSONObject: [
-                "ok": ok,
-                "virtualDisplayActive": input.virtualDisplay.isActive,
-                "virtualDisplayProfile": input.virtualDisplay.activeProfile,
-                "virtualDisplayID": input.virtualDisplay.displayID,
-                "detail": msg,
-            ])) ?? Data("{}".utf8)
-            sendHTTP(session, status: ok ? "200 OK" : "500 Internal Server Error", contentType: "application/json", body: data, extraHeaders: ["Cache-Control": "no-store"])
-            return
-        }
-
+        // The unversioned /api/status, /api/display-preset, /api/wake and /api/virtual-display
+        // routes were removed: the PWA never used them and they duplicated /api/v1/* (agent token).
         sendHTTP(session, status: "404 Not Found", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"not found\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
     }
 
@@ -2279,9 +2217,17 @@ final class BookCastServer: @unchecked Sendable {
         let sseList = Array(sseClients.values)
         clientsLock.unlock()
         guard !sseList.isEmpty else { return }
-        // A stream outlives the request that opened it: close those whose token was rotated out
+        // A stream outlives the request that opened it: close every stream once the kill switch
+        // is off, and those whose token was rotated out
+        let enabled = BookCastConfigStore.shared.isAgentMcpEnabled()
         let current = BookCastConfigStore.shared.agentCredential()?.value ?? ""
         for c in sseList {
+            guard enabled else {
+                fputs("[BookCast] Closing an SSE stream: agent_mcp_enabled is off\n", stderr)
+                removeClient(c)
+                c.conn.cancel()
+                continue
+            }
             guard constantTimeEquals(c.sseCredential, current) else {
                 fputs("[BookCast] Closing an SSE stream: its agent token is no longer valid\n", stderr)
                 removeClient(c)

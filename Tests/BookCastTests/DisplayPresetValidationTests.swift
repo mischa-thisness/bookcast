@@ -85,4 +85,20 @@ final class DisplayPresetValidationTests: XCTestCase {
             XCTAssertFalse(InputAndSystem.isValidDisplayPresetName(name), "'\(name)' should be rejected")
         }
     }
+
+    /// The layout `displayplacer list` reports is remembered so an unsaved 'desk' can restore it,
+    /// and the 'phone' fallback targets the main display (the one at origin (0,0)).
+    func testCurrentLayoutCommandParsesIntoSpecs() {
+        let command = #"displayplacer "id:CCC res:2560x1440 hz:60 scaling:on origin:(-2560,0) degree:0" "id:DDD res:1440x900 scaling:on origin:(0,0) degree:0""#
+        let specs = InputAndSystem.parseDisplayplacerCommand(command)
+        XCTAssertEqual(specs, [
+            "id:CCC res:2560x1440 hz:60 scaling:on origin:(-2560,0) degree:0",
+            "id:DDD res:1440x900 scaling:on origin:(0,0) degree:0",
+        ])
+        XCTAssertNil(InputAndSystem.validateDisplayplacerArgs(specs))
+        XCTAssertEqual(InputAndSystem.mainDisplayID(inSpecs: specs), "DDD")
+        XCTAssertEqual(InputAndSystem.parseDisplayplacerCommand(""), [])
+        XCTAssertEqual(InputAndSystem.parseDisplayplacerCommand(#"echo "id:A1""#), [])
+        XCTAssertNil(InputAndSystem.mainDisplayID(inSpecs: ["id:A1 origin:(10,0)"]))
+    }
 }

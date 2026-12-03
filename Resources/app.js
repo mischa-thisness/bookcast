@@ -394,7 +394,7 @@
     if (st.screenRecordingGranted === false) missing.push("Screen Recording");
     if (st.accessibilityGranted === false) missing.push("Accessibility");
     if (missing.length) {
-      tccBanner.textContent = `macOS permission needed on ${hostName}: System Settings → Privacy & Security → ${missing.join(" & ")} → enable BookCast, then reconnect.`;
+      tccBanner.textContent = `macOS permission needed on ${hostName}: System Settings → Privacy & Security → ${missing.join(" & ")} → enable BookCast, then restart BookCast on the Mac (menu bar → Restart BookCast) and reconnect.`;
       tccBanner.classList.remove("hidden");
     } else {
       tccBanner.classList.add("hidden");

@@ -150,6 +150,17 @@ let server = BookCastServer(
 
 let srOk = CGPreflightScreenCaptureAccess()
 let axOk = AXIsProcessTrusted()
+// Ask for missing permissions now, while the owner is likely at the Mac, rather than on the first
+// remote connection. The requests also list BookCast in System Settings so it can be switched on.
+// macOS shows each prompt only once; a Screen Recording grant applies after a restart
+// (menu bar: Restart BookCast).
+if !srOk {
+    _ = CGRequestScreenCaptureAccess()
+}
+if !axOk {
+    let promptOptions = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    _ = AXIsProcessTrustedWithOptions(promptOptions)
+}
 let hostName = BookCastConfigStore.shared.resolvedHostName()
 fputs("[BookCast] Starting v\(BookCastConfigStore.version) (\(hostName)) on 127.0.0.1:\(port) | mcp=http://127.0.0.1:\(port)/mcp | token=\(resolvedToken.source) | agent_token=\(agentToken?.source ?? "none") | resources=\(BookCastConfigStore.displayPath(resDir)) | ScreenRecording=\(srOk) Accessibility=\(axOk)\n", stderr)
 

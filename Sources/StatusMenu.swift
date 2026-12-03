@@ -1,4 +1,6 @@
 import AppKit
+import ApplicationServices
+import CoreGraphics
 import Foundation
 
 /// Menu-bar item for the owner at the Mac: shows that BookCast is running and how many viewers
@@ -81,6 +83,17 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         menu.addItem(lock)
 
         menu.addItem(.separator())
+        // macOS applies a new Screen Recording grant only when BookCast starts again.
+        var missing: [String] = []
+        if !CGPreflightScreenCaptureAccess() { missing.append("Screen Recording") }
+        if !AXIsProcessTrusted() { missing.append("Accessibility") }
+        if !missing.isEmpty {
+            addInfo("Needs \(missing.joined(separator: " & ")): enable BookCast in System Settings, then Restart")
+        }
+        let restartItem = NSMenuItem(title: "Restart BookCast", action: #selector(restartBookCast), keyEquivalent: "")
+        restartItem.target = self
+        menu.addItem(restartItem)
+
         let quit = NSMenuItem(title: "Quit BookCast", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
@@ -103,6 +116,11 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
 
     @objc private func lockScreen() {
         server.lockScreenForOwner()
+    }
+
+    @objc private func restartBookCast() {
+        BookCastAudit.session.notice("owner restarted BookCast from the menu bar")
+        BookCastRelaunch.relaunch()
     }
 
     @objc private func quit() {

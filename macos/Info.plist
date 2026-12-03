@@ -24,8 +24,6 @@
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
-    <key>NSScreenCaptureUsageDescription</key>
-    <string>BookCast captures your Mac display and optional system audio for private local or Tailscale remote desktop streaming.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSAppTransportSecurity</key>

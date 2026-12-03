@@ -25,7 +25,8 @@ Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, a
 
 Usage:
   python3 mcp/bookcast_mcp.py                                # Start MCP stdio server
-  python3 mcp/bookcast_mcp.py --http --port 18790            # Start Streamable HTTP MCP + REST + SSE
+  python3 mcp/bookcast_mcp.py --http --port 18791            # Start Streamable HTTP MCP + REST + SSE
+                                                             # (default port 18790 is BookCast.app's own)
   python3 mcp/bookcast_mcp.py --print-config http            # Print MCP client JSON snippet
   python3 mcp/bookcast_mcp.py --self-test                    # Run isolated self-test (zero real config mutation)
 """
@@ -1087,6 +1088,27 @@ DISPLAYPLACER_APPLY_TIMEOUT = 20
 
 # Preset applied by this process's local engine (the app tracks its own). Mirrors activePreset.
 _active_preset: Optional[str] = None
+# Display layout from before this process first applied a preset, so an unsaved 'desk' can put it
+# back. Mirrors InputAndSystem._layoutBeforePresets.
+_layout_before_presets: Optional[List[str]] = None
+
+
+def parse_displayplacer_command(command: str) -> List[str]:
+    """The quoted display specs of the `displayplacer "id:..." "id:..."` command that
+    `displayplacer list` prints for the current layout (InputAndSystem.parseDisplayplacerCommand)."""
+    text = (command or "").strip()
+    if not text.startswith("displayplacer "):
+        return []
+    return [m.strip() for m in re.findall(r'"([^"]+)"', text) if m.strip()]
+
+
+def main_display_id(specs: List[str]) -> Optional[str]:
+    """Persistent ID of the main display (the spec at origin (0,0)) in the current layout."""
+    for spec in specs:
+        tokens = spec.split()
+        if "origin:(0,0)" in tokens and tokens and tokens[0].startswith("id:") and len(tokens[0]) > 3:
+            return tokens[0][3:]
+    return None
 
 
 def _persistent_id(spec: str) -> Optional[str]:
@@ -1096,12 +1118,20 @@ def _persistent_id(spec: str) -> Optional[str]:
     return token[3:] or None
 
 
-def plan_display_preset_args(preset_key: str, stored: List[str], attached: List[str]) -> Tuple[List[str], Optional[str]]:
+def plan_display_preset_args(preset_key: str, stored: List[str], attached: List[str],
+                             current_specs: Optional[List[str]] = None,
+                             layout_before: Optional[List[str]] = None) -> Tuple[List[str], Optional[str]]:
     """Display specs to hand to displayplacer, filtered to the attached screens exactly like
     InputAndSystem.applyDisplayPresetOutcome in Swift: specs for detached screens are dropped, a
-    lone survivor of a multi-screen preset moves to origin (0,0), and an unsaved 'phone' preset
-    falls back to 1920x1080 on the first attached screen. Returns (args, error code)."""
+    lone survivor of a multi-screen preset moves to origin (0,0), an unsaved 'desk' preset puts
+    back `layout_before` (the layout before the first preset), and an unsaved 'phone' preset falls
+    back to 1920x1080 on the main display (else the first attached one), but only when the current
+    layout can be remembered for 'desk'. Returns (args, error code)."""
     attached_set = set(attached)
+    current = current_specs or []
+    current_usable = bool(current) and validate_displayplacer_args(current) is None
+    if not stored and preset_key.lower() == "desk" and layout_before:
+        stored = list(layout_before)
     args: List[str] = []
     if stored:
         for spec in stored:
@@ -1110,8 +1140,10 @@ def plan_display_preset_args(preset_key: str, stored: List[str], attached: List[
                 args.append(spec)
         if len(args) == 1 and len(stored) > 1:
             args[0] = re.sub(r"origin:\([^)]+\)", "origin:(0,0)", args[0])
-    elif preset_key.lower() == "phone" and attached:
-        args = [f"id:{attached[0]} res:1920x1080 hz:60 color_depth:8 enabled:true scaling:on origin:(0,0) degree:0"]
+    elif preset_key.lower() == "phone" and attached and (layout_before is not None or current_usable):
+        main_id = main_display_id(current)
+        primary = main_id if main_id in attached_set else attached[0]
+        args = [f"id:{primary} res:1920x1080 hz:60 color_depth:8 enabled:true scaling:on origin:(0,0) degree:0"]
     if not args:
         return [], ("preset_not_configured" if not stored else "preset_displays_not_attached")
     return args, None
@@ -1267,7 +1299,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "Create, switch, disable, or inspect a native CoreGraphics CGVirtualDisplay for headless/clamshell 120Hz HiDPI streaming (20:9 mobile OLED or 16:9).",
         {
             "action": _prop("string", "Virtual display operation.", ["status", "enable", "disable", "toggle"]),
-            "profile": _prop("string", "Virtual display profile ('phone'/'pixel' for 20:9 2992x1344 HiDPI @120Hz, or '16:9' for 3840x2160 HiDPI @120Hz).", ["phone", "pixel", "16:9"]),
+            "profile": _prop("string", "Virtual display profile ('phone'/'pixel' for 20:9 2992x1344 HiDPI @120Hz, or '16:9' for 3840x2160 HiDPI @120Hz). Default: the config's default_virtual_display_profile.", ["phone", "pixel", "16:9"]),
         },
         required=["action"],
         read_only=False,
@@ -1352,7 +1384,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "bookcast_config",
         "Read or Update BookCast Config",
-        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. agent_allow_input, agent_allow_clipboard_read, agent_mcp_enabled, agent_remote_token, displayplacer_path and displayplacer_allow_user_writable are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
+        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. The default_* encoder values are read when BookCast starts, so a change applies after the next launch (use bookcast_stream set_encoder for the running stream); default_virtual_display_profile applies to the next bookcast_virtual_display call that names no profile. agent_allow_input, agent_allow_clipboard_read, agent_mcp_enabled, agent_remote_token, displayplacer_path and displayplacer_allow_user_writable are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
         {
             "action": _prop("string", "Config operation (default: get).", ["get", "set"]),
             "host_name": _prop("string", "Custom display hostname shown in PWA & status (blank = OS hostname)."),
@@ -1593,7 +1625,7 @@ def build_agent_manifest(port: int) -> Dict[str, Any]:
         "mcp": {
             "streamable_http": f"http://127.0.0.1:{port}/mcp",
             "transport": "streamable-http",
-            "stdio_command": ["python3", "mcp/bookcast_mcp.py"],
+            "stdio_command": ["python3", str(Path(__file__).resolve())],
             "enabled": is_agent_mcp_enabled(cfg),
             "protocols": sorted(SUPPORTED_PROTOCOLS),
         },
@@ -1795,7 +1827,7 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
 
 
 def _dispatch_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
-    global _active_preset
+    global _active_preset, _layout_before_presets
     cfg = load_config()
     if not is_agent_mcp_enabled(cfg):
         return False, {
@@ -1965,8 +1997,11 @@ def _dispatch_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Di
                 problem = validate_displayplacer_args(stored_args)
                 if problem:
                     return _apply_failure("invalid_preset_args", f"Display preset '{preset}' was not applied: {problem} Fix display_presets in ~/.config/bookcast/config.json.")
-            attached = inspect_displayplacer(cfg).get("persistent_ids") or []
-            use_args, plan_error = plan_display_preset_args(preset, stored_args, attached)
+            listing = inspect_displayplacer(cfg)
+            attached = listing.get("persistent_ids") or []
+            current_specs = parse_displayplacer_command(listing.get("current_command") or "")
+            restoring_layout = not stored_args and preset.lower() == "desk" and bool(_layout_before_presets)
+            use_args, plan_error = plan_display_preset_args(preset, stored_args, attached, current_specs, _layout_before_presets)
             if plan_error:
                 hint_ids = ("No physical displays detected (use bookcast_virtual_display in clamshell/headless mode)." if not attached else
                             f"Attached display IDs: {', '.join(attached)}. Save custom display_presets['{preset}'].args in ~/.config/bookcast/config.json (see `displayplacer list`).")
@@ -1974,6 +2009,8 @@ def _dispatch_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Di
             problem = validate_displayplacer_args(use_args)
             if problem:
                 return _apply_failure("invalid_preset_args", f"Display preset '{preset}' was not applied: {problem}")
+            if not restoring_layout and _layout_before_presets is None and current_specs and validate_displayplacer_args(current_specs) is None:
+                _layout_before_presets = current_specs
             try:
                 proc = subprocess.run([bin_path, *use_args], capture_output=True, text=True, timeout=DISPLAYPLACER_APPLY_TIMEOUT)
             except subprocess.TimeoutExpired:
@@ -1983,8 +2020,9 @@ def _dispatch_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Di
                 return _apply_failure("displayplacer_failed", f"displayplacer exit {proc.returncode}: {output}")
             _active_preset = preset
             n = len(use_args)
+            what = "Restored the display layout from before the first preset" if restoring_layout else f"Applied preset '{preset}'"
             return True, {"ok": True, "action": "apply", "preset": preset, "active_preset": preset,
-                          "detail": f"Applied preset '{preset}' ({n} display{'' if n == 1 else 's'})"}
+                          "detail": f"{what} ({n} display{'' if n == 1 else 's'})"}
         return False, {"ok": False, "error": "desktop_app_required", "tool": name, "hint": "Start BookCast.app on macOS to apply display presets."}
 
     if name == "bookcast_clipboard" and str(args.get("action", "get")).strip().lower() == "get" and not is_agent_clipboard_read_allowed(cfg):
@@ -2905,8 +2943,19 @@ def run_self_test() -> int:
             )
             _assert(plan_display_preset_args("desk", [spec_a], ["CCC"]) == ([], "preset_displays_not_attached"), "preset whose screens are all detached: preset_displays_not_attached")
             _assert(plan_display_preset_args("desk", [], ["CCC"]) == ([], "preset_not_configured"), "unsaved preset: preset_not_configured")
-            phone_args, phone_err = plan_display_preset_args("phone", [], ["CCC", "DDD"])
-            _assert(phone_err is None and len(phone_args) == 1 and phone_args[0].startswith("id:CCC res:1920x1080"), "unsaved 'phone' preset falls back to the first attached screen")
+            layout_now = parse_displayplacer_command(
+                'displayplacer "id:CCC res:2560x1440 hz:60 scaling:on origin:(-2560,0) degree:0" "id:DDD res:1440x900 scaling:on origin:(0,0) degree:0"'
+            )
+            _assert(len(layout_now) == 2 and layout_now[1].startswith("id:DDD") and main_display_id(layout_now) == "DDD",
+                    "current displayplacer layout parses into specs and the origin (0,0) screen is the main display")
+            phone_args, phone_err = plan_display_preset_args("phone", [], ["CCC", "DDD"], layout_now)
+            _assert(phone_err is None and len(phone_args) == 1 and phone_args[0].startswith("id:DDD res:1920x1080"), "unsaved 'phone' preset falls back to the main display")
+            _assert(plan_display_preset_args("phone", [], ["CCC", "DDD"]) == ([], "preset_not_configured"),
+                    "unsaved 'phone' preset is not applied when the current layout cannot be remembered")
+            _assert(plan_display_preset_args("desk", [], ["CCC", "DDD"], [], layout_now) == (layout_now, None),
+                    "unsaved 'desk' preset restores the layout from before the first preset")
+            _assert(plan_display_preset_args("desk", [spec_a], ["AAA"], [], layout_now) == ([spec_a], None),
+                    "a saved 'desk' preset wins over the remembered layout")
 
             # 2. Tools, Resources, Prompts specs
             tl = handle_standalone_rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})

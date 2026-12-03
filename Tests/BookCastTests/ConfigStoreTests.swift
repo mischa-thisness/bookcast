@@ -38,6 +38,14 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: configURL.path), "reading must not create the file")
     }
 
+    func testDefaultVirtualDisplayProfileIsReadFromTheConfig() throws {
+        XCTAssertEqual(makeStore().defaultVirtualDisplayProfile(), "phone")
+        try writeJSON(["default_virtual_display_profile": "16:9"], to: configURL)
+        XCTAssertEqual(makeStore().defaultVirtualDisplayProfile(), "16:9")
+        try writeJSON(["default_virtual_display_profile": "unknown"], to: configURL)
+        XCTAssertEqual(makeStore().defaultVirtualDisplayProfile(), "phone")
+    }
+
     func testFileValuesOverrideDefaultsAndUnknownKeysSurvive() throws {
         try writeJSON(["port": 20001, "host_name": "  Test Mac  ", "custom_key": "kept"], to: configURL)
         let store = makeStore()
