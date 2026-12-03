@@ -105,6 +105,19 @@
     return msg;
   }
 
+  // Soft-keyboard IMEs (Gboard, Samsung, CJK input) keep a composing word in the text field
+  // and keep rewriting it: "th" becomes "the", then autocorrect turns "teh" into "the".
+  // Given what was already typed on the Mac for this composition and what the field holds
+  // now, returns how many characters to erase and what to type so the Mac matches.
+  // Counts code points, so an emoji is never split into surrogate halves.
+  function compositionEdit(sent, current) {
+    const a = Array.from(sent || "");
+    const b = Array.from(current || "");
+    let common = 0;
+    while (common < a.length && common < b.length && a[common] === b[common]) common++;
+    return { backspaces: a.length - common, text: b.slice(common).join("") };
+  }
+
   return Object.freeze({
     PACKET_H264,
     PACKET_PCM16,
@@ -116,5 +129,6 @@
     normCoords,
     pointerAcceleration,
     keyMessage,
+    compositionEdit,
   });
 });

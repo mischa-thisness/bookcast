@@ -636,9 +636,49 @@
     sendJSON(Core.keyMessage(e, false));
   });
 
-  // Mobile soft keyboard bridge
+  // Mobile soft keyboard bridge. Outside an IME composition each input event's text is sent
+  // and the field cleared. While an IME composes a word (predictive Android keyboards, CJK
+  // input) the field is left alone, since clearing it breaks the composition, and the Mac is
+  // kept in step with the composing text: only the part that changed is erased and retyped
+  // (Core.compositionEdit), so growing words and autocorrect never duplicate a prefix.
+  let composing = false;
+  let composedSent = ""; // what has been typed on the Mac for the current composition
+
+  function syncComposition(current) {
+    const { backspaces, text } = Core.compositionEdit(composedSent, current);
+    for (let i = 0; i < backspaces; i++) sendJSON({ type: "combo", key: "backspace", mods: [] });
+    if (text) sendJSON({ type: "text", text });
+    composedSent = current;
+  }
+
+  hiddenInput.addEventListener("compositionstart", () => {
+    composing = true;
+    composedSent = "";
+  });
+  hiddenInput.addEventListener("compositionend", () => {
+    if (!composing) return;
+    composing = false;
+    syncComposition(hiddenInput.value);
+    composedSent = "";
+    hiddenInput.value = "";
+  });
+
   hiddenInput.addEventListener("input", () => {
     const val = hiddenInput.value;
+    if (composing) {
+      if (stickyMods.size > 0 && Array.from(val).length === 1 && !composedSent) {
+        // A held modifier-bar key plus one letter is a shortcut, even mid-composition: send
+        // it and abandon the composition (its end event is then ignored).
+        composing = false;
+        composedSent = "";
+        sendJSON({ type: "combo", key: val.toLowerCase(), mods: Array.from(stickyMods) });
+        clearStickyMods();
+        hiddenInput.value = "";
+        return;
+      }
+      syncComposition(val);
+      return;
+    }
     if (val) {
       if (stickyMods.size > 0 && val.length === 1) {
         sendJSON({ type: "combo", key: val.toLowerCase(), mods: Array.from(stickyMods) });
@@ -650,6 +690,9 @@
     }
   });
   hiddenInput.addEventListener("keydown", (e) => {
+    // Keys pressed inside a composition belong to the IME (Enter picks a candidate, Backspace
+    // edits the composing word); the composition sync above forwards their effect.
+    if (composing || e.isComposing || e.keyCode === 229) return;
     if (e.key === "Backspace" || e.key === "Enter" || e.key === "Tab" || e.key === "Escape") {
       e.preventDefault();
       sendJSON({ type: "combo", key: e.key.toLowerCase(), mods: Array.from(stickyMods) });

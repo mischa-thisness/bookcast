@@ -179,3 +179,19 @@ test("keyMessage omits an unusable code and merges sticky modifiers without dupl
   assert.equal(msg.down, false);
   assert.equal("code" in core.keyMessage({ key: "a", code: "" }, true), false);
 });
+
+test("compositionEdit types only the new tail of a growing composing word", () => {
+  assert.deepEqual(core.compositionEdit("", "t"), { backspaces: 0, text: "t" });
+  assert.deepEqual(core.compositionEdit("t", "th"), { backspaces: 0, text: "h" });
+  assert.deepEqual(core.compositionEdit("th", "th"), { backspaces: 0, text: "" });
+});
+
+test("compositionEdit erases and retypes what autocorrect rewrote", () => {
+  assert.deepEqual(core.compositionEdit("teh", "the"), { backspaces: 2, text: "he" });
+  assert.deepEqual(core.compositionEdit("hello", "hell"), { backspaces: 1, text: "" });
+  assert.deepEqual(core.compositionEdit("abc", ""), { backspaces: 3, text: "" });
+});
+
+test("compositionEdit counts an emoji as one character", () => {
+  assert.deepEqual(core.compositionEdit("a\u{1F600}", "a\u{1F601}"), { backspaces: 1, text: "\u{1F601}" });
+});
