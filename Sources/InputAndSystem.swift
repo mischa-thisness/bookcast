@@ -664,17 +664,35 @@ final class InputAndSystem: @unchecked Sendable {
     /// Only saved presets run: there is no caller-supplied argument override, and stored arguments are
     /// re-validated against the displayplacer grammar before anything is executed.
     func applyDisplayPreset(_ preset: String) -> (Bool, String) {
+        let outcome = applyDisplayPresetOutcome(preset)
+        return (outcome.ok, outcome.detail)
+    }
+
+    /// Result of applying a display preset. `preset` is the preset that was requested (after
+    /// defaulting an empty name to "desk"), whether or not it was applied; `error` is a stable
+    /// code on failure, shared with bookcast_mcp.py.
+    struct DisplayPresetOutcome {
+        let ok: Bool
+        let preset: String
+        let detail: String
+        let error: String?
+    }
+
+    func applyDisplayPresetOutcome(_ preset: String) -> DisplayPresetOutcome {
+        let normName = preset.trimmingCharacters(in: .whitespacesAndNewlines)
+        let presetKey = normName.isEmpty ? "desk" : normName
+        func failure(_ error: String, _ detail: String) -> DisplayPresetOutcome {
+            DisplayPresetOutcome(ok: false, preset: presetKey, detail: detail, error: error)
+        }
+
         let resolution = BookCastConfigStore.shared.resolveDisplayplacer()
         let bin = resolution.path
         guard !bin.isEmpty else {
             if !resolution.untrustedPaths.isEmpty {
-                return (false, "displayplacer at \(resolution.untrustedPaths.joined(separator: ", ")) is in a user-writable location and was not run. To allow it, set \"displayplacer_allow_user_writable\": true in ~/.config/bookcast/config.json on the Mac.")
+                return failure("displayplacer_untrusted_location", "displayplacer at \(resolution.untrustedPaths.joined(separator: ", ")) is in a user-writable location and was not run. To allow it, set \"displayplacer_allow_user_writable\": true in ~/.config/bookcast/config.json on the Mac.")
             }
-            return (false, "displayplacer not found in a supported location (\(BookCastConfigStore.displayplacerAllowedPaths.joined(separator: ", "))); install via 'brew install displayplacer'")
+            return failure("displayplacer_not_found", "displayplacer not found in a supported location (\(BookCastConfigStore.displayplacerAllowedPaths.joined(separator: ", "))); install via 'brew install displayplacer'")
         }
-
-        let normName = preset.trimmingCharacters(in: .whitespacesAndNewlines)
-        let presetKey = normName.isEmpty ? "desk" : normName
 
         let info = inspectDisplayplacer()
         let attachedList = (info["persistent_ids"] as? [String]) ?? []
@@ -686,7 +704,7 @@ final class InputAndSystem: @unchecked Sendable {
            let arr = entry["args"] as? [String], !arr.isEmpty {
             rawArgs = arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             if let problem = Self.validateDisplayplacerArgs(rawArgs) {
-                return (false, "Display preset '\(presetKey)' was not applied: \(problem) Fix display_presets in ~/.config/bookcast/config.json.")
+                return failure("invalid_preset_args", "Display preset '\(presetKey)' was not applied: \(problem) Fix display_presets in ~/.config/bookcast/config.json.")
             }
         }
 
@@ -716,31 +734,33 @@ final class InputAndSystem: @unchecked Sendable {
             let hintIds = attachedList.isEmpty
                 ? "No physical displays detected (use bookcast_virtual_display in clamshell/headless mode)."
                 : "Attached display IDs: \(attachedList.joined(separator: ", ")). Save custom display_presets['\(presetKey)'].args in ~/.config/bookcast/config.json (see `displayplacer list`)."
-            return (false, "No matching display preset arguments for '\(presetKey)'. \(hintIds)")
+            // A saved preset whose displays are all detached is distinct from no preset at all
+            let code = rawArgs.isEmpty ? "preset_not_configured" : "preset_displays_not_attached"
+            return failure(code, "No matching display preset arguments for '\(presetKey)'. \(hintIds)")
         }
 
         // Final gate on exactly what is handed to the child process (also covers the built-in fallback)
         if let problem = Self.validateDisplayplacerArgs(args) {
-            return (false, "Display preset '\(presetKey)' was not applied: \(problem)")
+            return failure("invalid_preset_args", "Display preset '\(presetKey)' was not applied: \(problem)")
         }
 
         do {
             let result = try HelperProcess.run(bin, arguments: args, timeout: Self.displayplacerApplyTimeout)
             let msg = String(decoding: result.output, as: UTF8.self)
             if result.timedOut {
-                return (false, "displayplacer did not finish within \(Int(Self.displayplacerApplyTimeout)) s and was stopped; the display layout may be partly applied.")
+                return failure("helper_timeout", "displayplacer did not finish within \(Int(Self.displayplacerApplyTimeout)) s and was stopped; the display layout may be partly applied.")
             }
             if result.status == 0 {
                 stateLock.lock()
                 _activePreset = presetKey
                 stateLock.unlock()
                 onStateChanged?()
-                return (true, "Applied preset '\(presetKey)' (\(args.count) display\(args.count == 1 ? "" : "s"))")
+                return DisplayPresetOutcome(ok: true, preset: presetKey, detail: "Applied preset '\(presetKey)' (\(args.count) display\(args.count == 1 ? "" : "s"))", error: nil)
             }
             // Helper output reaches the agent; keep it short
-            return (false, "displayplacer exit \(result.status): \(String(msg.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000)))")
+            return failure("displayplacer_failed", "displayplacer exit \(result.status): \(String(msg.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000)))")
         } catch {
-            return (false, error.localizedDescription)
+            return failure("displayplacer_failed", error.localizedDescription)
         }
     }
 

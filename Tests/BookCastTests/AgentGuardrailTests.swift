@@ -397,6 +397,21 @@ final class AgentGuardrailTests: XCTestCase {
         XCTAssertFalse(shownPath.hasPrefix(home + "/"), "config_path never shows the absolute home directory")
     }
 
+    // MARK: - Stream replies report the settled state
+
+    func testSetEncoderWhileStoppedReportsSettledStateWithoutStartingCapture() throws {
+        // Capture is not running, so nothing is restarted; the reply waits only for the
+        // (empty) step chain and must not claim a pending or failed start.
+        let (ok, payload) = server.executeTool(name: "bookcast_stream", args: ["action": "set_encoder", "fps": 30])
+        XCTAssertTrue(ok)
+        XCTAssertEqual(payload["pending"] as? Bool, false)
+        XCTAssertNil(payload["error"])
+        XCTAssertEqual((payload["applied"] as? [String: Any])?["fps"] as? Int, 30)
+        let encoder = try XCTUnwrap(payload["encoder"] as? [String: Any])
+        XCTAssertEqual(encoder["capture_active"] as? Bool, false)
+        XCTAssertEqual(encoder["fps"] as? Int, 30)
+    }
+
     // MARK: - Dispatcher edges
 
     func testUnknownToolRouteAndBadJSON() throws {

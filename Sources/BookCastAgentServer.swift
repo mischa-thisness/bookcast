@@ -646,10 +646,8 @@ final class BookCastAgentServer: @unchecked Sendable {
         case "start":
             let applied = applyEncoderFields(restartIfRunning: false)
             capture.start()
-            stateBroadcastHandler()
-            var result: [String: Any] = ["ok": true, "action": "start", "applied": applied, "encoder": buildEncoderSnapshot()]
-            result.merge(viewerlessCaptureNotice()) { _, new in new }
-            return (true, result)
+            let (ok, settled) = settledStreamResult(action: "start", applied: applied, expectRunning: true)
+            return (ok, settled.merging(viewerlessCaptureNotice()) { _, new in new })
         case "stop":
             capture.stop()
             stateBroadcastHandler()
@@ -657,20 +655,44 @@ final class BookCastAgentServer: @unchecked Sendable {
         case "restart":
             let applied = applyEncoderFields(restartIfRunning: false)
             capture.restart()
-            stateBroadcastHandler()
-            var result: [String: Any] = ["ok": true, "action": "restart", "applied": applied, "encoder": buildEncoderSnapshot()]
-            result.merge(viewerlessCaptureNotice()) { _, new in new }
-            return (true, result)
+            let (ok, settled) = settledStreamResult(action: "restart", applied: applied, expectRunning: true)
+            return (ok, settled.merging(viewerlessCaptureNotice()) { _, new in new })
         case "set_encoder":
+            // Settings change the live stream only while capture is running (or starting).
+            let wasWanted = capture.isCaptureWanted()
             let applied = applyEncoderFields(restartIfRunning: true)
-            stateBroadcastHandler()
-            return (true, ["ok": true, "action": "set_encoder", "applied": applied, "encoder": buildEncoderSnapshot()])
+            return settledStreamResult(action: "set_encoder", applied: applied, expectRunning: wasWanted)
         case "request_keyframe":
             capture.requestKeyframe()
             return (true, ["ok": true, "action": "request_keyframe"])
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["status", "start", "stop", "restart", "set_encoder", "request_keyframe"]])
         }
+    }
+
+    /// Longest a start, restart or set_encoder call waits for the capture steps it queued, so its
+    /// reply reports the state they produced. Past this the reply carries `pending: true`.
+    static let streamSettleTimeout: TimeInterval = 2.5
+
+    /// Waits (up to `streamSettleTimeout`) for queued capture steps, then reports the resulting
+    /// encoder state. A start that finished without capture running is reported as a failure
+    /// (`capture_not_started`) rather than as success with a stale snapshot.
+    private func settledStreamResult(action: String, applied: [String: Any], expectRunning: Bool) -> (Bool, [String: Any]) {
+        let settled = capture.waitForQueuedSteps(timeout: Self.streamSettleTimeout)
+        stateBroadcastHandler()
+        let encoder = buildEncoderSnapshot()
+        var result: [String: Any] = ["ok": true, "action": action, "applied": applied, "encoder": encoder, "pending": !settled]
+        if !settled {
+            result["hint"] = "Capture is still being reconfigured. Read bookcast://encoder or call bookcast_stream(action='status') in a few seconds instead of repeating this call."
+            return (true, result)
+        }
+        if expectRunning && (encoder["capture_active"] as? Bool) != true {
+            result["ok"] = false
+            result["error"] = "capture_not_started"
+            result["hint"] = "Capture did not start. Check bookcast_diagnostics (Screen Recording permission, displays) before retrying."
+            return (false, result)
+        }
+        return (true, result)
     }
 
     /// Fields added to a start/restart result: how many viewers are connected and, when there
@@ -779,12 +801,22 @@ final class BookCastAgentServer: @unchecked Sendable {
                     "hint": "action='apply' runs a saved preset by name only. Store display specs first with action='save', then apply the preset.",
                 ])
             }
-            let (ok, msg) = input.applyDisplayPreset(preset)
-            if ok && capture.isCaptureRunning() {
+            let outcome = input.applyDisplayPresetOutcome(preset)
+            if outcome.ok && capture.isCaptureRunning() {
                 capture.restart()
             }
             stateBroadcastHandler()
-            return (ok, ["ok": ok, "preset": input.activePreset, "detail": msg])
+            // `preset` is the one requested; `active_preset` is what is applied now (unchanged
+            // after a failure). A failure carries a stable `error` code next to the detail text.
+            var result: [String: Any] = [
+                "ok": outcome.ok,
+                "action": "apply",
+                "preset": outcome.preset,
+                "active_preset": input.activePreset,
+                "detail": outcome.detail,
+            ]
+            if let error = outcome.error { result["error"] = error }
+            return (outcome.ok, result)
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["apply", "list", "save"]])
         }

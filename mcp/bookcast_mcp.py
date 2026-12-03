@@ -1793,7 +1793,10 @@ def _dispatch_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Di
                 }
             proc = subprocess.run([bin_path, *use_args], capture_output=True, text=True, timeout=8)
             ok = proc.returncode == 0
-            return ok, {"ok": ok, "preset": preset, "detail": (proc.stdout or proc.stderr).strip()[:MAX_HELPER_OUTPUT_CHARS]}
+            result: Dict[str, Any] = {"ok": ok, "action": "apply", "preset": preset, "detail": (proc.stdout or proc.stderr).strip()[:MAX_HELPER_OUTPUT_CHARS]}
+            if not ok:
+                result["error"] = "displayplacer_failed"
+            return ok, result
         return False, {"ok": False, "error": "desktop_app_required", "tool": name, "hint": "Start BookCast.app on macOS to apply display presets."}
 
     if name == "bookcast_clipboard" and str(args.get("action", "get")).strip().lower() == "get" and not is_agent_clipboard_read_allowed(cfg):

@@ -109,9 +109,9 @@ python3 mcp/bookcast_mcp.py --print-config [http|stdio|claude|cursor|antigravity
 | Tool | Read-Only | Controls |
 |---|---|---|
 | `bookcast_status` | Yes | Port, WS/SSE clients, capture state, codec/fps/bitrate/sharp-text, displays, virtual display, curtain, awake, TCC permissions, guardrails |
-| `bookcast_stream` | No | `start`, `stop`, `restart`, `set_encoder`, `request_keyframe`, `status` (`h264`/`hevc`, `15`–`120` fps, bitrate Mbps, `sharp_text_2x`, `audio_enabled`); capture started with no viewer connected stops by itself after 60 s |
+| `bookcast_stream` | No | `start`, `stop`, `restart`, `set_encoder`, `request_keyframe`, `status` (`h264`/`hevc`, `15`–`120` fps, bitrate Mbps, `sharp_text_2x`, `audio_enabled`); capture started with no viewer connected stops by itself after 60 s; `start`, `restart` and `set_encoder` wait up to 2.5 s and report the resulting state (`pending: true` while still starting, `capture_not_started` when capture failed to start) |
 | `bookcast_virtual_display` | No | `enable` (`phone`/`pixel` 20:9 or `16:9` 120Hz HiDPI), `disable`, `toggle`, `status` via `CGVirtualDisplay` |
-| `bookcast_display_preset` | No *(Destructive)* | `apply` a saved preset by name, `list`, or `save` physical display presets (`phone`, `desk`, or custom validated `displayplacer` display specs; no inline arguments on `apply`) |
+| `bookcast_display_preset` | No *(Destructive)* | `apply` a saved preset by name, `list`, or `save` physical display presets (`phone`, `desk`, or custom validated `displayplacer` display specs; no inline arguments on `apply`; a failed `apply` returns the requested `preset`, the unchanged `active_preset` and an `error` code (`preset_not_configured`, `displayplacer_failed`, ...)) |
 | `bookcast_privacy_curtain` | No *(Destructive)* | `enable`, `disable`, `toggle`, `status` for native `NSWindow` (`sharingType = .none`) Privacy Curtain |
 | `bookcast_awake` | No | `wake` (`caffeinate -u -t 5`), `keep_awake_on`, `keep_awake_off` (`caffeinate -d -i`, which ends by itself when BookCast exits), `status` |
 | `bookcast_clipboard` | No *(Destructive)* | `set` host macOS `NSPasteboard` clipboard text, or `get` it — **reading is disabled unless the owner sets `agent_allow_clipboard_read: true` on the Mac (default `false`, not changeable through the API)** |
