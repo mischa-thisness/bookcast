@@ -330,8 +330,12 @@ final class InputAndSystem: @unchecked Sendable {
         try? p.run()
     }
 
-    func setKeepAwake(_ enabled: Bool) {
+    /// Turns keep-awake on or off. Returns whether keep-awake is now in the requested state;
+    /// false means caffeinate could not be started (the reason is logged).
+    @discardableResult
+    func setKeepAwake(_ enabled: Bool) -> Bool {
         stateLock.lock()
+        var ok = true
         if enabled {
             if keepAwakeProc == nil || !(keepAwakeProc?.isRunning ?? false) {
                 let p = Process()
@@ -339,10 +343,16 @@ final class InputAndSystem: @unchecked Sendable {
                 // -w ties the assertion to BookCast's lifetime: caffeinate exits when BookCast does,
                 // including after a crash or a pkill, so the Mac is never left awake indefinitely.
                 p.arguments = ["-d", "-i", "-w", String(ProcessInfo.processInfo.processIdentifier)]
-                try? p.run()
-                keepAwakeProc = p
+                do {
+                    try p.run()
+                    keepAwakeProc = p
+                } catch {
+                    fputs("[BookCast] Could not start caffeinate for keep-awake: \(error)\n", stderr)
+                    keepAwakeProc = nil
+                    ok = false
+                }
             }
-            _keepAwakeActive = true
+            _keepAwakeActive = ok
         } else {
             keepAwakeProc?.terminate()
             keepAwakeProc = nil
@@ -350,6 +360,7 @@ final class InputAndSystem: @unchecked Sendable {
         }
         stateLock.unlock()
         onStateChanged?()
+        return ok
     }
 
     /// Raises or lowers the curtain. The windows are built before this returns, so

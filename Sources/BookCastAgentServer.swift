@@ -787,9 +787,12 @@ final class BookCastAgentServer: @unchecked Sendable {
             input.wakeDisplay()
             return (true, ["ok": true, "action": "wake", "keep_awake": input.keepAwakeActive, "detail": "Triggered caffeinate -u -t 5 user-activity wake pulse"])
         case "keep_awake_on", "enable", "on":
-            input.setKeepAwake(true)
+            let started = input.setKeepAwake(true)
             stateBroadcastHandler()
-            return (true, ["ok": true, "action": "keep_awake_on", "keep_awake": true])
+            if !started {
+                return (false, ["ok": false, "action": "keep_awake_on", "keep_awake": false, "error": "keep_awake_failed"])
+            }
+            return (true, ["ok": true, "action": "keep_awake_on", "keep_awake": input.keepAwakeActive])
         case "keep_awake_off", "disable", "off":
             input.setKeepAwake(false)
             stateBroadcastHandler()
