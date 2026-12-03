@@ -1923,6 +1923,16 @@ class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
     clients cannot pile up threads without limit."""
 
     daemon_threads = True
+    # Bind the port exclusively, like BookCast.app. On Windows the SO_REUSEADDR that HTTPServer
+    # sets lets another process bind the same port and take connections (and the Bearer tokens
+    # they carry), so it is off there and SO_EXCLUSIVEADDRUSE is set instead. On macOS and Linux
+    # SO_REUSEADDR only allows rebinding over old TIME_WAIT sockets, so it stays.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, server_address: Any, handler_class: Any, max_connections: int = HTTP_MAX_CONCURRENT_CONNECTIONS) -> None:
         self._connection_slots = threading.BoundedSemaphore(max(1, max_connections))
@@ -2068,7 +2078,6 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                     "ok": True,
                     "service": "BookCast",
                     "alg": "HMAC-SHA256",
-                    "proof": identity_proof(expected, "server", nonce),
                     "agentProof": identity_proof(expected, "agent", nonce),
                 })
                 return
@@ -2694,6 +2703,21 @@ def run_self_test() -> int:
                 base = f"http://127.0.0.1:{ephemeral_port}"
                 good_auth = {"Authorization": "Bearer super-secret-test-token-0123456789abcdef"}
 
+                # Exclusive bind: another socket (even one asking for address reuse) cannot listen
+                # on the same port alongside the server and take its connections
+                squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    try:
+                        squatter.bind(("127.0.0.1", ephemeral_port))
+                        squatter.listen(1)
+                        squatted = True
+                    except OSError:
+                        squatted = False
+                finally:
+                    squatter.close()
+                _assert(not squatted, "HTTP server port cannot be bound by a second listener")
+
                 def _get(path: str, headers: Optional[Dict[str, str]] = None) -> Tuple[int, Dict[str, str], bytes]:
                     request = urllib.request.Request(f"{base}{path}", headers=headers or {})
                     try:
@@ -2701,6 +2725,16 @@ def run_self_test() -> int:
                             return r.status, dict(r.headers.items()), r.read()
                     except urllib.error.HTTPError as e:
                         return e.code, dict(e.headers.items()), e.read()
+
+                # /api/identity serves only the agent proof (no second proof to guess the token from)
+                id_nonce = "ab" * 16
+                code, _hdrs, raw_body = _get(f"/api/identity?nonce={id_nonce}")
+                id_payload = json.loads(raw_body.decode("utf-8"))
+                _assert(
+                    code == 200 and "proof" not in id_payload
+                    and id_payload.get("agentProof") == identity_proof("super-secret-test-token-0123456789abcdef", "agent", id_nonce),
+                    "HTTP GET /api/identity returns only agentProof",
+                )
 
                 # Bearer is required on every agent route, including direct loopback callers
                 for path in ("/openapi.json", "/.well-known/agent.json", "/mcp", "/api/v1/status", "/api/v1/displays",

@@ -774,9 +774,9 @@ final class BookCastServer: @unchecked Sendable {
 
     /// Clients can check that whatever answers on the port holds the BookCast token before they
     /// send it: `GET /api/identity?nonce=<32-128 hex chars>` returns HMAC-SHA256 proofs keyed by
-    /// the token, without the token ever crossing the connection. `proof` uses the server (PWA)
-    /// token (label "server"); `agentProof` uses the agent token (label "agent"), or a random
-    /// per-process key while none is available, so the response shape never changes.
+    /// the token, without the token ever crossing the connection. Only `agentProof` is served: it
+    /// uses the agent token (label "agent"), or a random per-process key while none is available,
+    /// so the response shape never changes. The PWA token is never used as a proof key.
     static func identityProof(token: String, label: String, nonce: String) -> String {
         let key = SymmetricKey(data: Data(token.utf8))
         let message = Data("bookcast-identity-v1:\(label):\(nonce)".utf8)
@@ -1172,13 +1172,15 @@ final class BookCastServer: @unchecked Sendable {
                 sendHTTPError(session, code: 400, error: "invalid_nonce")
                 return
             }
+            // No proof keyed by the PWA token: no client checks one, and this route is reachable
+            // through the proxy without a credential, so it would hand out an offline guessing
+            // oracle for a user-chosen BOOKCAST_TOKEN that the failed-login throttle never sees.
             let agentToken = BookCastConfigStore.shared.agentCredential()?.value ?? ""
             let payload: [String: Any] = [
                 "ok": true,
                 "service": "BookCast",
                 "alg": "HMAC-SHA256",
-                "proof": Self.identityProof(token: token, label: "server", nonce: nonce),
-                "agentProof": Self.identityProof(token: agentToken.isEmpty ? Self.unusedIdentityKey : agentToken, label: "agent", nonce: nonce),
+                "agentProof":Self.identityProof(token: agentToken.isEmpty ? Self.unusedIdentityKey : agentToken, label: "agent", nonce: nonce),
             ]
             sendHTTP(session, status: "200 OK", contentType: "application/json", body: BookCastAgentServer.encodeJSON(payload, pretty: false), extraHeaders: ["Cache-Control": "no-store"])
             return
