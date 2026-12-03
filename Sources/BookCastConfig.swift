@@ -421,6 +421,13 @@ final class BookCastConfigStore: @unchecked Sendable {
         return (cfg["adaptive_bitrate"] as? Bool) ?? true
     }
 
+    /// Profile `bookcast_virtual_display` enables when the call names none
+    /// (`default_virtual_display_profile`: "phone" or "16:9").
+    func defaultVirtualDisplayProfile() -> String {
+        let cfg = loadRaw(forceReload: true)
+        return VirtualDisplayManager.normalizeProfile((cfg["default_virtual_display_profile"] as? String) ?? "phone")
+    }
+
     /// Owner opt-in (default off) that makes PWA WebSocket sessions view-only: the stream and its
     /// settings work, but input, clipboard, display, curtain and keep-awake commands are refused.
     /// Read when a session connects. Applies to every token holder (per-token roles need per-device

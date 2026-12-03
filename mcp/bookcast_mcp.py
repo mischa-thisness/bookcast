@@ -1299,7 +1299,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "Create, switch, disable, or inspect a native CoreGraphics CGVirtualDisplay for headless/clamshell 120Hz HiDPI streaming (20:9 mobile OLED or 16:9).",
         {
             "action": _prop("string", "Virtual display operation.", ["status", "enable", "disable", "toggle"]),
-            "profile": _prop("string", "Virtual display profile ('phone'/'pixel' for 20:9 2992x1344 HiDPI @120Hz, or '16:9' for 3840x2160 HiDPI @120Hz).", ["phone", "pixel", "16:9"]),
+            "profile": _prop("string", "Virtual display profile ('phone'/'pixel' for 20:9 2992x1344 HiDPI @120Hz, or '16:9' for 3840x2160 HiDPI @120Hz). Default: the config's default_virtual_display_profile.", ["phone", "pixel", "16:9"]),
         },
         required=["action"],
         read_only=False,
@@ -1384,7 +1384,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "bookcast_config",
         "Read or Update BookCast Config",
-        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. agent_allow_input, agent_allow_clipboard_read, agent_mcp_enabled, agent_remote_token, displayplacer_path and displayplacer_allow_user_writable are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
+        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. The default_* encoder values are read when BookCast starts, so a change applies after the next launch (use bookcast_stream set_encoder for the running stream); default_virtual_display_profile applies to the next bookcast_virtual_display call that names no profile. agent_allow_input, agent_allow_clipboard_read, agent_mcp_enabled, agent_remote_token, displayplacer_path and displayplacer_allow_user_writable are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
         {
             "action": _prop("string", "Config operation (default: get).", ["get", "set"]),
             "host_name": _prop("string", "Custom display hostname shown in PWA & status (blank = OS hostname)."),

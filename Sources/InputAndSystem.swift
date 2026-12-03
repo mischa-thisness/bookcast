@@ -106,7 +106,8 @@ final class InputAndSystem: @unchecked Sendable {
     private var screenObserver: NSObjectProtocol?
     private var terminateObserver: NSObjectProtocol?
     private var _keepAwakeActive = false
-    private var _activePreset = "desk"
+    /// Empty until a preset has been applied in this process (nothing is assumed about the layout).
+    private var _activePreset = ""
     /// The display layout from before this process first applied a preset (display specs parsed
     /// from `displayplacer list`), so an unsaved `desk` preset can put it back. Guarded by stateLock.
     private var _layoutBeforePresets: [String]?
@@ -172,6 +173,13 @@ final class InputAndSystem: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         return _activePreset
+    }
+
+    /// `activePreset` for agent replies: null until a preset has been applied, as in bookcast_mcp.py.
+    var activePresetJSON: Any {
+        let preset = activePreset
+        if preset.isEmpty { return NSNull() }
+        return preset
     }
 
     func currentMousePoint(bounds: CGRect) -> CGPoint {

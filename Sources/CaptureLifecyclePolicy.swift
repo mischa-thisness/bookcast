@@ -4,7 +4,7 @@ import Foundation
 /// When capture that nobody is watching gets stopped.
 ///
 /// Capture normally starts when the first WebSocket viewer connects and stops when the last
-/// one leaves. An agent (`bookcast_stream start`/`restart`) or the legacy REST API can also
+/// one leaves. An agent (`bookcast_stream start`/`restart`, over MCP or REST) can also
 /// start it with no viewer connected; without a limit the Mac would then record and encode
 /// the screen indefinitely. Such capture is stopped once no viewer has been connected for
 /// `idleStopSeconds`. Pure functions so they can be unit-tested without ScreenCaptureKit.
