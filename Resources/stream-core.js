@@ -88,6 +88,65 @@
     return sensitivity * (1.0 + Math.min(2.2, Math.pow(mag, 0.55) * 0.18));
   }
 
+  // Builds the "key" message for a hardware-keyboard event. `code` is the physical key
+  // (KeyA, Digit1, BracketLeft...), which the Mac maps to a virtual key code so Shift+Digit1
+  // types "!" through the Mac's own layout. `key` is the fallback for clients that report no
+  // usable code; the browser's forward "Delete" is renamed so the Mac does not read it as its
+  // own Delete (Backspace) key. Held modifier-bar buttons (`stickyMods`) come first.
+  function keyMessage(ev, down, stickyMods) {
+    const mods = Array.from(stickyMods || []);
+    const add = (m) => { if (!mods.includes(m)) mods.push(m); };
+    if (ev.metaKey) add("cmd");
+    if (ev.altKey) add("opt");
+    if (ev.ctrlKey) add("ctrl");
+    if (ev.shiftKey) add("shift");
+    const msg = { type: "key", key: ev.key === "Delete" ? "forwarddelete" : String(ev.key || ""), down, mods };
+    if (typeof ev.code === "string" && ev.code && ev.code !== "Unidentified") msg.code = ev.code;
+    return msg;
+  }
+
+  // Soft-keyboard IMEs (Gboard, Samsung, CJK input) keep a composing word in the text field
+  // and keep rewriting it: "th" becomes "the", then autocorrect turns "teh" into "the".
+  // Given what was already typed on the Mac for this composition and what the field holds
+  // now, returns how many characters to erase and what to type so the Mac matches.
+  // Counts code points, so an emoji is never split into surrogate halves.
+  function compositionEdit(sent, current) {
+    const a = Array.from(sent || "");
+    const b = Array.from(current || "");
+    let common = 0;
+    while (common < a.length && common < b.length && a[common] === b[common]) common++;
+    return { backspaces: a.length - common, text: b.slice(common).join("") };
+  }
+
+  // Click count for a tap or press that starts `sinceLastMs` after the previous one ended:
+  // within `windowMs` it continues the sequence (double, then triple click), otherwise it
+  // starts a new one. macOS does not count clicks for synthetic events, so the PWA must.
+  function nextClickCount(prevCount, sinceLastMs, windowMs) {
+    if (prevCount >= 1 && sinceLastMs >= 0 && sinceLastMs < windowMs) {
+      return Math.min(3, prevCount + 1);
+    }
+    return 1;
+  }
+
+  // PointerEvent.button index to the Mac button name and its PointerEvent.buttons bit.
+  // Back/forward (3, 4) and anything else have no Mac counterpart here and return null.
+  const MOUSE_BUTTONS = [
+    { name: "left", bit: 1 },
+    { name: "middle", bit: 4 },
+    { name: "right", bit: 2 },
+  ];
+  function mouseButton(index) {
+    return MOUSE_BUTTONS[index] || null;
+  }
+
+  // Converts wheel deltas to pixels. Firefox and some mice report lines (deltaMode 1) or
+  // pages (deltaMode 2) instead of pixels (0); a line is taken as 16 px, a page as the
+  // viewport height.
+  function wheelPixels(deltaX, deltaY, deltaMode, pageHeight) {
+    const unit = deltaMode === 1 ? 16 : deltaMode === 2 ? Math.max(1, pageHeight || 0) : 1;
+    return { dx: deltaX * unit, dy: deltaY * unit };
+  }
+
   return Object.freeze({
     PACKET_H264,
     PACKET_PCM16,
@@ -98,5 +157,10 @@
     clampPan,
     normCoords,
     pointerAcceleration,
+    keyMessage,
+    compositionEdit,
+    nextClickCount,
+    mouseButton,
+    wheelPixels,
   });
 });

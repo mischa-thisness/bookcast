@@ -369,6 +369,8 @@
     };
     ws.onclose = (ev) => {
       dot.className = "dot err";
+      // The Mac released whatever this session held; forget it here too (nothing is sent).
+      releaseHeldInput();
       if (ev.code === 4401) {
         forgetToken();
         return;
@@ -450,7 +452,20 @@
   let movedDist = 0;
   let maxTouches = 0;
   let lastTapTime = 0;
+  let tapCount = 0; // clicks of the last tap (1 single, 2 double, 3 triple)
   let dragging = false;
+  // Trackpad mode: a tap that starts soon after a tap is either the next click of a double or
+  // triple click (it ends without moving) or a drag (the finger moves first). Nothing is
+  // pressed on the Mac until that is known; this holds the pending click count and the
+  // pointer motion buffered meanwhile.
+  let pressPending = 0;
+  let pendingDX = 0, pendingDY = 0;
+  const TAP_SLOP_PX = 14;
+  const DOUBLE_TAP_MS = 260;
+  // Direct Touch mode: holding one finger still for LONG_PRESS_MS presses the left button
+  // there, so the finger can then drag windows or select text.
+  const LONG_PRESS_MS = 450;
+  let longPressTimer = 0;
   let lastPinchDist = 0;
   let lastMidX = 0, lastMidY = 0;
   let threeStartX = 0, threeStartY = 0, threeTriggered = false;
@@ -472,9 +487,54 @@
     momentumRAF = requestAnimationFrame(runMomentum);
   }
 
+  function cancelLongPress() {
+    if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = 0; }
+  }
+
+  // A desktop mouse (pointerType "mouse") positions the Mac's pointer absolutely in either
+  // mode: hovering moves it, and the left, middle and right buttons press their Mac
+  // counterparts (chorded presses arrive as pointermove events with a changed button).
+  const mouseHeld = new Set();
+  let mouseClicks = 0, mouseLastUp = 0;
+
+  function mouseDragButton() {
+    for (const name of ["left", "right", "middle"]) if (mouseHeld.has(name)) return name;
+    return null;
+  }
+
+  function mouseButtonChange(e, down) {
+    const b = Core.mouseButton(e.button);
+    if (!b) return;
+    const { nx, ny } = normCoords(e.clientX, e.clientY);
+    if (down) {
+      if (mouseHeld.has(b.name)) return;
+      if (mouseHeld.size === 0) {
+        mouseClicks = Core.nextClickCount(mouseClicks, performance.now() - mouseLastUp, 500);
+      }
+      mouseHeld.add(b.name);
+      sendJSON({ type: "mouse_down", button: b.name, clicks: mouseClicks, nx, ny });
+    } else {
+      if (!mouseHeld.delete(b.name)) return;
+      sendJSON({ type: "mouse_up", button: b.name, clicks: mouseClicks, nx, ny });
+      if (mouseHeld.size === 0) mouseLastUp = performance.now();
+    }
+  }
+
+  function releaseMouseButtons() {
+    for (const name of Array.from(mouseHeld)) sendJSON({ type: "mouse_up", button: name });
+    mouseHeld.clear();
+  }
+
   const stage = document.getElementById("stage");
+  stage.addEventListener("contextmenu", (e) => e.preventDefault());
+
   stage.addEventListener("pointerdown", (e) => {
     if (e.target !== stage && e.target !== canvas) return;
+    if (e.pointerType === "mouse") {
+      stage.setPointerCapture(e.pointerId);
+      mouseButtonChange(e, true);
+      return;
+    }
     stopMomentum();
     stage.setPointerCapture(e.pointerId);
     touches.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY });
@@ -484,11 +544,24 @@
       gestureStart = performance.now();
       movedDist = 0;
       threeTriggered = false;
-      if (inputMode === "trackpad" && performance.now() - lastTapTime < 260) {
-        dragging = true;
-        sendJSON({ type: "mouse_down", button: "left" });
+      if (inputMode === "trackpad" && performance.now() - lastTapTime < DOUBLE_TAP_MS) {
+        pressPending = Core.nextClickCount(tapCount, performance.now() - lastTapTime, DOUBLE_TAP_MS);
+        pendingDX = 0; pendingDY = 0;
+      } else if (inputMode === "touch") {
+        const startX = e.clientX, startY = e.clientY;
+        cancelLongPress();
+        longPressTimer = setTimeout(() => {
+          longPressTimer = 0;
+          if (touches.size !== 1 || maxTouches !== 1 || movedDist >= TAP_SLOP_PX || dragging) return;
+          dragging = true;
+          const { nx, ny } = normCoords(startX, startY);
+          sendJSON({ type: "mouse_down", button: "left", nx, ny });
+          if (navigator.vibrate) navigator.vibrate(10);
+        }, LONG_PRESS_MS);
       }
     } else if (touches.size === 2) {
+      pressPending = 0; // a second finger makes it a scroll, pinch or right-click instead
+      cancelLongPress();
       const pts = Array.from(touches.values());
       lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       lastMidX = (pts[0].x + pts[1].x) * 0.5;
@@ -502,6 +575,18 @@
   });
 
   stage.addEventListener("pointermove", (e) => {
+    if (e.pointerType === "mouse") {
+      // Hovering over the toolbar or drawer must not move the Mac's pointer.
+      if (mouseHeld.size === 0 && e.target !== stage && e.target !== canvas) return;
+      // e.button is -1 for plain movement and names the button for a chorded press/release.
+      if (e.button >= 0) {
+        const b = Core.mouseButton(e.button);
+        if (b) mouseButtonChange(e, (e.buttons & b.bit) !== 0);
+      }
+      const { nx, ny } = normCoords(e.clientX, e.clientY);
+      sendJSON({ type: "mouse_move", nx, ny, drag: mouseDragButton() });
+      return;
+    }
     const prev = touches.get(e.pointerId);
     if (!prev) return;
     const dx = e.clientX - prev.x;
@@ -513,10 +598,23 @@
       if (inputMode === "trackpad") {
         // Non-linear macOS-like acceleration curve scaled by user sensitivity
         const accel = Core.pointerAcceleration(dx, dy, trackpadSens);
-        sendJSON({ type: "mouse_move", dx: dx * accel, dy: dy * accel, drag: dragging ? "left" : null });
+        if (pressPending) {
+          pendingDX += dx * accel;
+          pendingDY += dy * accel;
+          if (movedDist >= TAP_SLOP_PX) {
+            // The second tap moved: it is a drag. Press where it started, then catch up.
+            pressPending = 0;
+            dragging = true;
+            sendJSON({ type: "mouse_down", button: "left" });
+            sendJSON({ type: "mouse_move", dx: pendingDX, dy: pendingDY, drag: "left" });
+          }
+        } else {
+          sendJSON({ type: "mouse_move", dx: dx * accel, dy: dy * accel, drag: dragging ? "left" : null });
+        }
       } else {
+        if (movedDist >= TAP_SLOP_PX) cancelLongPress();
         const { nx, ny } = normCoords(e.clientX, e.clientY);
-        sendJSON({ type: "mouse_move", nx, ny });
+        sendJSON({ type: "mouse_move", nx, ny, drag: dragging ? "left" : null });
       }
     } else if (touches.size === 2 && maxTouches === 2) {
       const pts = Array.from(touches.values());
@@ -573,26 +671,53 @@
   });
 
   stage.addEventListener("pointerup", (e) => {
+    if (e.pointerType === "mouse") {
+      mouseButtonChange(e, false);
+      return;
+    }
     const countBefore = touches.size;
     const t = touches.get(e.pointerId);
     touches.delete(e.pointerId);
     const dur = performance.now() - gestureStart;
+    if (touches.size === 0) cancelLongPress();
 
     if (dragging && touches.size === 0) {
       dragging = false;
-      sendJSON({ type: "mouse_up", button: "left" });
+      if (inputMode === "touch") {
+        const { nx, ny } = normCoords(e.clientX, e.clientY);
+        sendJSON({ type: "mouse_up", button: "left", nx, ny });
+      } else {
+        sendJSON({ type: "mouse_up", button: "left" });
+      }
+      maxTouches = 0;
+      lastTapTime = 0; // a drag ends the click sequence
+      tapCount = 0;
+      return;
+    }
+
+    if (pressPending && touches.size === 0) {
+      // The second (or third) tap ended without moving: a double (or triple) click.
+      const clicks = pressPending;
+      pressPending = 0;
+      if (maxTouches === 1) {
+        sendJSON({ type: "mouse_click", button: "left", clicks });
+        lastTapTime = performance.now();
+        tapCount = clicks;
+      }
       maxTouches = 0;
       return;
     }
 
     if (touches.size === 0) {
-      if (movedDist < 14 && dur < 280) {
+      if (movedDist < TAP_SLOP_PX && dur < 280) {
         if (maxTouches === 2) {
           sendJSON({ type: "mouse_click", button: "right" });
         } else if (maxTouches === 1 && countBefore === 1 && t) {
           const now = performance.now();
-          const clicks = (now - lastTapTime < 280) ? 2 : 1;
+          // Trackpad multi-clicks go through pressPending above; a tap here starts a sequence.
+          const clicks = inputMode === "touch" ? Core.nextClickCount(tapCount, now - lastTapTime, 280) : 1;
           lastTapTime = now;
+          tapCount = clicks;
           if (inputMode === "touch") {
             const { nx, ny } = normCoords(e.clientX, e.clientY);
             sendJSON({ type: "mouse_click", button: "left", clicks, nx, ny });
@@ -608,8 +733,14 @@
   });
 
   stage.addEventListener("pointercancel", (e) => {
+    if (e.pointerType === "mouse") {
+      releaseMouseButtons();
+      return;
+    }
     touches.delete(e.pointerId);
     if (touches.size === 0) {
+      pressPending = 0;
+      cancelLongPress();
       if (dragging) { dragging = false; sendJSON({ type: "mouse_up", button: "left" }); }
       maxTouches = 0;
     }
@@ -617,7 +748,8 @@
 
   stage.addEventListener("wheel", (e) => {
     e.preventDefault();
-    sendJSON({ type: "scroll", dx: -e.deltaX, dy: -e.deltaY });
+    const { dx, dy } = Core.wheelPixels(e.deltaX, e.deltaY, e.deltaMode, window.innerHeight);
+    sendJSON({ type: "scroll", dx: -dx, dy: -dy });
   }, { passive: false });
 
   // Physical / Bluetooth keyboard support
@@ -625,23 +757,89 @@
     if (document.activeElement === document.getElementById("clipBox") || document.activeElement === document.getElementById("tokInput")) return;
     if (document.activeElement === hiddenInput) return;
     e.preventDefault();
-    const mods = Array.from(stickyMods);
-    if (e.metaKey) mods.push("cmd");
-    if (e.altKey) mods.push("opt");
-    if (e.ctrlKey) mods.push("ctrl");
-    if (e.shiftKey) mods.push("shift");
-    sendJSON({ type: "key", key: e.key, down: true, mods });
+    // The physical key code travels with the key name, so shifted symbols and non-US keys
+    // reach the Mac (see Core.keyMessage).
+    const msg = Core.keyMessage(e, true, stickyMods);
+    keysHeld.set(msg.code || msg.key, msg);
+    sendJSON(msg);
   });
   window.addEventListener("keyup", (e) => {
     if (document.activeElement === document.getElementById("clipBox") || document.activeElement === document.getElementById("tokInput")) return;
     if (document.activeElement === hiddenInput) return;
     e.preventDefault();
-    sendJSON({ type: "key", key: e.key, down: false, mods: [] });
+    const msg = Core.keyMessage(e, false);
+    keysHeld.delete(msg.code || msg.key);
+    sendJSON(msg);
   });
 
-  // Mobile soft keyboard bridge
+  // Keys and buttons pressed on the Mac and not yet released. When this page is hidden or
+  // loses focus, the matching release events would never arrive (the browser sends them to
+  // whatever has focus next), so they are sent here instead. The Mac also releases them
+  // itself if the connection drops.
+  const keysHeld = new Map();
+
+  function releaseHeldInput() {
+    for (const msg of keysHeld.values()) sendJSON({ ...msg, down: false, mods: [] });
+    keysHeld.clear();
+    releaseMouseButtons();
+    if (dragging) {
+      dragging = false;
+      sendJSON({ type: "mouse_up", button: "left" });
+    }
+    pressPending = 0;
+    cancelLongPress();
+    touches.clear();
+    maxTouches = 0;
+  }
+  window.addEventListener("blur", releaseHeldInput);
+  window.addEventListener("pagehide", releaseHeldInput);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") releaseHeldInput();
+  });
+
+  // Mobile soft keyboard bridge. Outside an IME composition each input event's text is sent
+  // and the field cleared. While an IME composes a word (predictive Android keyboards, CJK
+  // input) the field is left alone, since clearing it breaks the composition, and the Mac is
+  // kept in step with the composing text: only the part that changed is erased and retyped
+  // (Core.compositionEdit), so growing words and autocorrect never duplicate a prefix.
+  let composing = false;
+  let composedSent = ""; // what has been typed on the Mac for the current composition
+
+  function syncComposition(current) {
+    const { backspaces, text } = Core.compositionEdit(composedSent, current);
+    for (let i = 0; i < backspaces; i++) sendJSON({ type: "combo", key: "backspace", mods: [] });
+    if (text) sendJSON({ type: "text", text });
+    composedSent = current;
+  }
+
+  hiddenInput.addEventListener("compositionstart", () => {
+    composing = true;
+    composedSent = "";
+  });
+  hiddenInput.addEventListener("compositionend", () => {
+    if (!composing) return;
+    composing = false;
+    syncComposition(hiddenInput.value);
+    composedSent = "";
+    hiddenInput.value = "";
+  });
+
   hiddenInput.addEventListener("input", () => {
     const val = hiddenInput.value;
+    if (composing) {
+      if (stickyMods.size > 0 && Array.from(val).length === 1 && !composedSent) {
+        // A held modifier-bar key plus one letter is a shortcut, even mid-composition: send
+        // it and abandon the composition (its end event is then ignored).
+        composing = false;
+        composedSent = "";
+        sendJSON({ type: "combo", key: val.toLowerCase(), mods: Array.from(stickyMods) });
+        clearStickyMods();
+        hiddenInput.value = "";
+        return;
+      }
+      syncComposition(val);
+      return;
+    }
     if (val) {
       if (stickyMods.size > 0 && val.length === 1) {
         sendJSON({ type: "combo", key: val.toLowerCase(), mods: Array.from(stickyMods) });
@@ -653,6 +851,9 @@
     }
   });
   hiddenInput.addEventListener("keydown", (e) => {
+    // Keys pressed inside a composition belong to the IME (Enter picks a candidate, Backspace
+    // edits the composing word); the composition sync above forwards their effect.
+    if (composing || e.isComposing || e.keyCode === 229) return;
     if (e.key === "Backspace" || e.key === "Enter" || e.key === "Tab" || e.key === "Escape") {
       e.preventDefault();
       sendJSON({ type: "combo", key: e.key.toLowerCase(), mods: Array.from(stickyMods) });

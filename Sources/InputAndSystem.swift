@@ -92,7 +92,9 @@ enum HelperProcess {
 
 final class InputAndSystem: @unchecked Sendable {
     private let stateLock = NSLock()
-    private var cursorPos: CGPoint = NSEvent.mouseLocation
+    /// Last known pointer position in CoreGraphics (top-left origin) coordinates, used when the
+    /// live position cannot be read. NSEvent.mouseLocation would be bottom-left origin.
+    private var cursorPos: CGPoint = CGEvent(source: nil)?.location ?? .zero
     private var curtainWindows: [NSWindow] = []
     private var keepAwakeProc: Process?
     let virtualDisplay = VirtualDisplayManager()
@@ -181,15 +183,39 @@ final class InputAndSystem: @unchecked Sendable {
         return cursorPos
     }
 
-    func moveAbsolute(nx: Double, ny: Double, bounds: CGRect) {
-        let x = bounds.origin.x + max(0.0, min(1.0, nx)) * bounds.size.width
-        let y = bounds.origin.y + max(0.0, min(1.0, ny)) * bounds.size.height
-        let pt = CGPoint(x: x, y: y)
+    /// Event type and button for pointer motion: a drag while `draggingButton` ("left",
+    /// "right" or "middle") is held, a plain move otherwise.
+    static func motionEvent(draggingButton: String?) -> (CGEventType, CGMouseButton) {
+        switch draggingButton {
+        case "left": return (.leftMouseDragged, .left)
+        case "right": return (.rightMouseDragged, .right)
+        case "middle": return (.otherMouseDragged, .center)
+        default: return (.mouseMoved, .left)
+        }
+    }
+
+    /// Maps normalised 0...1 coordinates to a point on `bounds`. The result is clamped to the
+    /// last point row and column (as relative moves are), so 1.0 lands on the display's right
+    /// or bottom edge instead of one point past it, which can be the neighbouring display.
+    static func absolutePoint(nx: Double, ny: Double, bounds: CGRect) -> CGPoint {
+        func axis(_ n: Double, origin: CGFloat, size: CGFloat) -> CGFloat {
+            let fraction = n.isFinite ? CGFloat(max(0.0, min(1.0, n))) : 0
+            return origin + min(fraction * size, max(0, size - 1))
+        }
+        return CGPoint(
+            x: axis(nx, origin: bounds.origin.x, size: bounds.size.width),
+            y: axis(ny, origin: bounds.origin.y, size: bounds.size.height)
+        )
+    }
+
+    func moveAbsolute(nx: Double, ny: Double, bounds: CGRect, draggingButton: String? = nil) {
+        let pt = Self.absolutePoint(nx: nx, ny: ny, bounds: bounds)
         stateLock.lock()
         cursorPos = pt
         stateLock.unlock()
         CGWarpMouseCursorPosition(pt)
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        let (eventType, btn) = Self.motionEvent(draggingButton: draggingButton)
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: pt, mouseButton: btn) {
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -202,19 +228,7 @@ final class InputAndSystem: @unchecked Sendable {
         stateLock.lock()
         cursorPos = pt
         stateLock.unlock()
-        let eventType: CGEventType
-        let btn: CGMouseButton
-        switch draggingButton {
-        case "left":
-            eventType = .leftMouseDragged
-            btn = .left
-        case "right":
-            eventType = .rightMouseDragged
-            btn = .right
-        default:
-            eventType = .mouseMoved
-            btn = .left
-        }
+        let (eventType, btn) = Self.motionEvent(draggingButton: draggingButton)
         if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: pt, mouseButton: btn) {
             ev.setDoubleValueField(.mouseEventDeltaX, value: dx)
             ev.setDoubleValueField(.mouseEventDeltaY, value: dy)
@@ -222,13 +236,18 @@ final class InputAndSystem: @unchecked Sendable {
         }
     }
 
+    /// The button name `mouseButton` acts on: "right" and "middle" as given, anything else "left".
+    static func normalizedMouseButton(_ button: String) -> String {
+        switch button {
+        case "right", "middle": return button
+        default: return "left"
+        }
+    }
+
     func mouseButton(button: String, down: Bool, clickCount: Int = 1, nx: Double?, ny: Double?, bounds: CGRect) {
         let pt: CGPoint
         if let nx, let ny {
-            pt = CGPoint(
-                x: bounds.origin.x + max(0.0, min(1.0, nx)) * bounds.size.width,
-                y: bounds.origin.y + max(0.0, min(1.0, ny)) * bounds.size.height
-            )
+            pt = Self.absolutePoint(nx: nx, ny: ny, bounds: bounds)
             stateLock.lock()
             cursorPos = pt
             stateLock.unlock()
@@ -258,9 +277,15 @@ final class InputAndSystem: @unchecked Sendable {
         }
     }
 
-    func sendKey(key: String, down: Bool, modifiers: [String]) -> Bool {
-        guard let code = keyCodeMap[key.lowercased()] else { return false }
-        if let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) {
+    func sendKey(key: String, code: String? = nil, down: Bool, modifiers: [String]) -> Bool {
+        guard let vk = Self.resolveKeyCode(key: key, code: code) else { return false }
+        return postKey(vk, down: down, modifiers: modifiers)
+    }
+
+    /// Posts one key-down or key-up for an already resolved virtual key code.
+    @discardableResult
+    func postKey(_ vk: CGKeyCode, down: Bool, modifiers: [String]) -> Bool {
+        if let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: down) {
             ev.flags = flagsFrom(modifiers)
             ev.post(tap: .cghidEventTap)
             return true
@@ -268,9 +293,29 @@ final class InputAndSystem: @unchecked Sendable {
         return false
     }
 
+    /// Virtual key codes of the modifier keys (Command, Shift, Caps Lock, Option, Control, Fn).
+    static let modifierKeyCodes: Set<CGKeyCode> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
+
+    /// Posts key-up events with no modifier flags for `codes`. When a modifier key was among
+    /// them a flags-changed event with empty flags follows, so the system's modifier state no
+    /// longer reports it held.
+    func releaseKeys(_ codes: [CGKeyCode]) {
+        for vk in codes {
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: false) {
+                ev.flags = []
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        if codes.contains(where: { Self.modifierKeyCodes.contains($0) }), let ev = CGEvent(source: nil) {
+            ev.type = .flagsChanged
+            ev.flags = []
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
     @discardableResult
     func sendCombo(key: String, modifiers: [String]) -> Bool {
-        guard let code = keyCodeMap[key.lowercased()] else { return false }
+        guard let code = Self.keyCodeMap[key.lowercased()] else { return false }
         let flags = flagsFrom(modifiers)
         if let downEv = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
             downEv.flags = flags
@@ -283,14 +328,36 @@ final class InputAndSystem: @unchecked Sendable {
         return true
     }
 
+    /// Splits text into UTF-16 chunks of at most `maxUnits` code units for
+    /// CGEventKeyboardSetUnicodeString, cutting only between characters (grapheme clusters), so
+    /// a surrogate pair or a composed emoji is never split into invalid halves. A single
+    /// character longer than `maxUnits` gets a chunk of its own.
+    static func unicodeChunks(_ text: String, maxUnits: Int = 16) -> [[UInt16]] {
+        var chunks: [[UInt16]] = []
+        var current: [UInt16] = []
+        for ch in text {
+            let units = Array(String(ch).utf16)
+            if !current.isEmpty && current.count + units.count > maxUnits {
+                chunks.append(current)
+                current = []
+            }
+            current.append(contentsOf: units)
+        }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks
+    }
+
+    /// Microseconds between chunks of a long string, so applications that process key events
+    /// slowly do not drop characters. At the 4096-character input limit this adds about 0.25 s.
+    static let textChunkPauseMicroseconds: useconds_t = 1000
+
     func sendText(_ text: String) {
-        let utf16 = Array(text.utf16)
-        guard !utf16.isEmpty else { return }
-        // Send in small chunks so CGEventKeyboardSetUnicodeString handles long strings cleanly
-        var i = 0
-        while i < utf16.count {
-            let end = min(i + 16, utf16.count)
-            var slice = Array(utf16[i..<end])
+        let chunks = Self.unicodeChunks(text)
+        for (index, chunk) in chunks.enumerated() {
+            // Paced in place rather than on another queue, so text stays in order with the key
+            // and mouse events that follow it.
+            if index > 0 { usleep(Self.textChunkPauseMicroseconds) }
+            var slice = chunk
             if let downEv = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
                 downEv.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 downEv.post(tap: .cghidEventTap)
@@ -299,7 +366,6 @@ final class InputAndSystem: @unchecked Sendable {
                 upEv.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 upEv.post(tap: .cghidEventTap)
             }
-            i = end
         }
     }
 
@@ -718,7 +784,62 @@ final class InputAndSystem: @unchecked Sendable {
         return f
     }
 
-    private let keyCodeMap: [String: CGKeyCode] = [
+    /// Resolves a key event to a macOS virtual key code. The browser's `KeyboardEvent.code` (the
+    /// physical key position) wins: Shift+Digit1 then types `!` through the Mac's own layout,
+    /// exactly as a keyboard plugged into the Mac would. Without a known `code` the named or
+    /// unshifted US character in `key` is looked up instead.
+    static func resolveKeyCode(key: String, code: String?) -> CGKeyCode? {
+        if let code, let vk = physicalKeyCodeMap[code] { return vk }
+        return keyCodeMap[key.lowercased()]
+    }
+
+    /// Browser key names that carry no character and need no "unsupported" notice: IME
+    /// composition, dead keys and keys the browser could not identify.
+    static let silentKeyNames: Set<String> = ["Unidentified", "Process", "Dead", "Compose"]
+
+    /// The text to type for a key event that has no virtual key code: a single printable
+    /// character pressed without Command, Control or Option (with one of those it is a
+    /// shortcut, which the Unicode path cannot express). Nil when the key is not such a character.
+    static func unicodeFallbackText(key: String, modifiers: [String]) -> String? {
+        guard key.count == 1,
+              key.unicodeScalars.allSatisfy({ $0.value >= 0x20 && !(0x7F...0x9F).contains($0.value) })
+        else { return nil }
+        let shortcutModifiers: Set<String> = ["cmd", "meta", "command", "super", "ctrl", "control", "opt", "alt", "option"]
+        if modifiers.contains(where: { shortcutModifiers.contains($0.lowercased()) }) { return nil }
+        return key
+    }
+
+    /// Browser `KeyboardEvent.code` values to macOS virtual key codes (kVK_* in HIToolbox's
+    /// Events.h). Letter, digit and punctuation codes name physical positions on a US ANSI
+    /// keyboard; the Mac's active input source decides which character each one produces.
+    static let physicalKeyCodeMap: [String: CGKeyCode] = [
+        "KeyA": 0, "KeyS": 1, "KeyD": 2, "KeyF": 3, "KeyH": 4, "KeyG": 5, "KeyZ": 6, "KeyX": 7,
+        "KeyC": 8, "KeyV": 9, "IntlBackslash": 10, "KeyB": 11, "KeyQ": 12, "KeyW": 13, "KeyE": 14,
+        "KeyR": 15, "KeyY": 16, "KeyT": 17, "Digit1": 18, "Digit2": 19, "Digit3": 20, "Digit4": 21,
+        "Digit6": 22, "Digit5": 23, "Equal": 24, "Digit9": 25, "Digit7": 26, "Minus": 27,
+        "Digit8": 28, "Digit0": 29, "BracketRight": 30, "KeyO": 31, "KeyU": 32, "BracketLeft": 33,
+        "KeyI": 34, "KeyP": 35, "Enter": 36, "KeyL": 37, "KeyJ": 38, "Quote": 39, "KeyK": 40,
+        "Semicolon": 41, "Backslash": 42, "Comma": 43, "Slash": 44, "KeyN": 45, "KeyM": 46,
+        "Period": 47, "Tab": 48, "Space": 49, "Backquote": 50, "Backspace": 51, "Escape": 53,
+        "MetaRight": 54, "OSRight": 54, "MetaLeft": 55, "OSLeft": 55, "ShiftLeft": 56,
+        "CapsLock": 57, "AltLeft": 58, "ControlLeft": 59, "ShiftRight": 60, "AltRight": 61,
+        "ControlRight": 62, "F17": 64, "NumpadDecimal": 65, "NumpadMultiply": 67, "NumpadAdd": 69,
+        "NumLock": 71, "AudioVolumeUp": 72, "AudioVolumeDown": 73, "AudioVolumeMute": 74,
+        "NumpadDivide": 75, "NumpadEnter": 76, "NumpadSubtract": 78, "F18": 79, "F19": 80,
+        "NumpadEqual": 81, "Numpad0": 82, "Numpad1": 83, "Numpad2": 84, "Numpad3": 85,
+        "Numpad4": 86, "Numpad5": 87, "Numpad6": 88, "Numpad7": 89, "F20": 90, "Numpad8": 91,
+        "Numpad9": 92, "IntlYen": 93, "IntlRo": 94, "NumpadComma": 95, "F5": 96, "F6": 97,
+        "F7": 98, "F3": 99, "F8": 100, "F9": 101, "Lang2": 102, "F11": 103, "Lang1": 104,
+        "F13": 105, "F16": 106, "F14": 107, "F10": 109, "F12": 111, "F15": 113, "Help": 114,
+        "Insert": 114, "Home": 115, "PageUp": 116, "Delete": 117, "F4": 118, "End": 119, "F2": 120,
+        "PageDown": 121, "F1": 122, "ArrowLeft": 123, "ArrowRight": 124, "ArrowDown": 125,
+        "ArrowUp": 126,
+    ]
+
+    /// Named keys and unshifted US characters, as the agent API, the PWA's key bar and older
+    /// clients send them. "delete" is the Mac's Delete key (Backspace, 51); forward delete is
+    /// "forwarddelete" (117), which is what the PWA sends for the browser's `Delete` key.
+    static let keyCodeMap: [String: CGKeyCode] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
         "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
         "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,

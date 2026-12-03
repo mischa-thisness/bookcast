@@ -161,3 +161,60 @@ test("every script index.html loads exists and has a static route in the server"
     assert.ok(server.includes(`path == "${src}"`), `${src} has no route in WebSocketServer.swift`);
   }
 });
+
+test("keyMessage sends the physical key code with the produced key and modifiers", () => {
+  const msg = core.keyMessage({ key: "!", code: "Digit1", shiftKey: true }, true, new Set());
+  assert.deepEqual(msg, { type: "key", key: "!", code: "Digit1", down: true, mods: ["shift"] });
+});
+
+test("keyMessage renames the browser's forward Delete and keeps Backspace", () => {
+  assert.equal(core.keyMessage({ key: "Delete", code: "Delete" }, true).key, "forwarddelete");
+  assert.equal(core.keyMessage({ key: "Backspace", code: "Backspace" }, true).key, "Backspace");
+});
+
+test("keyMessage omits an unusable code and merges sticky modifiers without duplicates", () => {
+  const msg = core.keyMessage({ key: "a", code: "Unidentified", metaKey: true }, false, new Set(["cmd", "shift"]));
+  assert.equal("code" in msg, false);
+  assert.deepEqual(msg.mods, ["cmd", "shift"]);
+  assert.equal(msg.down, false);
+  assert.equal("code" in core.keyMessage({ key: "a", code: "" }, true), false);
+});
+
+test("compositionEdit types only the new tail of a growing composing word", () => {
+  assert.deepEqual(core.compositionEdit("", "t"), { backspaces: 0, text: "t" });
+  assert.deepEqual(core.compositionEdit("t", "th"), { backspaces: 0, text: "h" });
+  assert.deepEqual(core.compositionEdit("th", "th"), { backspaces: 0, text: "" });
+});
+
+test("compositionEdit erases and retypes what autocorrect rewrote", () => {
+  assert.deepEqual(core.compositionEdit("teh", "the"), { backspaces: 2, text: "he" });
+  assert.deepEqual(core.compositionEdit("hello", "hell"), { backspaces: 1, text: "" });
+  assert.deepEqual(core.compositionEdit("abc", ""), { backspaces: 3, text: "" });
+});
+
+test("compositionEdit counts an emoji as one character", () => {
+  assert.deepEqual(core.compositionEdit("a\u{1F600}", "a\u{1F601}"), { backspaces: 1, text: "\u{1F601}" });
+});
+
+test("nextClickCount continues a tap sequence inside the window and caps at a triple click", () => {
+  assert.equal(core.nextClickCount(0, 10, 260), 1);
+  assert.equal(core.nextClickCount(1, 100, 260), 2);
+  assert.equal(core.nextClickCount(2, 100, 260), 3);
+  assert.equal(core.nextClickCount(3, 100, 260), 3);
+  assert.equal(core.nextClickCount(2, 260, 260), 1);
+  assert.equal(core.nextClickCount(1, -5, 260), 1);
+});
+
+test("mouseButton maps PointerEvent button indexes to Mac buttons and buttons bits", () => {
+  assert.deepEqual(core.mouseButton(0), { name: "left", bit: 1 });
+  assert.deepEqual(core.mouseButton(1), { name: "middle", bit: 4 });
+  assert.deepEqual(core.mouseButton(2), { name: "right", bit: 2 });
+  assert.equal(core.mouseButton(3), null);
+  assert.equal(core.mouseButton(-1), null);
+});
+
+test("wheelPixels scales line and page deltas to pixels", () => {
+  assert.deepEqual(core.wheelPixels(2, -3, 0, 800), { dx: 2, dy: -3 });
+  assert.deepEqual(core.wheelPixels(0, 3, 1, 800), { dx: 0, dy: 48 });
+  assert.deepEqual(core.wheelPixels(0, 1, 2, 800), { dx: 0, dy: 800 });
+});
