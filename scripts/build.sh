@@ -136,7 +136,15 @@ codesign --verify --strict "$APP_BUNDLE"
 case "$AGENT_ACTION" in
   bootstrap)
     echo "==> Reloading LaunchAgent ${LAUNCHD_LABEL}..."
-    launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
+    # launchd may still be tearing down the booted-out job; retry briefly before giving up.
+    for attempt in 1 2 3 4 5; do
+      launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST" && break
+      if [[ "$attempt" == 5 ]]; then
+        echo "ERROR: could not reload the LaunchAgent; run: launchctl bootstrap gui/\$(id -u) ${AGENT_PLIST}" >&2
+        exit 1
+      fi
+      sleep 1
+    done
     ;;
   kickstart)
     echo "==> Restarting LaunchAgent ${LAUNCHD_LABEL}..."
