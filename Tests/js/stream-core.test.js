@@ -218,3 +218,14 @@ test("wheelPixels scales line and page deltas to pixels", () => {
   assert.deepEqual(core.wheelPixels(0, 3, 1, 800), { dx: 0, dy: 48 });
   assert.deepEqual(core.wheelPixels(0, 1, 2, 800), { dx: 0, dy: 800 });
 });
+
+test("keyframeRequestDue allows one request per interval", () => {
+  assert.equal(core.KEYFRAME_REQUEST_INTERVAL_MS, 500);
+  assert.equal(core.keyframeRequestDue(-Infinity, 0), true, "first request after connecting");
+  assert.equal(core.keyframeRequestDue(null, 10), true);
+  assert.equal(core.keyframeRequestDue(1000, 1100), false, "a burst of deltas sends one request");
+  assert.equal(core.keyframeRequestDue(1000, 1499), false);
+  assert.equal(core.keyframeRequestDue(1000, 1500), true);
+  assert.equal(core.keyframeRequestDue(1000, 1050, 40), true, "custom interval");
+  assert.equal(core.keyframeRequestDue(5000, 10), true, "a clock that went backwards never blocks");
+});

@@ -31,8 +31,12 @@ struct VideoSendGate {
     private var deltaDroppedSincePark = false
     private var notifyOnDrain = false
 
-    init(highWaterBytes: Int = 96_000) {
+    /// `startsAwaitingKeyframe` is for a viewer that just joined: deltas encoded before its
+    /// first keyframe reference frames it never received, so they are withheld (and a
+    /// keyframe is asked for) until one goes out.
+    init(highWaterBytes: Int = 96_000, startsAwaitingKeyframe: Bool = false) {
         self.highWaterBytes = max(1, highWaterBytes)
+        self.awaitingKeyframe = startsAwaitingKeyframe
     }
 
     var isSaturated: Bool { pendingBytes >= highWaterBytes }
@@ -147,7 +151,8 @@ final class ClientSession: @unchecked Sendable {
     var httpBodyAdmitted = false
     private var recvBuffer = Data()
     private let sendQueue = DispatchQueue(label: "\(BookCastConfigStore.defaultBundleID).ws.send", qos: .userInteractive)
-    private var videoGate = VideoSendGate()
+    /// A new viewer gets no delta frames until its first keyframe.
+    private var videoGate = VideoSendGate(startsAwaitingKeyframe: true)
     private let lock = NSLock()
     /// Called (on the connection's queue) once a saturated video backlog has drained.
     /// The argument is true when this viewer needs a keyframe to resynchronise.

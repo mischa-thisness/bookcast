@@ -147,6 +147,19 @@
     return { dx: deltaX * unit, dy: deltaY * unit };
   }
 
+  // Minimum gap between two keyframe requests from one viewer. Every undecodable delta frame
+  // would otherwise send a request, and each one makes the Mac encode another large keyframe.
+  const KEYFRAME_REQUEST_INTERVAL_MS = 500;
+
+  // Whether a keyframe request may be sent at `nowMs`, given when the last one went out
+  // (`lastSentMs`, -Infinity or null if none since connecting).
+  function keyframeRequestDue(lastSentMs, nowMs, intervalMs) {
+    if (!Number.isFinite(lastSentMs)) return true;
+    const gap = intervalMs === undefined ? KEYFRAME_REQUEST_INTERVAL_MS : intervalMs;
+    // A clock that went backwards (new page clock origin) never blocks requests for good.
+    return nowMs - lastSentMs >= gap || nowMs < lastSentMs;
+  }
+
   return Object.freeze({
     PACKET_H264,
     PACKET_PCM16,
@@ -162,5 +175,7 @@
     nextClickCount,
     mouseButton,
     wheelPixels,
+    KEYFRAME_REQUEST_INTERVAL_MS,
+    keyframeRequestDue,
   });
 });

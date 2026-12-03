@@ -125,6 +125,19 @@ final class VideoSendGateTests: XCTestCase {
         XCTAssertEqual(gate.highWaterBytes, 1)
     }
 
+    func testNewViewerGetsNoDeltaBeforeItsFirstKeyframe() {
+        var gate = VideoSendGate(highWaterBytes: 1000, startsAwaitingKeyframe: true)
+        XCTAssertTrue(gate.awaitingKeyframe)
+        let early = gate.offer(delta, isKeyframe: false)
+        XCTAssertFalse(early.send, "a delta from before the viewer joined cannot be decoded")
+        XCTAssertTrue(early.needsKeyframe)
+        XCTAssertEqual(gate.pendingBytes, 0)
+
+        XCTAssertTrue(gate.offer(keyframe, isKeyframe: true).send)
+        XCTAssertFalse(gate.awaitingKeyframe)
+        XCTAssertTrue(gate.offer(delta, isKeyframe: false).send)
+    }
+
     func testCompletedNeverDrivesPendingBytesNegative() {
         var gate = VideoSendGate(highWaterBytes: 100)
         _ = gate.offer(delta, isKeyframe: false)

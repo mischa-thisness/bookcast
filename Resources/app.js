@@ -153,6 +153,25 @@
     }
   }
 
+  // Asks the Mac for a keyframe, at most once per KEYFRAME_REQUEST_INTERVAL_MS: every delta
+  // that arrives while the decoder waits for a keyframe would otherwise ask again, and each
+  // request makes the Mac encode another large keyframe.
+  let lastKeyframeRequestAt = -Infinity;
+  function requestKeyframe() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const now = performance.now();
+    if (!Core.keyframeRequestDue(lastKeyframeRequestAt, now)) return;
+    lastKeyframeRequestAt = now;
+    sendJSON({ type: "request_keyframe" });
+  }
+
+  // A new connection starts a new stream: the old decoder's reference frames do not belong
+  // to it, so nothing is decoded until the next keyframe rebuilds the decoder.
+  function resetStreamState() {
+    configured = false;
+    lastKeyframeRequestAt = -Infinity;
+  }
+
   function initDecoder(w, h, codecKind) {
     if (decoder) {
       try { decoder.close(); } catch {}
@@ -186,7 +205,7 @@
           document.getElementById("selCodec").value = "h264";
           pushConfig();
         } else {
-          sendJSON({ type: "request_keyframe" });
+          requestKeyframe();
         }
       },
     });
@@ -246,7 +265,7 @@
       noteFrameArrival(tsMs);
       if (!decoder || !configured || w !== videoW || h !== videoH || codecKind !== activeDecoderCodec) {
         if (!isKey) {
-          sendJSON({ type: "request_keyframe" });
+          requestKeyframe();
           return;
         }
         videoW = w; videoH = h;
@@ -261,7 +280,7 @@
         }));
       } catch (e) {
         configured = false;
-        sendJSON({ type: "request_keyframe" });
+        requestKeyframe();
       }
     } else {
       playPCM16(pkt);
@@ -342,6 +361,7 @@
     ws = new WebSocket(`${proto}//${location.host}/ws`);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
+      resetStreamState();
       statsEl.textContent = "Signing in...";
       ws.send(JSON.stringify({ type: "auth", token }));
     };
@@ -355,7 +375,7 @@
             dot.className = "dot live";
             statsEl.textContent = "Live";
             resetLagBaseline();
-            sendJSON({ type: "request_keyframe" });
+            requestKeyframe();
           } else if (msg.type === "status") applyStatus(msg);
           else if (msg.type === "pong") rttMs = Math.max(1, Math.round(performance.now() - msg.t));
           else if (msg.type === "toast") showToast(msg.message);
@@ -369,6 +389,7 @@
     };
     ws.onclose = (ev) => {
       dot.className = "dot err";
+      resetStreamState();
       // The Mac released whatever this session held; forget it here too (nothing is sent).
       releaseHeldInput();
       if (ev.code === 4401) {
