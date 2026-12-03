@@ -161,3 +161,21 @@ test("every script index.html loads exists and has a static route in the server"
     assert.ok(server.includes(`path == "${src}"`), `${src} has no route in WebSocketServer.swift`);
   }
 });
+
+test("keyMessage sends the physical key code with the produced key and modifiers", () => {
+  const msg = core.keyMessage({ key: "!", code: "Digit1", shiftKey: true }, true, new Set());
+  assert.deepEqual(msg, { type: "key", key: "!", code: "Digit1", down: true, mods: ["shift"] });
+});
+
+test("keyMessage renames the browser's forward Delete and keeps Backspace", () => {
+  assert.equal(core.keyMessage({ key: "Delete", code: "Delete" }, true).key, "forwarddelete");
+  assert.equal(core.keyMessage({ key: "Backspace", code: "Backspace" }, true).key, "Backspace");
+});
+
+test("keyMessage omits an unusable code and merges sticky modifiers without duplicates", () => {
+  const msg = core.keyMessage({ key: "a", code: "Unidentified", metaKey: true }, false, new Set(["cmd", "shift"]));
+  assert.equal("code" in msg, false);
+  assert.deepEqual(msg.mods, ["cmd", "shift"]);
+  assert.equal(msg.down, false);
+  assert.equal("code" in core.keyMessage({ key: "a", code: "" }, true), false);
+});

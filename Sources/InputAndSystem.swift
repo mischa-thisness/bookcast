@@ -258,9 +258,15 @@ final class InputAndSystem: @unchecked Sendable {
         }
     }
 
-    func sendKey(key: String, down: Bool, modifiers: [String]) -> Bool {
-        guard let code = keyCodeMap[key.lowercased()] else { return false }
-        if let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) {
+    func sendKey(key: String, code: String? = nil, down: Bool, modifiers: [String]) -> Bool {
+        guard let vk = Self.resolveKeyCode(key: key, code: code) else { return false }
+        return postKey(vk, down: down, modifiers: modifiers)
+    }
+
+    /// Posts one key-down or key-up for an already resolved virtual key code.
+    @discardableResult
+    func postKey(_ vk: CGKeyCode, down: Bool, modifiers: [String]) -> Bool {
+        if let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: down) {
             ev.flags = flagsFrom(modifiers)
             ev.post(tap: .cghidEventTap)
             return true
@@ -270,7 +276,7 @@ final class InputAndSystem: @unchecked Sendable {
 
     @discardableResult
     func sendCombo(key: String, modifiers: [String]) -> Bool {
-        guard let code = keyCodeMap[key.lowercased()] else { return false }
+        guard let code = Self.keyCodeMap[key.lowercased()] else { return false }
         let flags = flagsFrom(modifiers)
         if let downEv = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
             downEv.flags = flags
@@ -718,7 +724,62 @@ final class InputAndSystem: @unchecked Sendable {
         return f
     }
 
-    private let keyCodeMap: [String: CGKeyCode] = [
+    /// Resolves a key event to a macOS virtual key code. The browser's `KeyboardEvent.code` (the
+    /// physical key position) wins: Shift+Digit1 then types `!` through the Mac's own layout,
+    /// exactly as a keyboard plugged into the Mac would. Without a known `code` the named or
+    /// unshifted US character in `key` is looked up instead.
+    static func resolveKeyCode(key: String, code: String?) -> CGKeyCode? {
+        if let code, let vk = physicalKeyCodeMap[code] { return vk }
+        return keyCodeMap[key.lowercased()]
+    }
+
+    /// Browser key names that carry no character and need no "unsupported" notice: IME
+    /// composition, dead keys and keys the browser could not identify.
+    static let silentKeyNames: Set<String> = ["Unidentified", "Process", "Dead", "Compose"]
+
+    /// The text to type for a key event that has no virtual key code: a single printable
+    /// character pressed without Command, Control or Option (with one of those it is a
+    /// shortcut, which the Unicode path cannot express). Nil when the key is not such a character.
+    static func unicodeFallbackText(key: String, modifiers: [String]) -> String? {
+        guard key.count == 1,
+              key.unicodeScalars.allSatisfy({ $0.value >= 0x20 && !(0x7F...0x9F).contains($0.value) })
+        else { return nil }
+        let shortcutModifiers: Set<String> = ["cmd", "meta", "command", "super", "ctrl", "control", "opt", "alt", "option"]
+        if modifiers.contains(where: { shortcutModifiers.contains($0.lowercased()) }) { return nil }
+        return key
+    }
+
+    /// Browser `KeyboardEvent.code` values to macOS virtual key codes (kVK_* in HIToolbox's
+    /// Events.h). Letter, digit and punctuation codes name physical positions on a US ANSI
+    /// keyboard; the Mac's active input source decides which character each one produces.
+    static let physicalKeyCodeMap: [String: CGKeyCode] = [
+        "KeyA": 0, "KeyS": 1, "KeyD": 2, "KeyF": 3, "KeyH": 4, "KeyG": 5, "KeyZ": 6, "KeyX": 7,
+        "KeyC": 8, "KeyV": 9, "IntlBackslash": 10, "KeyB": 11, "KeyQ": 12, "KeyW": 13, "KeyE": 14,
+        "KeyR": 15, "KeyY": 16, "KeyT": 17, "Digit1": 18, "Digit2": 19, "Digit3": 20, "Digit4": 21,
+        "Digit6": 22, "Digit5": 23, "Equal": 24, "Digit9": 25, "Digit7": 26, "Minus": 27,
+        "Digit8": 28, "Digit0": 29, "BracketRight": 30, "KeyO": 31, "KeyU": 32, "BracketLeft": 33,
+        "KeyI": 34, "KeyP": 35, "Enter": 36, "KeyL": 37, "KeyJ": 38, "Quote": 39, "KeyK": 40,
+        "Semicolon": 41, "Backslash": 42, "Comma": 43, "Slash": 44, "KeyN": 45, "KeyM": 46,
+        "Period": 47, "Tab": 48, "Space": 49, "Backquote": 50, "Backspace": 51, "Escape": 53,
+        "MetaRight": 54, "OSRight": 54, "MetaLeft": 55, "OSLeft": 55, "ShiftLeft": 56,
+        "CapsLock": 57, "AltLeft": 58, "ControlLeft": 59, "ShiftRight": 60, "AltRight": 61,
+        "ControlRight": 62, "F17": 64, "NumpadDecimal": 65, "NumpadMultiply": 67, "NumpadAdd": 69,
+        "NumLock": 71, "AudioVolumeUp": 72, "AudioVolumeDown": 73, "AudioVolumeMute": 74,
+        "NumpadDivide": 75, "NumpadEnter": 76, "NumpadSubtract": 78, "F18": 79, "F19": 80,
+        "NumpadEqual": 81, "Numpad0": 82, "Numpad1": 83, "Numpad2": 84, "Numpad3": 85,
+        "Numpad4": 86, "Numpad5": 87, "Numpad6": 88, "Numpad7": 89, "F20": 90, "Numpad8": 91,
+        "Numpad9": 92, "IntlYen": 93, "IntlRo": 94, "NumpadComma": 95, "F5": 96, "F6": 97,
+        "F7": 98, "F3": 99, "F8": 100, "F9": 101, "Lang2": 102, "F11": 103, "Lang1": 104,
+        "F13": 105, "F16": 106, "F14": 107, "F10": 109, "F12": 111, "F15": 113, "Help": 114,
+        "Insert": 114, "Home": 115, "PageUp": 116, "Delete": 117, "F4": 118, "End": 119, "F2": 120,
+        "PageDown": 121, "F1": 122, "ArrowLeft": 123, "ArrowRight": 124, "ArrowDown": 125,
+        "ArrowUp": 126,
+    ]
+
+    /// Named keys and unshifted US characters, as the agent API, the PWA's key bar and older
+    /// clients send them. "delete" is the Mac's Delete key (Backspace, 51); forward delete is
+    /// "forwarddelete" (117), which is what the PWA sends for the browser's `Delete` key.
+    static let keyCodeMap: [String: CGKeyCode] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
         "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
         "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,

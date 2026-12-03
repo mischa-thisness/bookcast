@@ -625,18 +625,15 @@
     if (document.activeElement === document.getElementById("clipBox") || document.activeElement === document.getElementById("tokInput")) return;
     if (document.activeElement === hiddenInput) return;
     e.preventDefault();
-    const mods = Array.from(stickyMods);
-    if (e.metaKey) mods.push("cmd");
-    if (e.altKey) mods.push("opt");
-    if (e.ctrlKey) mods.push("ctrl");
-    if (e.shiftKey) mods.push("shift");
-    sendJSON({ type: "key", key: e.key, down: true, mods });
+    // The physical key code travels with the key name, so shifted symbols and non-US keys
+    // reach the Mac (see Core.keyMessage).
+    sendJSON(Core.keyMessage(e, true, stickyMods));
   });
   window.addEventListener("keyup", (e) => {
     if (document.activeElement === document.getElementById("clipBox") || document.activeElement === document.getElementById("tokInput")) return;
     if (document.activeElement === hiddenInput) return;
     e.preventDefault();
-    sendJSON({ type: "key", key: e.key, down: false, mods: [] });
+    sendJSON(Core.keyMessage(e, false));
   });
 
   // Mobile soft keyboard bridge

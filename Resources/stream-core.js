@@ -88,6 +88,23 @@
     return sensitivity * (1.0 + Math.min(2.2, Math.pow(mag, 0.55) * 0.18));
   }
 
+  // Builds the "key" message for a hardware-keyboard event. `code` is the physical key
+  // (KeyA, Digit1, BracketLeft...), which the Mac maps to a virtual key code so Shift+Digit1
+  // types "!" through the Mac's own layout. `key` is the fallback for clients that report no
+  // usable code; the browser's forward "Delete" is renamed so the Mac does not read it as its
+  // own Delete (Backspace) key. Held modifier-bar buttons (`stickyMods`) come first.
+  function keyMessage(ev, down, stickyMods) {
+    const mods = Array.from(stickyMods || []);
+    const add = (m) => { if (!mods.includes(m)) mods.push(m); };
+    if (ev.metaKey) add("cmd");
+    if (ev.altKey) add("opt");
+    if (ev.ctrlKey) add("ctrl");
+    if (ev.shiftKey) add("shift");
+    const msg = { type: "key", key: ev.key === "Delete" ? "forwarddelete" : String(ev.key || ""), down, mods };
+    if (typeof ev.code === "string" && ev.code && ev.code !== "Unidentified") msg.code = ev.code;
+    return msg;
+  }
+
   return Object.freeze({
     PACKET_H264,
     PACKET_PCM16,
@@ -98,5 +115,6 @@
     clampPan,
     normCoords,
     pointerAcceleration,
+    keyMessage,
   });
 });
