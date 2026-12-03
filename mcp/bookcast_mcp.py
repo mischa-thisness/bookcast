@@ -720,8 +720,13 @@ def inspect_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any
 
 TAILSCALE_APP_BUNDLE = "/Applications/Tailscale.app"
 TAILSCALE_APP_EXECUTABLE = TAILSCALE_APP_BUNDLE + "/Contents/MacOS/Tailscale"
-# Code requirement for the Tailscale app: Apple-issued certificate for Tailscale Inc. (team W5364U7YZB).
-TAILSCALE_CODE_REQUIREMENT = 'anchor apple generic and certificate leaf[subject.OU] = "W5364U7YZB"'
+# Code requirement for the Tailscale app: the Developer ID build (Tailscale Inc., team W5364U7YZB, in the
+# leaf certificate) or the Mac App Store build (Apple's shared App Store leaf, so matched by bundle
+# identifier plus the App Store marker). Mirrors tailscaleCodeRequirement in BookCastConfig.swift.
+TAILSCALE_CODE_REQUIREMENT = (
+    'anchor apple generic and (certificate leaf[subject.OU] = "W5364U7YZB" or '
+    '(identifier "io.tailscale.ipn.macos" and certificate leaf[field.1.2.840.113635.100.6.1.9] exists))'
+)
 
 
 def tailscale_cli_candidates() -> List[str]:

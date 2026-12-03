@@ -401,10 +401,14 @@ final class BookCastConfigStore: @unchecked Sendable {
     }
 
     /// Tailscale's CLI is only run from the app bundle, and only when its code signature is valid
-    /// and issued to Tailscale Inc. (Apple team W5364U7YZB). Homebrew or `~/.local/bin` copies are
-    /// user-writable and are never executed.
+    /// and issued to Tailscale Inc.: the Developer ID build (Apple team W5364U7YZB in the leaf
+    /// certificate) or the Mac App Store build (Apple's shared App Store leaf, so matched by its
+    /// bundle identifier plus the App Store marker). Homebrew or `~/.local/bin` copies are
+    /// user-writable and are never executed. Keep in step with TAILSCALE_CODE_REQUIREMENT in bookcast_mcp.py.
     static let tailscaleAppExecutable = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-    static let tailscaleCodeRequirement = "anchor apple generic and certificate leaf[subject.OU] = \"W5364U7YZB\""
+    static let tailscaleCodeRequirement =
+        "anchor apple generic and (certificate leaf[subject.OU] = \"W5364U7YZB\" or " +
+        "(identifier \"io.tailscale.ipn.macos\" and certificate leaf[field.1.2.840.113635.100.6.1.9] exists))"
 
     /// Validates the code signature of the bundle or binary at `path` against a code requirement.
     static func satisfiesCodeRequirement(path: String, requirement: String) -> Bool {
