@@ -229,3 +229,26 @@ test("keyframeRequestDue allows one request per interval", () => {
   assert.equal(core.keyframeRequestDue(1000, 1050, 40), true, "custom interval");
   assert.equal(core.keyframeRequestDue(5000, 10), true, "a clock that went backwards never blocks");
 });
+
+test("h264CodecString reads profile, constraints and level from the SPS", () => {
+  // SPS (High, level 5.2), PPS, IDR slice, as the Mac sends a keyframe
+  const key = new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x34, 0xAC, 0, 0, 0, 1, 0x68, 0xEE, 0, 0, 0, 1, 0x65, 0x88]);
+  assert.equal(core.h264CodecString(key), "avc1.640034");
+  // 3-byte start code, Main profile level 4.1 with constraint flags
+  assert.equal(core.h264CodecString(new Uint8Array([0, 0, 1, 0x27, 0x4D, 0x40, 0x29])), "avc1.4D4029");
+  assert.equal(core.H264_FALLBACK_CODEC, "avc1.640032");
+});
+
+test("h264CodecString rejects a zero level and keeps a 0x03 that is data", () => {
+  // profile 0x42, constraints 0x00, level 0x00: not a real level
+  assert.equal(core.h264CodecString(new Uint8Array([0, 0, 0, 1, 0x67, 0x42, 0x00, 0x00, 0x03, 0x1F])), null);
+  // a 0x03 after a single zero byte is not an emulation-prevention byte
+  assert.equal(core.h264CodecString(new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x03, 0x28])), "avc1.640003");
+});
+
+test("h264CodecString returns null without an SPS before the picture data", () => {
+  assert.equal(core.h264CodecString(new Uint8Array([0, 0, 0, 1, 0x41, 0x9A, 0, 0, 0, 1, 0x67, 0x64, 0, 0x34])), null);
+  assert.equal(core.h264CodecString(new Uint8Array([0, 0, 0, 1, 0x67, 0x64])), null, "truncated SPS");
+  assert.equal(core.h264CodecString(new Uint8Array([])), null);
+  assert.equal(core.h264CodecString(null), null);
+});

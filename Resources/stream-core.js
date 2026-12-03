@@ -160,6 +160,37 @@
     return nowMs - lastSentMs >= gap || nowMs < lastSentMs;
   }
 
+  // Codec string used when a keyframe carries no readable SPS: High profile, level 5.0.
+  const H264_FALLBACK_CODEC = "avc1.640032";
+
+  // RFC 6381 codec string ("avc1.PPCCLL") read from the SPS of an Annex-B H.264 keyframe, so
+  // the decoder is configured with the profile and level the Mac's encoder chose (it picks
+  // the level automatically from size and frame rate). Returns null when no SPS comes before
+  // the first picture slice.
+  function h264CodecString(payload) {
+    if (!(payload instanceof Uint8Array)) return null;
+    const n = payload.length;
+    for (let i = 0; i + 3 < n; i++) {
+      // 00 00 01 start code (the 4-byte form 00 00 00 01 ends with the same three bytes)
+      if (payload[i] !== 0 || payload[i + 1] !== 0 || payload[i + 2] !== 1) continue;
+      const nalType = payload[i + 3] & 0x1f;
+      if (nalType >= 1 && nalType <= 5) return null; // reached picture data without an SPS
+      if (nalType !== 7) continue;
+      // profile_idc, constraint flags, level_idc, skipping emulation-prevention bytes (00 00 03)
+      const fields = [];
+      let zeros = 0;
+      for (let j = i + 4; j < n && fields.length < 3; j++) {
+        const b = payload[j];
+        if (zeros >= 2 && b === 3) { zeros = 0; continue; }
+        fields.push(b);
+        zeros = b === 0 ? zeros + 1 : 0;
+      }
+      if (fields.length < 3 || fields[0] === 0 || fields[2] === 0) return null;
+      return "avc1." + fields.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join("");
+    }
+    return null;
+  }
+
   return Object.freeze({
     PACKET_H264,
     PACKET_PCM16,
@@ -177,5 +208,7 @@
     wheelPixels,
     KEYFRAME_REQUEST_INTERVAL_MS,
     keyframeRequestDue,
+    H264_FALLBACK_CODEC,
+    h264CodecString,
   });
 });

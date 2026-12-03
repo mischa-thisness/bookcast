@@ -21,6 +21,9 @@
   let decoder = null;
   let configured = false;
   let activeDecoderCodec = "h264";
+  // Codec string the decoder was configured with. For H.264 it comes from the keyframe's SPS
+  // (profile and level), so a 3K / 120 fps stream is not announced as level 5.0.
+  let activeCodecString = "";
   let hevcSupported = false;
   let videoW = 1600, videoH = 900;
   let inputMode = "trackpad"; // "trackpad" | "touch"
@@ -172,7 +175,8 @@
     lastKeyframeRequestAt = -Infinity;
   }
 
-  function initDecoder(w, h, codecKind) {
+  // `h264Codec` is the codec string read from the keyframe's SPS (null if none was found).
+  function initDecoder(w, h, codecKind, h264Codec) {
     if (decoder) {
       try { decoder.close(); } catch {}
     }
@@ -184,7 +188,8 @@
     }
     const codecString = codecKind === "hevc"
       ? (typeof hevcSupported === "string" ? hevcSupported : "hvc1.1.6.L123.B0")
-      : "avc1.640032";
+      : (h264Codec || Core.H264_FALLBACK_CODEC);
+    activeCodecString = codecString;
 
     decoder = new VideoDecoder({
       output: (frame) => {
@@ -209,14 +214,22 @@
         }
       },
     });
+    const configure = (codec) => decoder.configure({
+      codec,
+      codedWidth: w,
+      codedHeight: h,
+      hardwareAcceleration: "prefer-hardware",
+      optimizeForLatency: true,
+    });
     try {
-      decoder.configure({
-        codec: codecString,
-        codedWidth: w,
-        codedHeight: h,
-        hardwareAcceleration: "prefer-hardware",
-        optimizeForLatency: true,
-      });
+      try {
+        configure(codecString);
+      } catch (e) {
+        // A codec string this browser does not parse: retry with the fixed High profile one.
+        if (codecKind !== "h264" || codecString === Core.H264_FALLBACK_CODEC) throw e;
+        console.warn(`Decoder rejected ${codecString}, using ${Core.H264_FALLBACK_CODEC}:`, e);
+        configure(Core.H264_FALLBACK_CODEC);
+      }
       configured = true;
     } catch (e) {
       console.error("Decoder configure failed:", e);
@@ -263,13 +276,17 @@
     if (pkt.kind === "video") {
       const { codec: codecKind, isKey, tsMs, width: w, height: h, payload } = pkt;
       noteFrameArrival(tsMs);
-      if (!decoder || !configured || w !== videoW || h !== videoH || codecKind !== activeDecoderCodec) {
+      // A keyframe whose SPS announces another profile or level (the Mac changed fps or size)
+      // rebuilds the decoder too.
+      const h264Codec = isKey && codecKind === "h264" ? Core.h264CodecString(payload) : null;
+      const codecChanged = h264Codec !== null && configured && h264Codec !== activeCodecString;
+      if (!decoder || !configured || codecChanged || w !== videoW || h !== videoH || codecKind !== activeDecoderCodec) {
         if (!isKey) {
           requestKeyframe();
           return;
         }
         videoW = w; videoH = h;
-        initDecoder(w, h, codecKind);
+        initDecoder(w, h, codecKind, h264Codec);
       }
       if (!configured) return;
       try {
