@@ -369,6 +369,8 @@
     };
     ws.onclose = (ev) => {
       dot.className = "dot err";
+      // The Mac released whatever this session held; forget it here too (nothing is sent).
+      releaseHeldInput();
       if (ev.code === 4401) {
         forgetToken();
         return;
@@ -757,13 +759,42 @@
     e.preventDefault();
     // The physical key code travels with the key name, so shifted symbols and non-US keys
     // reach the Mac (see Core.keyMessage).
-    sendJSON(Core.keyMessage(e, true, stickyMods));
+    const msg = Core.keyMessage(e, true, stickyMods);
+    keysHeld.set(msg.code || msg.key, msg);
+    sendJSON(msg);
   });
   window.addEventListener("keyup", (e) => {
     if (document.activeElement === document.getElementById("clipBox") || document.activeElement === document.getElementById("tokInput")) return;
     if (document.activeElement === hiddenInput) return;
     e.preventDefault();
-    sendJSON(Core.keyMessage(e, false));
+    const msg = Core.keyMessage(e, false);
+    keysHeld.delete(msg.code || msg.key);
+    sendJSON(msg);
+  });
+
+  // Keys and buttons pressed on the Mac and not yet released. When this page is hidden or
+  // loses focus, the matching release events would never arrive (the browser sends them to
+  // whatever has focus next), so they are sent here instead. The Mac also releases them
+  // itself if the connection drops.
+  const keysHeld = new Map();
+
+  function releaseHeldInput() {
+    for (const msg of keysHeld.values()) sendJSON({ ...msg, down: false, mods: [] });
+    keysHeld.clear();
+    releaseMouseButtons();
+    if (dragging) {
+      dragging = false;
+      sendJSON({ type: "mouse_up", button: "left" });
+    }
+    pressPending = 0;
+    cancelLongPress();
+    touches.clear();
+    maxTouches = 0;
+  }
+  window.addEventListener("blur", releaseHeldInput);
+  window.addEventListener("pagehide", releaseHeldInput);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") releaseHeldInput();
   });
 
   // Mobile soft keyboard bridge. Outside an IME composition each input event's text is sent

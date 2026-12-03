@@ -131,6 +131,11 @@ final class ClientSession: @unchecked Sendable {
     /// Key names this viewer was already told are unsupported (server queue only), so a held
     /// or repeated unmapped key shows one toast instead of one per event.
     var unmappedKeyNotices = Set<String>()
+    /// Mouse buttons and key codes this viewer pressed and has not released yet (server queue
+    /// only). Released on its behalf when it disconnects, so a dropped connection mid-drag or
+    /// with a modifier held never leaves the Mac with a stuck button or key.
+    var pressedMouseButtons = Set<String>()
+    var pressedKeyCodes = Set<CGKeyCode>()
     /// Set once a final (non-upgrade) HTTP response is queued, or a WebSocket close is under way:
     /// every later byte from the peer is discarded unread, so input that arrives before the
     /// asynchronous cancel lands is never parsed as a new request.
@@ -909,6 +914,7 @@ final class BookCastServer: @unchecked Sendable {
 
         if wsExisted {
             fputs("[BookCast] WS client disconnected (active=\(remainingWS))\n", stderr)
+            releaseHeldInput(of: session)
             let seconds = Int(Date().timeIntervalSince(session.connectedAt))
             BookCastAudit.session.notice("viewer disconnected session=\(BookCastAudit.sessionTag(session.id), privacy: .public) duration_s=\(seconds, privacy: .public) input_events=\(session.inputEventCount, privacy: .public) active=\(remainingWS, privacy: .public)")
             if remainingWS == 0 {
@@ -929,6 +935,25 @@ final class BookCastServer: @unchecked Sendable {
         }
         if wsExisted || sseExisted {
             onClientsChanged?()
+        }
+    }
+
+    /// Posts the releases for mouse buttons and keys a departing viewer left pressed.
+    private func releaseHeldInput(of session: ClientSession) {
+        let buttons = session.pressedMouseButtons
+        let keys = session.pressedKeyCodes
+        session.pressedMouseButtons.removeAll()
+        session.pressedKeyCodes.removeAll()
+        guard !buttons.isEmpty || !keys.isEmpty else { return }
+        fputs("[BookCast] Releasing \(buttons.count) mouse button(s) and \(keys.count) key(s) left pressed by a disconnected viewer\n", stderr)
+        if !buttons.isEmpty {
+            let bounds = capture.getActiveBounds()
+            for button in buttons.sorted() {
+                input.mouseButton(button: button, down: false, nx: nil, ny: nil, bounds: bounds)
+            }
+        }
+        if !keys.isEmpty {
+            input.releaseKeys(keys.sorted())
         }
     }
 
@@ -1760,10 +1785,12 @@ final class BookCastServer: @unchecked Sendable {
         case "mouse_down":
             let btn = (msg["button"] as? String) ?? "left"
             let clicks = (msg["clicks"] as? Int) ?? 1
+            session.pressedMouseButtons.insert(InputAndSystem.normalizedMouseButton(btn))
             input.mouseButton(button: btn, down: true, clickCount: clicks, nx: msg["nx"] as? Double, ny: msg["ny"] as? Double, bounds: bounds)
         case "mouse_up":
             let btn = (msg["button"] as? String) ?? "left"
             let clicks = (msg["clicks"] as? Int) ?? 1
+            session.pressedMouseButtons.remove(InputAndSystem.normalizedMouseButton(btn))
             input.mouseButton(button: btn, down: false, clickCount: clicks, nx: msg["nx"] as? Double, ny: msg["ny"] as? Double, bounds: bounds)
         case "mouse_click":
             let btn = (msg["button"] as? String) ?? "left"
@@ -1782,6 +1809,11 @@ final class BookCastServer: @unchecked Sendable {
             let down = (msg["down"] as? Bool) ?? true
             let mods = (msg["mods"] as? [String]) ?? []
             if let vk = InputAndSystem.resolveKeyCode(key: key, code: code) {
+                if down {
+                    if session.pressedKeyCodes.count < 64 { session.pressedKeyCodes.insert(vk) }
+                } else {
+                    session.pressedKeyCodes.remove(vk)
+                }
                 input.postKey(vk, down: down, modifiers: mods)
             } else if let text = InputAndSystem.unicodeFallbackText(key: key, modifiers: mods) {
                 // A character with no key code (for example a symbol from a client that sent

@@ -16,3 +16,23 @@ final class PointerMappingTests: XCTestCase {
         XCTAssertTrue(InputAndSystem.motionEvent(draggingButton: "bogus") == (.mouseMoved, .left))
     }
 }
+
+/// Buttons and keys a viewer leaves pressed are released when it disconnects; these pin the
+/// names and codes that bookkeeping relies on.
+final class HeldInputReleaseTests: XCTestCase {
+    func testButtonNamesAreNormalisedLikeMouseButtonDoes() {
+        XCTAssertEqual(InputAndSystem.normalizedMouseButton("right"), "right")
+        XCTAssertEqual(InputAndSystem.normalizedMouseButton("middle"), "middle")
+        XCTAssertEqual(InputAndSystem.normalizedMouseButton("left"), "left")
+        XCTAssertEqual(InputAndSystem.normalizedMouseButton("other"), "left")
+    }
+
+    func testEveryModifierKeyIsRecognisedForTheFlagsReset() {
+        for code in ["ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight"] {
+            let vk = InputAndSystem.resolveKeyCode(key: "", code: code)
+            XCTAssertNotNil(vk, code)
+            XCTAssertTrue(InputAndSystem.modifierKeyCodes.contains(vk ?? 0), code)
+        }
+        XCTAssertFalse(InputAndSystem.modifierKeyCodes.contains(0)) // KeyA
+    }
+}

@@ -222,6 +222,14 @@ final class InputAndSystem: @unchecked Sendable {
         }
     }
 
+    /// The button name `mouseButton` acts on: "right" and "middle" as given, anything else "left".
+    static func normalizedMouseButton(_ button: String) -> String {
+        switch button {
+        case "right", "middle": return button
+        default: return "left"
+        }
+    }
+
     func mouseButton(button: String, down: Bool, clickCount: Int = 1, nx: Double?, ny: Double?, bounds: CGRect) {
         let pt: CGPoint
         if let nx, let ny {
@@ -272,6 +280,26 @@ final class InputAndSystem: @unchecked Sendable {
             return true
         }
         return false
+    }
+
+    /// Virtual key codes of the modifier keys (Command, Shift, Caps Lock, Option, Control, Fn).
+    static let modifierKeyCodes: Set<CGKeyCode> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
+
+    /// Posts key-up events with no modifier flags for `codes`. When a modifier key was among
+    /// them a flags-changed event with empty flags follows, so the system's modifier state no
+    /// longer reports it held.
+    func releaseKeys(_ codes: [CGKeyCode]) {
+        for vk in codes {
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: false) {
+                ev.flags = []
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        if codes.contains(where: { Self.modifierKeyCodes.contains($0) }), let ev = CGEvent(source: nil) {
+            ev.type = .flagsChanged
+            ev.flags = []
+            ev.post(tap: .cghidEventTap)
+        }
     }
 
     @discardableResult
