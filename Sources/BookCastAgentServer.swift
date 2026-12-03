@@ -1133,6 +1133,9 @@ final class BookCastAgentServer: @unchecked Sendable {
         ]
     }
 
+    /// Deadline for `tailscale serve status`; the probe runs on the request queue, so it must not hang.
+    static let tailscaleProbeTimeout: TimeInterval = 5
+
     /// Probes `tailscale serve status` using only the signed Tailscale app bundle. CLI copies in
     /// user-writable locations (Homebrew prefixes, ~/.local/bin) are never run: a child process
     /// inherits BookCast's Screen Recording / Accessibility attribution.
@@ -1151,24 +1154,25 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "error": "Tailscale.app code signature is invalid or not issued to Tailscale Inc.; not executed.",
             ]
         }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: bin)
-        p.arguments = ["serve", "status"]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
         do {
-            try p.run()
-            p.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let out = String(data: data, encoding: .utf8) ?? ""
+            let result = try HelperProcess.run(bin, arguments: ["serve", "status"], timeout: Self.tailscaleProbeTimeout)
+            if result.timedOut {
+                return [
+                    "installed": true,
+                    "path": bin,
+                    "serve_configured": false,
+                    "signature_valid": true,
+                    "error": "tailscale serve status did not finish within \(Int(Self.tailscaleProbeTimeout)) s and was stopped.",
+                ]
+            }
+            let out = String(decoding: result.output, as: UTF8.self)
             let configured = out.contains("\(port)") || out.lowercased().contains("bookcast")
             return [
                 "installed": true,
                 "path": bin,
                 "serve_configured": configured,
                 "signature_valid": true,
-                "exit_code": Int(p.terminationStatus),
+                "exit_code": Int(result.status),
             ]
         } catch {
             return ["installed": true, "path": bin, "serve_configured": false, "signature_valid": true, "error": error.localizedDescription]

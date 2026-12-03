@@ -3,6 +3,93 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
+/// Runs short-lived helper programs (displayplacer, the Tailscale CLI) with a deadline. The output
+/// pipe is drained on a background thread while the child runs, so a helper that prints more than
+/// the pipe buffer cannot block forever, and a helper that does not exit in time is stopped
+/// (SIGTERM, then SIGKILL) instead of holding the calling queue.
+enum HelperProcess {
+    struct Result {
+        let status: Int32
+        let output: Data
+        let timedOut: Bool
+    }
+
+    /// Output kept per run; anything beyond this is read and discarded.
+    static let maxOutputBytes = 1 << 20
+
+    private final class OutputCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+
+        func append(_ bytes: UnsafeRawBufferPointer) {
+            lock.lock()
+            let room = HelperProcess.maxOutputBytes - data.count
+            if room > 0 {
+                data.append(contentsOf: bytes.prefix(room))
+            }
+            lock.unlock()
+        }
+
+        func snapshot() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return data
+        }
+    }
+
+    static func run(_ executable: String, arguments: [String], timeout: TimeInterval, includeStandardError: Bool = true) throws -> Result {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = arguments
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = includeStandardError ? pipe : FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
+        try p.run()
+
+        let reader = pipe.fileHandleForReading
+        let collector = OutputCollector()
+        let drained = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            // read(2) instead of FileHandle reads: it reports errors as return values rather than
+            // raising Objective-C exceptions, and returns 0 at end of file.
+            let fd = reader.fileDescriptor
+            var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+            while true {
+                let n = buffer.withUnsafeMutableBytes { raw -> Int in
+                    read(fd, raw.baseAddress, raw.count)
+                }
+                if n > 0 {
+                    buffer.withUnsafeBytes { raw in
+                        collector.append(UnsafeRawBufferPointer(rebasing: raw[0..<n]))
+                    }
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+            drained.signal()
+        }
+
+        var timedOut = false
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            p.terminate()
+            if exited.wait(timeout: .now() + 1.0) == .timedOut {
+                kill(p.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 1.0)
+            }
+        }
+        // A grandchild that inherited the pipe could keep it open; do not wait for it indefinitely.
+        _ = drained.wait(timeout: .now() + 1.0)
+        let status: Int32 = p.isRunning ? -1 : p.terminationStatus
+        return Result(status: status, output: collector.snapshot(), timedOut: timedOut)
+    }
+}
+
 final class InputAndSystem: @unchecked Sendable {
     private let stateLock = NSLock()
     private var cursorPos: CGPoint = NSEvent.mouseLocation
@@ -201,7 +288,9 @@ final class InputAndSystem: @unchecked Sendable {
             if keepAwakeProc == nil || !(keepAwakeProc?.isRunning ?? false) {
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-                p.arguments = ["-d", "-i"]
+                // -w ties the assertion to BookCast's lifetime: caffeinate exits when BookCast does,
+                // including after a crash or a pkill, so the Mac is never left awake indefinitely.
+                p.arguments = ["-d", "-i", "-w", String(ProcessInfo.processInfo.processIdentifier)]
                 try? p.run()
                 keepAwakeProc = p
             }
@@ -334,19 +423,13 @@ final class InputAndSystem: @unchecked Sendable {
             ]
         }
 
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: bin)
-        p.arguments = ["list"]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = Pipe()
         var ids: [String] = []
         var currentCommand = ""
+        var listTimedOut = false
         do {
-            try p.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            if let out = String(data: data, encoding: .utf8) {
+            let result = try HelperProcess.run(bin, arguments: ["list"], timeout: Self.displayplacerListTimeout, includeStandardError: false)
+            listTimedOut = result.timedOut
+            if let out = String(data: result.output, encoding: .utf8) {
                 for rawLine in out.split(separator: "\n") {
                     let line = String(rawLine)
                     if let r = line.range(of: "Persistent screen id: ") {
@@ -361,7 +444,7 @@ final class InputAndSystem: @unchecked Sendable {
             }
         } catch {}
 
-        return [
+        var info: [String: Any] = [
             "installed": true,
             "path": bin,
             "custom_path_ignored": resolution.ignoredCustomPath,
@@ -369,7 +452,16 @@ final class InputAndSystem: @unchecked Sendable {
             "current_command": currentCommand,
             "configured_presets": Array(BookCastConfigStore.shared.displayPresets().keys).sorted(),
         ]
+        if listTimedOut {
+            info["error"] = "displayplacer list did not finish within \(Int(Self.displayplacerListTimeout)) s and was stopped."
+        }
+        return info
     }
+
+    /// Deadlines for displayplacer runs. Applying a layout can take a few seconds while macOS
+    /// reconfigures displays; listing should be near-instant.
+    static let displayplacerListTimeout: TimeInterval = 5
+    static let displayplacerApplyTimeout: TimeInterval = 20
 
     private func extractPersistentID(from arg: String) -> String? {
         let trimmed = arg.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -452,18 +544,13 @@ final class InputAndSystem: @unchecked Sendable {
             return (false, "Display preset '\(presetKey)' was not applied: \(problem)")
         }
 
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: bin)
-        p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
         do {
-            try p.run()
-            p.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let msg = String(data: data, encoding: .utf8) ?? ""
-            if p.terminationStatus == 0 {
+            let result = try HelperProcess.run(bin, arguments: args, timeout: Self.displayplacerApplyTimeout)
+            let msg = String(decoding: result.output, as: UTF8.self)
+            if result.timedOut {
+                return (false, "displayplacer did not finish within \(Int(Self.displayplacerApplyTimeout)) s and was stopped; the display layout may be partly applied.")
+            }
+            if result.status == 0 {
                 stateLock.lock()
                 _activePreset = presetKey
                 stateLock.unlock()
@@ -471,7 +558,7 @@ final class InputAndSystem: @unchecked Sendable {
                 return (true, "Applied preset '\(presetKey)' (\(args.count) display\(args.count == 1 ? "" : "s"))")
             }
             // Helper output reaches the agent; keep it short
-            return (false, "displayplacer exit \(p.terminationStatus): \(String(msg.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000)))")
+            return (false, "displayplacer exit \(result.status): \(String(msg.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000)))")
         } catch {
             return (false, error.localizedDescription)
         }
