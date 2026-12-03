@@ -1751,6 +1751,25 @@ def audit_summary(name: str, args: Dict[str, Any], ok: bool, payload: Dict[str, 
     return f"tool={_audit_token(name)} action={action or '-'} ok={'true' if ok else 'false'} error={error or '-'}"
 
 
+def utf8_helper_env() -> Dict[str, str]:
+    """Environment for pbcopy/pbpaste: they pick their text encoding from LC_CTYPE, which MCP clients
+    launched from the Dock usually leave unset, so non-ASCII clipboard text would be mangled."""
+    return {**os.environ, "LC_CTYPE": "UTF-8"}
+
+
+def use_utf8_stdio() -> None:
+    """JSON-RPC over stdio is UTF-8. Python otherwise uses the locale encoding for piped stdio (the
+    ANSI code page on Windows before 3.15), which mis-decodes non-ASCII requests and can raise
+    UnicodeEncodeError on output."""
+    for stream, kwargs in ((sys.stdin, {"encoding": "utf-8"}), (sys.stdout, {"encoding": "utf-8", "newline": "\n"})):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(**kwargs)
+            except (ValueError, OSError):
+                pass
+
+
 def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     """Single entry point for MCP tools/call and the REST tool routes: marks untrusted fields and
     writes an audit line to stderr. Mirrors BookCastAgentServer.executeTool in Swift.
@@ -1993,12 +2012,12 @@ def _dispatch_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Di
     if name == "bookcast_clipboard" and platform.system() == "Darwin":
         action = str(args.get("action", "get")).strip().lower()
         if action == "get":
-            proc = subprocess.run(["/usr/bin/pbpaste"], capture_output=True, text=True, timeout=3)
+            proc = subprocess.run(["/usr/bin/pbpaste"], capture_output=True, encoding="utf-8", errors="replace", env=utf8_helper_env(), timeout=3)
             full = proc.stdout or ""
             text = full[:MAX_CLIPBOARD_READ_CHARS]
             return True, {"ok": True, "action": "get", "text": text, "length": len(full), "truncated": len(text) < len(full)}
         txt = str(args.get("text"))
-        subprocess.run(["/usr/bin/pbcopy"], input=txt, text=True, timeout=3, check=False)
+        subprocess.run(["/usr/bin/pbcopy"], input=txt, encoding="utf-8", env=utf8_helper_env(), timeout=3, check=False)
         return True, {"ok": True, "action": "set", "length": len(txt)}
 
     if name == "bookcast_awake" and platform.system() == "Darwin":
@@ -2798,6 +2817,7 @@ def serve_stdio(local_fallback: bool = False) -> int:
         sys.stderr.write(f"[bookcast-mcp] {problem}\n")
         sys.stderr.flush()
         return 2
+    use_utf8_stdio()
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
@@ -3739,6 +3759,27 @@ def run_self_test() -> int:
                             os.environ.pop(k, None)
                         else:
                             os.environ[k] = v
+
+                # stdio is UTF-8 whatever the locale encoding (cp1252 stands in for Windows' ANSI code page)
+                snowman_host = "caf\u00e9-\u2603"
+                child_env = {k: v for k, v in os.environ.items() if not k.startswith("BOOKCAST_")}
+                child_env.update({"BOOKCAST_CONFIG": str(tmp_cfg), "BOOKCAST_OFFLINE": "1", "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"})
+                utf8_line = json.dumps({"jsonrpc": "2.0", "id": 96, "method": "tools/call", "params": {"name": "bookcast_config", "arguments": {"action": "set", "host_name": snowman_host}}}, ensure_ascii=False)
+                saved_host = load_config().get("host_name")
+                child = subprocess.run(
+                    [sys.executable, str(Path(__file__).resolve())], input=(utf8_line + "\n").encode("utf-8"),
+                    capture_output=True, env=child_env, timeout=30,
+                )
+                child_out = child.stdout.decode("utf-8", errors="strict").strip()
+                _assert(
+                    child.returncode == 0 and json.loads(child_out).get("id") == 96 and load_config().get("host_name") == snowman_host,
+                    "stdio decodes UTF-8 requests and writes UTF-8 replies under a non-UTF-8 locale encoding",
+                    child.stderr.decode("utf-8", errors="replace")[-300:],
+                )
+                restore_cfg = load_config()
+                restore_cfg["host_name"] = saved_host
+                save_config(restore_cfg)
+                _assert(utf8_helper_env().get("LC_CTYPE") == "UTF-8", "pbcopy/pbpaste run with a UTF-8 LC_CTYPE")
 
                 # Malformed input and config never take the server down
                 for bad_req, label in (
