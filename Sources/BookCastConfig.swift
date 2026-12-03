@@ -443,17 +443,32 @@ final class BookCastConfigStore: @unchecked Sendable {
         return ResolvedToken(value: generated, source: "~/.config/bookcast/token (auto-generated)")
     }
 
+    /// Bound applied to doubles before they become `Int`. `Int(Double)` traps when the value is
+    /// not representable (JSON allows exponents such as 1e300), so values are clamped to a range
+    /// far outside every caller's own limits; each caller still clamps to its real range.
+    static let intConversionLimit: Double = 1_000_000_000
+
+    /// Rounds a double to `Int` without trapping: nil for NaN/infinity, clamped otherwise.
+    static func safeInt(_ d: Double) -> Int? {
+        guard d.isFinite else { return nil }
+        return Int(max(-intConversionLimit, min(intConversionLimit, d.rounded())))
+    }
+
     static func intVal(_ any: Any?) -> Int? {
         if let i = any as? Int { return i }
-        if let d = any as? Double { return Int(d.rounded()) }
-        if let s = any as? String, let i = Int(s.trimmingCharacters(in: .whitespaces)) { return i }
+        if let d = any as? Double { return safeInt(d) }
+        if let s = any as? String {
+            let t = s.trimmingCharacters(in: .whitespaces)
+            if let i = Int(t) { return i }
+            if let d = Double(t) { return safeInt(d) }
+        }
         return nil
     }
 
     static func doubleVal(_ any: Any?) -> Double? {
-        if let d = any as? Double { return d }
+        if let d = any as? Double { return d.isFinite ? d : nil }
         if let i = any as? Int { return Double(i) }
-        if let s = any as? String, let d = Double(s.trimmingCharacters(in: .whitespaces)) { return d }
+        if let s = any as? String, let d = Double(s.trimmingCharacters(in: .whitespaces)), d.isFinite { return d }
         return nil
     }
 }

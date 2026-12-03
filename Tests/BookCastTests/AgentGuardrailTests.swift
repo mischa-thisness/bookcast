@@ -262,6 +262,35 @@ final class AgentGuardrailTests: XCTestCase {
         XCTAssertEqual(try posixPermissions(of: configURL), 0o600)
     }
 
+    func testOutOfRangeNumbersAreClampedInsteadOfCrashing() throws {
+        // JSON allows exponents no Int can hold; these used to trap in Int(Double)
+        let body = Data(#"{"action":"set","default_fps":1e300,"default_width":-1e300,"default_height":1e19,"default_bitrate_mbps":1e308}"#.utf8)
+        let response = try call("POST", "api/v1/config", rawBody: body)
+        XCTAssertEqual(response.status, 200)
+        let onDisk = try readJSON(at: configURL)
+        XCTAssertEqual(onDisk["default_fps"] as? Int, 120)
+        XCTAssertEqual(onDisk["default_width"] as? Int, 0)
+        XCTAssertEqual(onDisk["default_height"] as? Int, 2160)
+        XCTAssertEqual(onDisk["default_bitrate_mbps"] as? Double, 50.0)
+    }
+
+    func testNumericArgumentHelpersNeverTrap() {
+        for value: Any in [1e300, -1e300, Double.greatestFiniteMagnitude, 9.3e18, "1e300", "-1e19"] {
+            let parsed = BookCastAgentServer.intArg(["n": value], "n")
+            XCTAssertNotNil(parsed, "\(value)")
+            XCTAssertLessThanOrEqual(abs(parsed ?? 0), Int(BookCastConfigStore.intConversionLimit))
+        }
+        XCTAssertEqual(BookCastAgentServer.intArg(["n": 1e300], "n"), Int(BookCastConfigStore.intConversionLimit))
+        XCTAssertEqual(BookCastAgentServer.intArg(["n": -1e300], "n"), -Int(BookCastConfigStore.intConversionLimit))
+        XCTAssertNil(BookCastAgentServer.intArg(["n": Double.nan], "n"))
+        XCTAssertNil(BookCastAgentServer.intArg(["n": Double.infinity], "n"))
+        XCTAssertNil(BookCastAgentServer.intArg(["n": "inf"], "n"))
+        XCTAssertNil(BookCastAgentServer.doubleArg(["n": "nan"], "n"))
+        XCTAssertNil(BookCastAgentServer.doubleArg(["n": "-infinity"], "n"))
+        XCTAssertEqual(BookCastAgentServer.intArg(["n": 41.6], "n"), 42)
+        XCTAssertEqual(BookCastAgentServer.doubleArg(["n": 2], "n"), 2.0)
+    }
+
     func testConfigReadRedactsTheAgentToken() throws {
         try writeJSON(["agent_remote_token": "separate-agent-token", "host_name": "Studio Mac"], to: configURL)
         let response = try call("GET", "api/v1/config", headers: ["authorization": "Bearer separate-agent-token"])

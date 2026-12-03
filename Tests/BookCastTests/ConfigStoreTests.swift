@@ -316,6 +316,21 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertFalse(makeStore().resolveDisplayplacer().ignoredCustomPath)
     }
 
+    func testOutOfRangeConfigNumbersDoNotCrashLaunch() throws {
+        // A hand-edited config.json with huge numbers used to trap in Int(Double) on every launch
+        let raw = #"{"default_fps":1e300,"default_width":-1e300,"default_height":1e19,"default_bitrate_mbps":1e308}"#
+        try Data(raw.utf8).write(to: configURL)
+        let stream = makeStore().defaultStreamConfig()
+        XCTAssertEqual(stream.fps, 120)
+        XCTAssertEqual(stream.width, 0)
+        XCTAssertEqual(stream.height, 2160)
+        XCTAssertEqual(stream.bitrateMbps, 50.0)
+        XCTAssertNil(BookCastConfigStore.intVal(Double.nan))
+        XCTAssertNil(BookCastConfigStore.intVal("inf"))
+        XCTAssertEqual(BookCastConfigStore.intVal("1e300"), Int(BookCastConfigStore.intConversionLimit))
+        XCTAssertNil(BookCastConfigStore.doubleVal(Double.infinity))
+    }
+
     func testNumericCoercionHelpers() {
         XCTAssertEqual(BookCastConfigStore.intVal(42), 42)
         XCTAssertEqual(BookCastConfigStore.intVal(41.6), 42)

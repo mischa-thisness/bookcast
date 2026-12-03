@@ -1501,18 +1501,14 @@ final class BookCastAgentServer: @unchecked Sendable {
         String(data: encodeJSON(obj, pretty: pretty), encoding: .utf8) ?? "{}"
     }
 
-    private static func intArg(_ args: [String: Any], _ key: String) -> Int? {
-        if let i = args[key] as? Int { return i }
-        if let d = args[key] as? Double { return Int(d.rounded()) }
-        if let s = args[key] as? String, let i = Int(s.trimmingCharacters(in: .whitespaces)) { return i }
-        return nil
+    /// Integer argument; out-of-range JSON numbers (e.g. 1e300) are clamped, never trapped on.
+    static func intArg(_ args: [String: Any], _ key: String) -> Int? {
+        BookCastConfigStore.intVal(args[key])
     }
 
-    private static func doubleArg(_ args: [String: Any], _ key: String) -> Double? {
-        if let d = args[key] as? Double { return d }
-        if let i = args[key] as? Int { return Double(i) }
-        if let s = args[key] as? String, let d = Double(s.trimmingCharacters(in: .whitespaces)) { return d }
-        return nil
+    /// Floating-point argument; NaN and infinity (reachable via strings such as "inf") are dropped.
+    static func doubleArg(_ args: [String: Any], _ key: String) -> Double? {
+        BookCastConfigStore.doubleVal(args[key])
     }
 
     private static func boolArg(_ args: [String: Any], _ key: String) -> Bool? {

@@ -28,6 +28,7 @@ import argparse
 import hmac
 import http.server
 import json
+import math
 import os
 import platform
 import re
@@ -327,18 +328,23 @@ def _int_arg(args: Dict[str, Any], key: str) -> Optional[int]:
     if key not in args or args[key] is None:
         return None
     try:
-        return int(round(float(args[key])))
+        value = float(args[key])
     except Exception:
         return None
+    if not math.isfinite(value):
+        return None
+    # Clamp like the Swift intVal so a huge JSON number cannot produce an unbounded integer
+    return int(round(max(-1_000_000_000.0, min(1_000_000_000.0, value))))
 
 
 def _float_arg(args: Dict[str, Any], key: str) -> Optional[float]:
     if key not in args or args[key] is None:
         return None
     try:
-        return float(args[key])
+        value = float(args[key])
     except Exception:
         return None
+    return value if math.isfinite(value) else None
 
 
 # ---------------------------------------------------------------------------
@@ -1864,6 +1870,20 @@ def run_self_test() -> int:
                     os.environ.pop("DISPLAYPLACER_BIN", None)
                 else:
                     os.environ["DISPLAYPLACER_BIN"] = orig_dp_env
+
+            # Out-of-range numbers are clamped or dropped, never turned into unbounded values
+            _assert(
+                _int_arg({"n": 1e300}, "n") == 1_000_000_000 and _int_arg({"n": "-1e300"}, "n") == -1_000_000_000
+                and _int_arg({"n": float("inf")}, "n") is None and _int_arg({"n": "nan"}, "n") is None
+                and _float_arg({"n": "Infinity"}, "n") is None and _int_arg({"n": 41.6}, "n") == 42,
+                "numeric argument helpers clamp huge values and reject NaN/Infinity",
+            )
+            huge_set = _call("bookcast_config", {"action": "set", "default_fps": 1e300, "default_width": -1e300, "default_bitrate_mbps": 1e308})
+            huge_cfg = load_config()
+            _assert(
+                not huge_set["isError"] and huge_cfg["default_fps"] == 120 and huge_cfg["default_width"] == 0 and huge_cfg["default_bitrate_mbps"] == 50.0,
+                "bookcast_config set clamps out-of-range numbers",
+            )
 
             # Helpers in user-writable locations are not run unless the owner opts in on the Mac
             optin_set = _call("bookcast_config", {"action": "set", "displayplacer_allow_user_writable": True})
