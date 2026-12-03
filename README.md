@@ -35,7 +35,7 @@ Licensed under the [MIT License](LICENSE).
 
 - **AI-Native / Full Embedded MCP Controllability (Zero Dependencies):**
   - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18790/mcp`):** Built directly into `BookCastServer` in Swift — connect Antigravity, Cursor, Claude Code, Codex, VS Code, Windsurf, or OpenAI Agents with zero Python or Node install.
-  - **Universal Zero-Dependency Python MCP (`mcp/bookcast_mcp.py`):** Pure Python 3.9+ stdlib stdio & `--http` server (macOS / Windows / Linux) that proxies live `:18790/mcp` and falls back to `~/.config/bookcast/config.json` & diagnostics when the app is offline.
+  - **Universal Zero-Dependency Python MCP (`mcp/bookcast_mcp.py`):** Pure Python 3.9+ stdlib stdio & `--http` server (macOS / Windows / Linux) that proxies live `:18790/mcp`, with an opt-in (`--local-fallback`) local `~/.config/bookcast/config.json` & diagnostics engine for when the app is offline.
   - **10 Read & Write Tools + 4 Live Resources + 3 Prompts:** Full programmatic control over capture start/stop/codec/fps/bitrate/Sharp-Text, `CGVirtualDisplay` (`phone` 20:9 / `16:9`), `displayplacer` presets, `NSWindow` Privacy Curtain, `caffeinate` wake/keep-awake, `NSPasteboard` clipboard, opt-in `CGEvent` input, config, and TCC/VideoToolbox diagnostics.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus [llms.txt](llms.txt) and portable [skills/bookcast/SKILL.md](skills/bookcast/SKILL.md).
   - **Strict Safety Guardrails:** Loopback-only (`127.0.0.1`) by default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, constant-time Bearer token auth on every agent request (local and remote), `agent_mcp_enabled` kill switch (`503`), secret redaction, and **opt-in** `agent_allow_input` (default `false`) for synthetic input injection. The kill switch, the input opt-in, and the agent token can only be changed on the Mac itself, never through the API.
@@ -82,7 +82,7 @@ For **VS Code** (`.vscode/mcp.json`), use `"servers": { "bookcast": { "type": "h
 
 Every MCP, REST, and SSE request must carry `Authorization: Bearer <token>`, including requests from the Mac itself. The token is the one in `~/.config/bookcast/token` (created on first launch, mode `0600`), or `agent_remote_token` / `BOOKCAST_AGENT_TOKEN` if you configured a separate agent credential.
 
-**Option B — Universal Stdio MCP (Claude Desktop / Offline Fallback / Cross-Platform):**
+**Option B — Universal Stdio MCP (Claude Desktop / Opt-In Offline Fallback / Cross-Platform):**
 ```json
 {
   "mcpServers": {
@@ -94,7 +94,7 @@ Every MCP, REST, and SSE request must carry `Authorization: Bearer <token>`, inc
 }
 ```
 
-The stdio server needs no extra setup on the Mac: it reads the same token file and sends it for you.
+The stdio server needs no extra setup on the Mac: it reads the same token file and sends it for you. If BookCast.app is not running, tool calls return a `bookcast_unreachable` error; add `"--local-fallback"` to `args` to use the limited local engine instead (results are labelled, and never with `BOOKCAST_URL`). See [mcp/README.md](mcp/README.md) for remote use.
 
 **Config Generators** (print a placeholder for the token; add `--show-token` to embed the real value):
 ```bash

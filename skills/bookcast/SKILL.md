@@ -11,7 +11,7 @@ Use this skill whenever the user wants to inspect, prepare, optimize, or control
 
 1. **Embedded Streamable HTTP MCP (Fastest · Zero Dependencies):**
    - Connect directly to `http://127.0.0.1:18790/mcp` whenever `BookCast.app` is running on macOS. Every request must send `Authorization: Bearer <token>` (the contents of `~/.config/bookcast/token`, or the configured `agent_remote_token`); the server answers `401` without it, even on loopback.
-   - Or connect via universal stdio MCP: `python3 mcp/bookcast_mcp.py` (automatically proxies live `:18790/mcp` with the local token attached and falls back cleanly to local `~/.config/bookcast/config.json` & diagnostics when offline).
+   - Or connect via universal stdio MCP: `python3 mcp/bookcast_mcp.py` (proxies live `:18790/mcp` with the local token attached; if the app is unreachable, tool calls return `bookcast_unreachable` unless the user started it with `--local-fallback`, whose results carry `_meta["dev.bookcast/served_by"] = "local_fallback"`; never with `BOOKCAST_URL`).
    - Call `bookcast_status` (or read `bookcast://status`) first whenever state is unknown.
 2. **Local REST API v1 & Real-Time SSE (Non-MCP Agents):**
    - Send the same `Authorization: Bearer <token>` header on every REST and SSE request.

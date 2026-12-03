@@ -3,7 +3,7 @@
 `bookcast` ships as a **first-class, AI-agent-native macOS remote desktop server** with zero cloud dependencies. Whenever `BookCast.app` is running on macOS (or when running `mcp/bookcast_mcp.py --http`), it exposes:
 
 - **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18790/mcp` (zero runtime dependencies, built directly into Swift `BookCastServer`)
-- **Universal Stdio & Standalone HTTP MCP:** `python3 mcp/bookcast_mcp.py` (macOS / Windows / Linux, zero pip packages; proxies live `:18790/mcp` with config/diagnostics fallback when offline)
+- **Universal Stdio & Standalone HTTP MCP:** `python3 mcp/bookcast_mcp.py` (macOS / Windows / Linux, zero pip packages; proxies live `:18790/mcp`, with an opt-in local config/diagnostics fallback when the app is not running)
 - **Local REST API v1 + OpenAPI 3.1:** `GET http://127.0.0.1:18790/openapi.json` & `/api/v1/*`
 - **Live Server-Sent Events (SSE):** `GET http://127.0.0.1:18790/api/v1/events`
 - **Agent Discovery Manifest:** `GET http://127.0.0.1:18790/.well-known/agent.json`
@@ -43,7 +43,7 @@ Works directly with **Antigravity, Cursor, Claude Code, Codex, Windsurf, and Ope
 }
 ```
 
-### Option B — Universal Stdio MCP (Claude Desktop / Headless / Offline Fallback)
+### Option B — Universal Stdio MCP (Claude Desktop / Headless / Opt-In Offline Fallback)
 
 Cross-platform Python 3.9+ stdlib (zero pip installs):
 ```json
@@ -58,6 +58,8 @@ Cross-platform Python 3.9+ stdlib (zero pip installs):
 ```
 
 When it talks to the local app, the stdio server reads `~/.config/bookcast/token` (or `agent_remote_token`) itself and attaches the Bearer header, so this snippet needs no token. The on-disk token is never sent to a host named by `BOOKCAST_URL`; set `BOOKCAST_AGENT_TOKEN` for that.
+
+**When BookCast is not reachable.** The stdio server still answers `initialize`, `ping` and the tool/resource/prompt lists, so clients can connect before the app starts, but every other request gets a JSON-RPC error (`-32002`, `bookcast_unreachable`). HTTP errors from the app (`401`, `403`, `503`, ...) come back as JSON-RPC errors too (`-32001`, or `-32003` for `agent_mcp_disabled`), with `data.http_status`. To run tools on *this* machine instead while the local app is down, opt in with `--local-fallback` (add it to `args`) or `BOOKCAST_LOCAL_FALLBACK=1`; `BOOKCAST_OFFLINE=1` skips the app entirely. Locally served results carry `_meta: {"dev.bookcast/served_by": "local_fallback"}` and a text notice. The fallback is never used with `BOOKCAST_URL`: the server refuses to start if both are set.
 
 **Config generators** (the token is printed as a placeholder unless you add `--show-token`):
 ```bash
@@ -79,6 +81,7 @@ python3 mcp/bookcast_mcp.py --print-config vscode
    BOOKCAST_AGENT_TOKEN="your-remote-token" \
    python3 mcp/bookcast_mcp.py
    ```
+   `BOOKCAST_URL` must use `https://` (as `tailscale serve` provides) unless it points at `127.0.0.1`, `localhost` or `[::1]`; a plain `http://` remote URL is refused at startup because the token would travel unencrypted (set `BOOKCAST_ALLOW_INSECURE_URL=1` only for a network you trust). Redirects are not followed. If the remote Mac cannot be reached, calls fail with `bookcast_unreachable` and never run on the local machine.
 
 ---
 

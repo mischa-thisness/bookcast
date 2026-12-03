@@ -8,7 +8,10 @@ Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, a
      Authorization: Bearer <token>: BOOKCAST_AGENT_TOKEN / BOOKCAST_TOKEN when set, otherwise (local
      app only) agent_remote_token or ~/.config/bookcast/token. For a remote host set BOOKCAST_URL
      together with BOOKCAST_AGENT_TOKEN; the on-disk token is never sent to a BOOKCAST_URL host.
-  2. Standalone Fallback (Headless / App Closed / Cross-Platform): Reads and writes
+     BOOKCAST_URL must be https:// unless it names a loopback host. If the app cannot be reached,
+     tool calls return a JSON-RPC error; with BOOKCAST_URL set nothing ever runs on this machine.
+  2. Standalone Fallback (opt-in: --local-fallback / BOOKCAST_LOCAL_FALLBACK=1, or BOOKCAST_OFFLINE=1
+     for local-only use; never together with BOOKCAST_URL; results are labelled): Reads and writes
      ~/.config/bookcast/config.json (override via BOOKCAST_CONFIG), probes live BookCast health,
      displayplacer, and Tailscale Serve status, supports native macOS clipboard/awake/displayplacer
      actions, and enforces identical security guardrails (agent_mcp_enabled kill switch, secret
@@ -398,6 +401,49 @@ def _float_arg(args: Dict[str, Any], key: str) -> Optional[float]:
 # Fast-Path Live Proxy to Embedded BookCast.app MCP Server
 # ---------------------------------------------------------------------------
 
+LOOPBACK_URL_HOSTS: Tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
+
+# JSON-RPC error codes the stdio proxy uses when the live app cannot answer a request itself
+RPC_ERROR_LIVE_UNREACHABLE = -32002
+RPC_ERROR_LIVE_HTTP = -32001
+RPC_ERROR_AGENT_DISABLED = -32003
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def remote_url_configured() -> bool:
+    return bool(os.environ.get("BOOKCAST_URL", "").strip())
+
+
+def validate_live_url(url: str) -> Optional[str]:
+    """Return why BOOKCAST_URL is unusable, or None. Only http(s) URLs with a host are accepted,
+    and plain http only for a loopback host (the Bearer token would otherwise cross the network in
+    clear text) unless BOOKCAST_ALLOW_INSECURE_URL=1."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        _ = parts.port  # raises ValueError for a malformed port
+    except ValueError:
+        return "BOOKCAST_URL is not a valid URL"
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return "BOOKCAST_URL must start with https:// (or http:// for 127.0.0.1, localhost or [::1])"
+    host = (parts.hostname or "").lower()
+    if not host:
+        return "BOOKCAST_URL has no host name"
+    if parts.username is not None or parts.password is not None:
+        return "BOOKCAST_URL must not contain user:password@; send the credential with BOOKCAST_AGENT_TOKEN"
+    if parts.query or parts.fragment:
+        return "BOOKCAST_URL must not contain a query string or fragment"
+    if scheme == "http" and host not in LOOPBACK_URL_HOSTS and not _env_flag("BOOKCAST_ALLOW_INSECURE_URL"):
+        return (
+            "BOOKCAST_URL uses plain http:// for a non-loopback host, which would send the Bearer token "
+            "unencrypted; use https:// (for example tailscale serve) or set BOOKCAST_ALLOW_INSECURE_URL=1"
+        )
+    return None
+
+
 def live_base_url(cfg: Optional[Dict[str, Any]] = None) -> str:
     env = os.environ.get("BOOKCAST_URL", "").strip()
     if env:
@@ -405,12 +451,27 @@ def live_base_url(cfg: Optional[Dict[str, Any]] = None) -> str:
     return f"http://127.0.0.1:{resolved_port(cfg)}"
 
 
-def proxy_to_live_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
-    if os.environ.get("BOOKCAST_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects from the live endpoint: urllib would resend the Authorization header
+    to whatever URL the response names, including plain http or another host."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:  # type: ignore[override]
         return None
+
+
+_LIVE_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def proxy_to_live_mcp(raw_line: str) -> Tuple[Optional[int], str]:
+    """POST one JSON-RPC message to the live BookCast MCP endpoint. Returns (status, body) for any
+    HTTP response, error statuses included, or (None, reason) when no HTTP response arrived."""
     base_url = live_base_url()
+    if remote_url_configured():
+        problem = validate_live_url(base_url)
+        if problem:
+            return None, problem
     token = os.environ.get("BOOKCAST_AGENT_TOKEN", "").strip() or os.environ.get("BOOKCAST_TOKEN", "").strip()
-    if not token and not os.environ.get("BOOKCAST_URL", "").strip():
+    if not token and not remote_url_configured():
         # Local BookCast.app requires a bearer on loopback too. The on-disk credentials are only
         # ever sent to the default loopback endpoint, never to a host named by BOOKCAST_URL.
         token = configured_agent_token()
@@ -424,20 +485,26 @@ def proxy_to_live_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
+        with _LIVE_OPENER.open(req, timeout=8.0) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        if e.code in (400, 401, 403, 503):
-            return e.code, body
-        return None
-    except Exception:
-        return None
+        try:
+            body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        return e.code, body
+    except Exception as e:
+        reason = getattr(e, "reason", None) or e
+        return None, f"{type(e).__name__}: {reason}"
 
 
 def probe_live_health(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if os.environ.get("BOOKCAST_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
         return {"reachable": False, "url": live_base_url(cfg)}
+    if remote_url_configured():
+        problem = validate_live_url(live_base_url(cfg))
+        if problem:
+            return {"reachable": False, "url": live_base_url(cfg), "error": problem}
     url = f"{live_base_url(cfg)}/health"
     try:
         req = urllib.request.Request(url, method="GET")
@@ -1807,28 +1874,149 @@ def print_client_config(client: str, port: int = DEFAULT_PORT, show_token: bool 
     print(json.dumps(out, indent=2))
 
 
-def serve_stdio() -> int:
+# Methods the stdio proxy may answer itself while BookCast is unreachable, even without the local
+# fallback: they return fixed metadata and never read or change state on any machine. This lets an
+# MCP client connect before BookCast.app is started.
+STATIC_LOCAL_METHODS = frozenset({"initialize", "ping", "tools/list", "resources/list", "prompts/list"})
+
+LOCAL_FALLBACK_META_KEY = "dev.bookcast/served_by"
+
+
+def _rpc_error(rid: Any, code: int, message: str, data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    err: Dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": rid, "error": err}
+
+
+def stdio_startup_error(local_fallback: bool) -> Optional[str]:
+    """Settings the stdio proxy refuses to start with: an unusable BOOKCAST_URL, or a remote URL
+    combined with local execution (which would act on this machine instead of the remote Mac)."""
+    if not remote_url_configured():
+        return None
+    problem = validate_live_url(live_base_url())
+    if problem:
+        return problem
+    if local_fallback or _env_flag("BOOKCAST_OFFLINE"):
+        return (
+            "BOOKCAST_URL names a remote BookCast, so the local fallback (--local-fallback, "
+            "BOOKCAST_LOCAL_FALLBACK or BOOKCAST_OFFLINE) cannot be used with it: tool calls would act "
+            "on this machine instead. Unset one of them."
+        )
+    return None
+
+
+def relay_live_response(status: int, body: str, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Turn the live server's HTTP reply into the JSON-RPC message to write to stdout. JSON-RPC
+    bodies pass through unchanged; anything else (HTTP 401/403/503 error objects, redirects,
+    proxy error pages) becomes a JSON-RPC error carrying the request id."""
+    is_notification = "id" not in req
+    text = body.strip()
+    if status == 202 or (not text and 200 <= status < 300):
+        return None
+    parsed: Any = None
+    if text:
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+    if isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0" and ("result" in parsed or "error" in parsed):
+        return None if is_notification else parsed
+    if is_notification:
+        return None
+    error_name = ""
+    if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+        error_name = parsed["error"][:200]
+    data: Dict[str, Any] = {"http_status": status, "url": live_base_url() + "/mcp"}
+    if isinstance(parsed, dict):
+        for key in ("error", "hint"):
+            if isinstance(parsed.get(key), str):
+                data[key] = parsed[key][:500]
+    elif text:
+        data["body"] = text[:500]
+    code = RPC_ERROR_AGENT_DISABLED if error_name == "agent_mcp_disabled" else RPC_ERROR_LIVE_HTTP
+    message = f"BookCast returned HTTP {status}" + (f": {error_name}" if error_name else "")
+    return _rpc_error(req.get("id"), code, message, data)
+
+
+def label_local_response(resp: Dict[str, Any], reason: str) -> Dict[str, Any]:
+    """Mark a reply produced by this script's local engine so the agent knows it did not come from
+    BookCast.app: _meta on every result, plus a text notice on tool results."""
+    result = resp.get("result")
+    if not isinstance(result, dict):
+        return resp
+    meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
+    meta = dict(meta)
+    meta[LOCAL_FALLBACK_META_KEY] = "local_fallback"
+    result["_meta"] = meta
+    if isinstance(result.get("content"), list):
+        result["content"].append({
+            "type": "text",
+            "text": (
+                "Served by bookcast_mcp.py's local fallback on the machine running this MCP server, not by "
+                f"BookCast.app ({reason})."
+            ),
+        })
+    return resp
+
+
+def stdio_handle_line(line: str, local_fallback: bool) -> Optional[Dict[str, Any]]:
+    """Handle one stdio JSON-RPC line. Requests go to the live BookCast.app; the local engine runs
+    only with BOOKCAST_OFFLINE, or with the local fallback opted in while the default loopback app
+    is unreachable. Never runs locally when BOOKCAST_URL is set."""
+    try:
+        req = json.loads(line)
+    except ValueError as e:
+        return _rpc_error(None, -32700, f"Parse error: {e}")
+    if not isinstance(req, dict):
+        return _rpc_error(None, -32600, "Invalid Request: expected a single JSON-RPC object")
+    method = str(req.get("method", ""))
+    remote = remote_url_configured()
+
+    if _env_flag("BOOKCAST_OFFLINE") and not remote:
+        resp = handle_standalone_rpc(req)
+        if resp is not None and method not in STATIC_LOCAL_METHODS:
+            label_local_response(resp, "BOOKCAST_OFFLINE is set")
+        return resp
+
+    status, body = proxy_to_live_mcp(line)
+    if status is not None:
+        return relay_live_response(status, body, req)
+
+    target = live_base_url() + "/mcp"
+    if method in STATIC_LOCAL_METHODS or "id" not in req or method.startswith("notifications/"):
+        return handle_standalone_rpc(req)
+    if local_fallback and not remote:
+        resp = handle_standalone_rpc(req)
+        if resp is not None:
+            label_local_response(resp, f"{target} was unreachable")
+        return resp
+    hint = (
+        "Check that BookCast is running on the remote Mac and that BOOKCAST_URL and BOOKCAST_AGENT_TOKEN are right."
+        if remote else
+        "Start BookCast.app, or run this script with --local-fallback (BOOKCAST_LOCAL_FALLBACK=1) to use the "
+        "limited local engine on this machine."
+    )
+    return _rpc_error(
+        req.get("id"),
+        RPC_ERROR_LIVE_UNREACHABLE,
+        f"bookcast_unreachable: no response from {target}. {hint}",
+        {"url": target, "reason": body[:300]},
+    )
+
+
+def serve_stdio(local_fallback: bool = False) -> int:
+    local_fallback = local_fallback or _env_flag("BOOKCAST_LOCAL_FALLBACK")
+    problem = stdio_startup_error(local_fallback)
+    if problem:
+        sys.stderr.write(f"[bookcast-mcp] {problem}\n")
+        sys.stderr.flush()
+        return 2
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
             continue
-        proxied = proxy_to_live_mcp(line)
-        if proxied is not None:
-            status, body = proxied
-            if status == 202 or not body.strip():
-                continue
-            sys.stdout.write(body.strip() + "\n")
-            sys.stdout.flush()
-            continue
-
-        try:
-            req = json.loads(line)
-        except Exception as e:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}) + "\n")
-            sys.stdout.flush()
-            continue
-
-        resp = handle_standalone_rpc(req)
+        resp = stdio_handle_line(line, local_fallback)
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
@@ -2249,6 +2437,99 @@ def run_self_test() -> int:
                     if orig_env_token is not None:
                         os.environ["BOOKCAST_TOKEN"] = orig_env_token
 
+                # Stdio proxy: no silent local fallback, validated BOOKCAST_URL, wrapped HTTP errors
+                _assert(
+                    validate_live_url("https://mac.example-tailnet.ts.net:8444") is None
+                    and validate_live_url("http://127.0.0.1:18790") is None
+                    and validate_live_url("http://localhost:18790") is None
+                    and validate_live_url("http://[::1]:18790") is None,
+                    "BOOKCAST_URL accepts https, and http only for loopback",
+                )
+                for bad_url in ("http://mac.example-tailnet.ts.net:18790", "file:///etc/passwd", "ftp://example.com",
+                                "https://user:pw@example.com", "https://", "mac.example.com:8444",
+                                "https://example.com/?x=1", "https://example.com:99999"):
+                    _assert(validate_live_url(bad_url) is not None, f"BOOKCAST_URL rejected: {bad_url}")
+
+                saved_env = {k: os.environ.get(k) for k in ("BOOKCAST_URL", "BOOKCAST_OFFLINE", "BOOKCAST_AGENT_TOKEN", "BOOKCAST_TOKEN", "BOOKCAST_PORT", "BOOKCAST_LOCAL_FALLBACK", "BOOKCAST_ALLOW_INSECURE_URL")}
+                try:
+                    for k in saved_env:
+                        os.environ.pop(k, None)
+                    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    probe_sock.bind(("127.0.0.1", 0))
+                    closed_port = probe_sock.getsockname()[1]
+                    probe_sock.close()
+
+                    os.environ["BOOKCAST_URL"] = "https://mac.example-tailnet.ts.net:8444"
+                    _assert(stdio_startup_error(False) is None, "stdio starts with a valid https BOOKCAST_URL")
+                    _assert(stdio_startup_error(True) is not None, "stdio refuses --local-fallback together with BOOKCAST_URL")
+                    os.environ["BOOKCAST_OFFLINE"] = "1"
+                    _assert(stdio_startup_error(False) is not None, "stdio refuses BOOKCAST_OFFLINE together with BOOKCAST_URL")
+                    os.environ.pop("BOOKCAST_OFFLINE", None)
+                    os.environ["BOOKCAST_URL"] = "http://mac.example-tailnet.ts.net:18790"
+                    _assert(stdio_startup_error(False) is not None, "stdio refuses a plain-http remote BOOKCAST_URL")
+                    os.environ["BOOKCAST_ALLOW_INSECURE_URL"] = "1"
+                    _assert(stdio_startup_error(False) is None, "BOOKCAST_ALLOW_INSECURE_URL=1 permits a plain-http remote URL")
+                    os.environ.pop("BOOKCAST_ALLOW_INSECURE_URL", None)
+
+                    # Unreachable remote: an error comes back and nothing runs on this machine
+                    os.environ["BOOKCAST_URL"] = f"http://127.0.0.1:{closed_port}"
+                    before_remote = load_config()
+                    remote_set = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 71, "method": "tools/call", "params": {"name": "bookcast_config", "arguments": {"action": "set", "host_name": "changed-locally"}}}), True)
+                    _assert(
+                        remote_set is not None and remote_set.get("id") == 71 and remote_set["error"]["code"] == RPC_ERROR_LIVE_UNREACHABLE
+                        and load_config() == before_remote,
+                        "unreachable BOOKCAST_URL returns a JSON-RPC error and never runs the tool locally",
+                    )
+                    remote_res = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 72, "method": "resources/read", "params": {"uri": "bookcast://config"}}), True)
+                    _assert(remote_res is not None and "error" in remote_res, "unreachable BOOKCAST_URL does not serve local resources")
+                    remote_init = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 73, "method": "initialize", "params": {}}), False)
+                    _assert(remote_init is not None and "result" in remote_init, "initialize is still answered while BookCast is unreachable")
+                    _assert(stdio_handle_line(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}), False) is None, "notifications produce no output while unreachable")
+
+                    # Unreachable local app: error by default, labelled local result only when opted in
+                    os.environ.pop("BOOKCAST_URL", None)
+                    os.environ["BOOKCAST_PORT"] = str(closed_port)
+                    local_off = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 74, "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), False)
+                    _assert(local_off is not None and local_off["error"]["code"] == RPC_ERROR_LIVE_UNREACHABLE, "local fallback is off by default")
+                    local_on = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 75, "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), True)
+                    _assert(
+                        local_on is not None and local_on["result"]["_meta"][LOCAL_FALLBACK_META_KEY] == "local_fallback"
+                        and "local fallback" in local_on["result"]["content"][-1]["text"],
+                        "opted-in local fallback runs the tool and labels the result",
+                    )
+                    os.environ["BOOKCAST_OFFLINE"] = "1"
+                    offline = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 76, "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), False)
+                    _assert(offline is not None and offline["result"]["_meta"][LOCAL_FALLBACK_META_KEY] == "local_fallback", "BOOKCAST_OFFLINE results are labelled local")
+                    os.environ.pop("BOOKCAST_OFFLINE", None)
+                    os.environ.pop("BOOKCAST_PORT", None)
+
+                    # Live server HTTP errors become JSON-RPC errors with the request id
+                    os.environ["BOOKCAST_URL"] = base
+                    # (BOOKCAST_TOKEN: this in-process server keeps expecting agent_remote_token)
+                    os.environ["BOOKCAST_TOKEN"] = "wrong-token"
+                    wrapped = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": "req-77", "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), False)
+                    _assert(
+                        wrapped is not None and wrapped.get("jsonrpc") == "2.0" and wrapped.get("id") == "req-77"
+                        and wrapped["error"]["code"] == RPC_ERROR_LIVE_HTTP and wrapped["error"]["data"]["http_status"] == 401
+                        and wrapped["error"]["data"]["error"] == "invalid_bearer_token",
+                        "HTTP 401 from the live server is relayed as a JSON-RPC error",
+                    )
+                    _assert("wrong-token" not in json.dumps(wrapped), "relayed errors never echo the Bearer token")
+                    os.environ.pop("BOOKCAST_TOKEN", None)
+                    os.environ["BOOKCAST_AGENT_TOKEN"] = "super-secret-test-token-12345"
+                    proxied = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 78, "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), False)
+                    _assert(
+                        proxied is not None and proxied.get("id") == 78 and not proxied["result"]["isError"]
+                        and LOCAL_FALLBACK_META_KEY not in proxied["result"].get("_meta", {}),
+                        "reachable BOOKCAST_URL proxies the call unchanged",
+                    )
+                finally:
+                    for k, v in saved_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+
                 # Check master kill switch agent_mcp_enabled=false -> 503
                 disabled_cfg = load_config()
                 disabled_cfg["agent_mcp_enabled"] = False
@@ -2293,6 +2574,12 @@ def main() -> None:
     )
     parser.add_argument("--show-token", action="store_true", help="With --print-config: embed the real Bearer token instead of a placeholder")
     parser.add_argument("--self-test", action="store_true", help="Run isolated self-test against temp config and exit")
+    parser.add_argument(
+        "--local-fallback",
+        action="store_true",
+        help="Stdio mode: when the local BookCast.app is unreachable, run tools with the limited local engine on "
+        "this machine instead of returning an error (same as BOOKCAST_LOCAL_FALLBACK=1; refused with BOOKCAST_URL)",
+    )
     args = parser.parse_args()
 
     port = args.port if args.port > 0 else resolved_port()
@@ -2303,7 +2590,7 @@ def main() -> None:
         sys.exit(run_self_test())
     if args.http:
         sys.exit(serve_http(args.host, port))
-    sys.exit(serve_stdio())
+    sys.exit(serve_stdio(local_fallback=args.local_fallback))
 
 
 if __name__ == "__main__":
