@@ -138,7 +138,7 @@ let server = BookCastServer(
 let srOk = CGPreflightScreenCaptureAccess()
 let axOk = AXIsProcessTrusted()
 let hostName = BookCastConfigStore.shared.resolvedHostName()
-fputs("[BookCast] Starting v\(BookCastConfigStore.version) (\(hostName)) on 127.0.0.1:\(port) | mcp=http://127.0.0.1:\(port)/mcp | token=\(resolvedToken.source) | agent_token=\(agentToken?.source ?? "none") | resources=\(resDir.path) | ScreenRecording=\(srOk) Accessibility=\(axOk)\n", stderr)
+fputs("[BookCast] Starting v\(BookCastConfigStore.version) (\(hostName)) on 127.0.0.1:\(port) | mcp=http://127.0.0.1:\(port)/mcp | token=\(resolvedToken.source) | agent_token=\(agentToken?.source ?? "none") | resources=\(BookCastConfigStore.displayPath(resDir)) | ScreenRecording=\(srOk) Accessibility=\(axOk)\n", stderr)
 
 // Menu-bar indicator with the session list and owner controls (disconnect, refuse, quit)
 let statusMenu = StatusMenuController(server: server, port: port)

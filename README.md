@@ -258,9 +258,12 @@ Open `https://<your-mac>.<your-tailnet>.ts.net:8444` in Chrome on your phone, en
 ### 4. Optional Auto-Start at Login (LaunchAgent)
 
 ```bash
-cp macos/launchagents/dev.bookcast.app.plist ~/Library/LaunchAgents/
+mkdir -p ~/Library/Logs/BookCast && chmod 700 ~/Library/Logs/BookCast
+sed "s|__HOME__|$HOME|g" macos/launchagents/dev.bookcast.app.plist > ~/Library/LaunchAgents/dev.bookcast.app.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.bookcast.app.plist
 ```
+
+Logs go to `~/Library/Logs/BookCast/` (readable only by you), not to the shared `/tmp`. If you installed an earlier template that logs to `/tmp/bookcast.*.log`, run `launchctl bootout gui/$(id -u)/dev.bookcast.app`, delete those two files, and repeat the steps above.
 
 launchd restarts BookCast after a crash but not after **Quit BookCast** in the menu bar. An older copy of the template (`KeepAlive` set to `true`) restarts it even after Quit; copy the template again to change that.
 
