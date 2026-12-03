@@ -314,6 +314,8 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/book
 
 `capture_excluded_bundle_ids` lists bundle IDs of apps (for example `["com.apple.mail"]`) whose windows and audio are left out of the stream; it applies the next time capture starts and can only be changed in the config file. Only apps already running when capture starts are excluded: an app opened later appears in the stream until capture restarts (for example after the viewer reconnects), so open excluded apps first.
 
+If `config.json` exists but cannot be parsed (for example a trailing comma left by a hand edit), BookCast and `bookcast_mcp.py` log an error, list it under `actionable_issues` and `config_error` in diagnostics, and run on the defaults with `agent_mcp_enabled`, `agent_allow_input` and `agent_allow_clipboard_read` forced off. They also refuse to save settings or presets over the file (`config_not_saved`), so your presets and `agent_remote_token` are kept until you fix it. The guardrail keys count only as JSON `true` or `false`: any other value for `agent_mcp_enabled` keeps the agent API off.
+
 ### Setting Up Custom `displayplacer` Presets
 
 Run `displayplacer list` on your Mac to inspect your persistent screen IDs and current layout command, then paste the display spec arguments into `display_presets.phone.args` and `display_presets.desk.args` (or save them via `bookcast_display_preset(action="save", ...)`). BookCast automatically filters presets to whichever monitors are currently connected across docked, undocked, and clamshell states.

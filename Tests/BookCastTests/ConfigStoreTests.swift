@@ -138,7 +138,7 @@ final class ConfigStoreTests: XCTestCase {
     func testUpdateWritesAMergedOwnerOnlyFile() throws {
         try writeJSON(["host_name": "Before", "custom_key": "kept"], to: configURL)
         let store = makeStore()
-        let result = store.update { $0["host_name"] = "After" }
+        let result = try store.update { $0["host_name"] = "After" }
         XCTAssertEqual(result["host_name"] as? String, "After")
 
         let onDisk = try readJSON(at: configURL)
@@ -154,7 +154,7 @@ final class ConfigStoreTests: XCTestCase {
     func testUpdateCreatesMissingParentDirectories() throws {
         let nested = scratch.url.appendingPathComponent("a/b/config.json")
         let store = BookCastConfigStore(configURL: nested)
-        store.update { $0["default_fps"] = 30 }
+        try store.update { $0["default_fps"] = 30 }
         XCTAssertEqual(try readJSON(at: nested)["default_fps"] as? Int, 30)
         XCTAssertEqual(try posixPermissions(of: nested), 0o600)
         XCTAssertEqual(try posixPermissions(of: nested.deletingLastPathComponent()), 0o700, "a new config directory is owner-only")
@@ -162,7 +162,7 @@ final class ConfigStoreTests: XCTestCase {
 
     func testAnExistingDirectoryPickedForTheConfigIsLeftAlone() throws {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scratch.url.path)
-        makeStore().update { $0["default_fps"] = 30 }
+        try makeStore().update { $0["default_fps"] = 30 }
         XCTAssertEqual(try posixPermissions(of: scratch.url), 0o755, "only BookCast's own directory is tightened")
         XCTAssertEqual(try posixPermissions(of: configURL), 0o600)
     }
@@ -174,6 +174,78 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertEqual(store.agentRemoteToken(), String(repeating: "c3", count: 20))
         XCTAssertEqual(try posixPermissions(of: configURL), 0o600)
         XCTAssertNil(store.checkConfigFilePermissions(configURL))
+    }
+
+    // MARK: - Unparsable config files
+
+    func testAnUnparsableConfigFailsClosed() throws {
+        let broken = #"{"agent_mcp_enabled": false, "agent_allow_input": true, "agent_allow_clipboard_read": true, "port": 20001,}"#
+        try Data(broken.utf8).write(to: configURL)
+        let store = makeStore()
+        XCTAssertFalse(store.isAgentMcpEnabled(), "a parse error must not turn the kill switch back on")
+        XCTAssertFalse(store.isAgentInputAllowed())
+        XCTAssertFalse(store.isAgentClipboardReadAllowed())
+        XCTAssertEqual(store.resolvedPort(), 18790, "other settings fall back to the defaults")
+        XCTAssertNotNil(store.configLoadProblem())
+    }
+
+    func testAConfigThatIsNotAJSONObjectFailsClosed() throws {
+        try Data("[1, 2]\n".utf8).write(to: configURL)
+        let store = makeStore()
+        XCTAssertEqual(store.configLoadProblem(), "does not hold a JSON object")
+        XCTAssertFalse(store.isAgentMcpEnabled())
+    }
+
+    func testAnEmptyConfigCountsAsMissing() throws {
+        try Data(" \n".utf8).write(to: configURL)
+        let store = makeStore()
+        XCTAssertNil(store.configLoadProblem())
+        XCTAssertTrue(store.isAgentMcpEnabled())
+    }
+
+    func testUpdateRefusesToOverwriteAnUnparsableConfig() throws {
+        let broken = #"{"display_presets": {"desk": {"args": ["id:1 res:1920x1080"]}}, "agent_remote_token": "kept-token",}"#
+        try Data(broken.utf8).write(to: configURL)
+        let store = makeStore()
+        XCTAssertThrowsError(try store.update { $0["default_fps"] = 30 })
+        XCTAssertEqual(try String(contentsOf: configURL, encoding: .utf8), broken, "the owner's file is left untouched")
+
+        try writeJSON(["host_name": "Fixed"], to: configURL)
+        XCTAssertNil(store.configLoadProblem(), "a fixed file is read again")
+        try store.update { $0["default_fps"] = 30 }
+        let onDisk = try readJSON(at: configURL)
+        XCTAssertEqual(onDisk["host_name"] as? String, "Fixed")
+        XCTAssertEqual(onDisk["default_fps"] as? Int, 30)
+    }
+
+    func testUpdateMergesHandEditsMadeAfterTheLastLoad() throws {
+        let store = makeStore()
+        XCTAssertEqual(store.loadRaw()["host_name"] as? String, "")
+        try writeJSON(["host_name": "Edited By Hand"], to: configURL)
+        try store.update { $0["default_fps"] = 30 }
+        let onDisk = try readJSON(at: configURL)
+        XCTAssertEqual(onDisk["host_name"] as? String, "Edited By Hand", "a save does not replace the file with a stale cache")
+        XCTAssertEqual(onDisk["default_fps"] as? Int, 30)
+    }
+
+    func testKillSwitchStaysOffForANonBooleanFileValue() throws {
+        for bad in ["false", "true", "off"] as [Any] {
+            try writeJSON(["agent_mcp_enabled": bad], to: configURL)
+            XCTAssertFalse(makeStore().isAgentMcpEnabled(), "agent_mcp_enabled \(bad) must keep the agent API off")
+        }
+        try writeJSON(["agent_mcp_enabled": NSNull()], to: configURL)
+        XCTAssertFalse(makeStore().isAgentMcpEnabled(), "null keeps the agent API off")
+    }
+
+    func testOneMalformedPresetDoesNotHideTheOthers() throws {
+        try writeJSON([
+            "display_presets": [
+                "desk": ["args": ["id:1 res:1920x1080"]] as [String: Any],
+                "broken": "not an object",
+            ] as [String: Any],
+        ], to: configURL)
+        let presets = makeStore().displayPresets()
+        XCTAssertEqual(Set(presets.keys), ["desk"])
     }
 
     // MARK: - Redaction

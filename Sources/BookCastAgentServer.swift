@@ -981,7 +981,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         }
 
         var updatedKeys: [String] = []
-        BookCastConfigStore.shared.update { cfg in
+        let applyArgs: (inout [String: Any]) -> Void = { cfg in
             if let hn = args["host_name"] as? String {
                 cfg["host_name"] = String(hn.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxHostNameChars))
                 updatedKeys.append("host_name")
@@ -1018,6 +1018,16 @@ final class BookCastAgentServer: @unchecked Sendable {
                 cfg["default_virtual_display_profile"] = VirtualDisplayManager.normalizeProfile(vdp)
                 updatedKeys.append("default_virtual_display_profile")
             }
+        }
+        do {
+            try BookCastConfigStore.shared.update(applyArgs)
+        } catch {
+            return (false, [
+                "ok": false,
+                "error": "config_not_saved",
+                "detail": "\(error)",
+                "hint": "Nothing was changed. Fix ~/.config/bookcast/config.json on the Mac (see bookcast_diagnostics), then try again.",
+            ])
         }
 
         stateBroadcastHandler()
@@ -1241,6 +1251,10 @@ final class BookCastAgentServer: @unchecked Sendable {
         if !indexPresent {
             issues.append("PWA index.html missing in resources directory: \(BookCastConfigStore.displayPath(resourceDir))")
         }
+        let configProblem = BookCastConfigStore.shared.configLoadProblem()
+        if let configProblem {
+            issues.append("\(BookCastConfigStore.shared.displayConfigPath) \(configProblem): defaults are in use with the agent API, agent input and clipboard reads off, and settings are not saved until the file is fixed.")
+        }
 
         return [
             "ok": true,
@@ -1263,6 +1277,8 @@ final class BookCastAgentServer: @unchecked Sendable {
             "displayplacer": dp,
             "tailscale": ts,
             "token_source": tokenSource,
+            "config_path": BookCastConfigStore.shared.displayConfigPath,
+            "config_error": configProblem ?? "",
             "resources": [
                 "path": BookCastConfigStore.displayPath(resourceDir),
                 "index_html_present": indexPresent,

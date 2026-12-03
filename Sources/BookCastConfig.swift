@@ -87,6 +87,56 @@ final class BookCastConfigStore: @unchecked Sendable {
     /// which forwards the original `<machine>.<tailnet>.ts.net` Host header.
     static let defaultAgentAllowedHosts: [String] = ["*.ts.net"]
 
+    /// Guardrails forced off while the config file exists but cannot be used, so a typo in a hand
+    /// edit never turns the agent API, agent input or clipboard reads back on. Keep in step with
+    /// CONFIG_FAIL_CLOSED in bookcast_mcp.py.
+    static var failClosedValues: [String: Any] {
+        [
+            "agent_mcp_enabled": false,
+            "agent_allow_input": false,
+            "agent_allow_clipboard_read": false,
+        ]
+    }
+
+    /// Why the config file could not be used at the last read, or nil (fine or missing).
+    private var loadProblem: String?
+
+    enum ConfigFileContents {
+        case missing
+        case values([String: Any])
+        case invalid(String)
+    }
+
+    /// Reads the config file. A missing or empty file is `.missing`; one that exists but cannot be
+    /// read, is not valid JSON or does not hold a JSON object is `.invalid` with the reason.
+    static func readConfigFile(_ url: URL) -> ConfigFileContents {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return .missing
+        }
+        guard let data = try? Data(contentsOf: url) else {
+            return .invalid("cannot be read")
+        }
+        if data.allSatisfy({ $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D }) {
+            return .missing
+        }
+        let obj: Any
+        do {
+            obj = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            let detail = ((error as NSError).userInfo[NSDebugDescriptionErrorKey] as? String) ?? error.localizedDescription
+            return .invalid("is not valid JSON (\(detail))")
+        }
+        guard let dict = obj as? [String: Any] else {
+            return .invalid("does not hold a JSON object")
+        }
+        return .values(dict)
+    }
+
+    /// Thrown by `update` when the config cannot be saved; the file on disk is left as it was.
+    struct ConfigSaveError: Error, CustomStringConvertible {
+        let description: String
+    }
+
     func loadRaw(forceReload: Bool = false) -> [String: Any] {
         lock.lock()
         defer { lock.unlock() }
@@ -96,47 +146,72 @@ final class BookCastConfigStore: @unchecked Sendable {
         var merged = Self.defaults
         let url = configURL
         checkConfigFilePermissions(url)
-        if let data = try? Data(contentsOf: url),
-           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+        switch Self.readConfigFile(url) {
+        case .missing:
+            loadProblem = nil
+        case .values(let obj):
             for (k, v) in obj {
                 merged[k] = v
             }
+            loadProblem = nil
+        case .invalid(let why):
+            for (k, v) in Self.failClosedValues {
+                merged[k] = v
+            }
+            loadProblem = why
+            warnOnce("ERROR: \(Self.displayPath(url)) \(why). Using defaults with the agent API, agent input and clipboard reads turned off; settings are not saved over the file until it is fixed.")
         }
         cached = merged
         loaded = true
         return merged
     }
 
-    @discardableResult
-    func update(_ mutate: (inout [String: Any]) -> Void) -> [String: Any] {
+    /// Why the config file cannot be used (BookCast then runs on defaults with the agent
+    /// guardrails off and refuses to save over it), or nil when it is fine or missing.
+    func configLoadProblem() -> String? {
+        _ = loadRaw(forceReload: true)
         lock.lock()
-        var current = loaded ? cached : Self.defaults
-        if !loaded {
-            checkConfigFilePermissions(configURL)
-            if let data = try? Data(contentsOf: configURL),
-               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                for (k, v) in obj {
-                    current[k] = v
-                }
+        defer { lock.unlock() }
+        return loadProblem
+    }
+
+    /// Re-reads the file, applies `mutate` and saves the result. Throws, and leaves the file
+    /// untouched, when the existing file cannot be parsed (saving would replace the owner's presets
+    /// and token with defaults) or when the write fails.
+    @discardableResult
+    func update(_ mutate: (inout [String: Any]) -> Void) throws -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let url = configURL
+        checkConfigFilePermissions(url)
+        var current = Self.defaults
+        switch Self.readConfigFile(url) {
+        case .missing:
+            break
+        case .values(let obj):
+            for (k, v) in obj {
+                current[k] = v
             }
+        case .invalid(let why):
+            loadProblem = why
+            throw ConfigSaveError(description: "\(Self.displayPath(url)) \(why); fix or remove it on the Mac before changing settings")
         }
+        loadProblem = nil
         mutate(&current)
+        // Written under the lock so concurrent updates cannot drop each other's changes
+        try saveToDisk(current, at: url)
         cached = current
         loaded = true
-        let url = configURL
-        lock.unlock()
-
-        saveToDisk(current, at: url)
         return current
     }
 
     /// Writes the config owner-only from the moment the file exists (it can hold
     /// `agent_remote_token`). BookCast's own `~/.config/bookcast` is created, or tightened, to mode
     /// 0700; a directory picked with `BOOKCAST_CONFIG` is created 0700 but otherwise left alone.
-    private func saveToDisk(_ dict: [String: Any], at url: URL) {
+    private func saveToDisk(_ dict: [String: Any], at url: URL) throws {
         guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
             fputs("[BookCast] WARNING: could not encode the config; \(Self.displayPath(url)) was not saved\n", stderr)
-            return
+            throw ConfigSaveError(description: "the settings could not be encoded; \(Self.displayPath(url)) was not saved")
         }
         var out = data
         out.append(0x0A)
@@ -146,6 +221,7 @@ final class BookCastConfigStore: @unchecked Sendable {
             try AuthTokenFile.writeOwnerOnly([UInt8](out), to: url, tightenDirectory: isOwnDirectory)
         } catch {
             fputs("[BookCast] WARNING: could not save \(Self.displayPath(url)): \(error)\n", stderr)
+            throw ConfigSaveError(description: "could not save \(Self.displayPath(url)): \(error)")
         }
     }
 
@@ -296,8 +372,16 @@ final class BookCastConfigStore: @unchecked Sendable {
         if let env = ProcessInfo.processInfo.environment["BOOKCAST_AGENT_MCP_ENABLED"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !env.isEmpty {
             return env == "1" || env == "true" || env == "yes" || env == "on"
         }
-        let cfg = loadRaw(forceReload: true)
-        return (cfg["agent_mcp_enabled"] as? Bool) ?? true
+        let value = loadRaw(forceReload: true)["agent_mcp_enabled"]
+        if let enabled = value as? Bool {
+            return enabled
+        }
+        if value == nil {
+            return true
+        }
+        // Fail closed: a value that is not a JSON boolean (such as the string "false") keeps it off
+        warnOnce("WARNING: agent_mcp_enabled in \(displayConfigPath) is not true or false; the agent API stays off until it is fixed")
+        return false
     }
 
     func isAgentInputAllowed() -> Bool {
@@ -507,7 +591,21 @@ final class BookCastConfigStore: @unchecked Sendable {
 
     func displayPresets() -> [String: [String: Any]] {
         let cfg = loadRaw(forceReload: true)
-        return (cfg["display_presets"] as? [String: [String: Any]]) ?? [:]
+        guard let raw = cfg["display_presets"] as? [String: Any] else { return [:] }
+        // Checked per entry, so one malformed preset does not hide the others
+        var presets: [String: [String: Any]] = [:]
+        var skipped: [String] = []
+        for (name, value) in raw {
+            if let entry = value as? [String: Any] {
+                presets[name] = entry
+            } else {
+                skipped.append(name)
+            }
+        }
+        if !skipped.isEmpty {
+            warnOnce("WARNING: display_presets \(skipped.sorted().joined(separator: ", ")) in \(displayConfigPath) are not JSON objects and are ignored")
+        }
+        return presets
     }
 
     func defaultStreamConfig() -> StreamConfig {

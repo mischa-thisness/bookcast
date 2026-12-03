@@ -687,14 +687,18 @@ final class InputAndSystem: @unchecked Sendable {
         if let problem = Self.validateDisplayplacerArgs(cleaned) {
             return (false, problem)
         }
-        BookCastConfigStore.shared.update { cfg in
-            var presets = (cfg["display_presets"] as? [String: Any]) ?? [:]
-            var entry: [String: Any] = ["args": cleaned]
-            if let desc = description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
-                entry["description"] = String(desc.prefix(200))
+        do {
+            try BookCastConfigStore.shared.update { cfg in
+                var presets = (cfg["display_presets"] as? [String: Any]) ?? [:]
+                var entry: [String: Any] = ["args": cleaned]
+                if let desc = description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+                    entry["description"] = String(desc.prefix(200))
+                }
+                presets[key] = entry
+                cfg["display_presets"] = presets
             }
-            presets[key] = entry
-            cfg["display_presets"] = presets
+        } catch {
+            return (false, "Display preset '\(key)' was not saved: \(error)")
         }
         onStateChanged?()
         return (true, "Saved display preset '\(key)' (\(cleaned.count) display spec\(cleaned.count == 1 ? "" : "s"))")
