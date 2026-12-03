@@ -527,6 +527,76 @@ enum HTTPRequestParser {
     }
 }
 
+/// Cross-site WebSocket hijacking and CSRF defence for the PWA routes (`/ws`, `/api/auth` and the
+/// legacy `/api/*` routes). Pure logic with no I/O so it can be unit-tested.
+///
+/// A request a browser sends on behalf of a page always carries `Origin` (WebSocket handshakes and
+/// POSTs) and usually `Sec-Fetch-Site`. Such a request is only accepted when it comes from the
+/// page BookCast itself served: `Origin` must name the same host and port as `Host`. Requests
+/// without these headers (scripts, curl) are not browser requests and are left to the token check.
+/// SameSite=Strict cookies alone are not enough: other ports on the Mac and other machines in the
+/// same tailnet domain are "same-site" to the browser.
+enum BrowserOriginPolicy {
+    /// `name:port` with the default port filled in, lower-cased, IPv6 without brackets.
+    static func normalizedAuthority(_ authority: String, defaultPort: Int) -> String? {
+        let a = authority.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let name = BookCastAgentServer.hostName(fromHostHeader: a) else { return nil }
+        var port = defaultPort
+        if a.hasPrefix("[") {
+            if let close = a.firstIndex(of: "]") {
+                let rest = a[a.index(after: close)...]
+                if rest.hasPrefix(":") {
+                    guard let p = Int(rest.dropFirst()) else { return nil }
+                    port = p
+                }
+            }
+        } else if let colon = a.firstIndex(of: ":") {
+            guard let p = Int(a[a.index(after: colon)...]) else { return nil }
+            port = p
+        }
+        guard port > 0, port <= 65535 else { return nil }
+        return "\(name):\(port)"
+    }
+
+    /// True when `origin` (an `Origin` header value) names the same host and port as `host`
+    /// (the `Host` header value). `null` and anything that is not an http(s) origin never match.
+    static func isSameOrigin(origin: String, host: String?) -> Bool {
+        let o = origin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let defaultPort: Int
+        let authority: Substring
+        if o.hasPrefix("https://") {
+            defaultPort = 443
+            authority = o.dropFirst("https://".count)
+        } else if o.hasPrefix("http://") {
+            defaultPort = 80
+            authority = o.dropFirst("http://".count)
+        } else {
+            return false
+        }
+        guard !authority.isEmpty, !authority.contains("/"), !authority.contains("@"),
+              let host, !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let originAuthority = normalizedAuthority(String(authority), defaultPort: defaultPort),
+              let hostAuthority = normalizedAuthority(host, defaultPort: defaultPort) else {
+            return false
+        }
+        return originAuthority == hostAuthority
+    }
+
+    /// Returns nil when the request may proceed, otherwise the error code for a 403.
+    /// `headers` must use lower-cased names (as produced by `HTTPRequestParser`).
+    static func refusal(headers: [String: String]) -> String? {
+        if let site = headers["sec-fetch-site"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           site == "cross-site" || site == "same-site" {
+            return "cross_origin_forbidden"
+        }
+        if let origin = headers["origin"], !origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !isSameOrigin(origin: origin, host: headers["host"]) {
+            return "cross_origin_forbidden"
+        }
+        return nil
+    }
+}
+
 final class BookCastServer: @unchecked Sendable {
     private let port: UInt16
     private let token: String
@@ -733,14 +803,17 @@ final class BookCastServer: @unchecked Sendable {
         BookCastAgentServer.constantTimeEquals(a, b)
     }
 
-    private func extractToken(headers: [String: String], query: [String: String]) -> String {
+    /// Credential from `Authorization: Bearer`, the `token` query parameter, or (when `allowCookie`)
+    /// the `bookcast_token` cookie. The cookie is ambient (the browser attaches it to requests any
+    /// same-site page makes), so routes that grant control over the Mac do not accept it.
+    private func extractToken(headers: [String: String], query: [String: String], allowCookie: Bool = true) -> String {
         if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
             return String(auth.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if let q = query["token"], !q.isEmpty {
             return q
         }
-        if let cookie = headers["cookie"] {
+        if allowCookie, let cookie = headers["cookie"] {
             for part in cookie.split(separator: ";") {
                 let kv = part.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
                 if kv.count == 2 && kv[0] == "bookcast_token" {
@@ -895,7 +968,12 @@ final class BookCastServer: @unchecked Sendable {
 
         // WebSocket upgrade
         if path == "/ws" && (headers["upgrade"]?.lowercased() == "websocket") {
-            let supplied = extractToken(headers: headers, query: query)
+            if let refusal = BrowserOriginPolicy.refusal(headers: headers) {
+                sendHTTPError(session, code: 403, error: refusal)
+                return
+            }
+            // No cookie here: a same-site page could otherwise open a fully privileged socket
+            let supplied = extractToken(headers: headers, query: query, allowCookie: false)
             guard constantTimeEquals(supplied, token) else {
                 sendHTTP(session, status: "401 Unauthorized", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
                 return
@@ -967,12 +1045,20 @@ final class BookCastServer: @unchecked Sendable {
             return
         }
 
+        // PWA login and the legacy routes only answer the page BookCast served (or non-browser clients)
+        if path.hasPrefix("/api/") {
+            if let refusal = BrowserOriginPolicy.refusal(headers: headers) {
+                sendHTTPError(session, code: 403, error: refusal)
+                return
+            }
+        }
+
         if method == "POST" && path == "/api/auth" {
             let supplied: String
             if let obj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any], let t = obj["token"] as? String {
                 supplied = t.trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
-                supplied = extractToken(headers: headers, query: query)
+                supplied = extractToken(headers: headers, query: query, allowCookie: false)
             }
             guard constantTimeEquals(supplied, token) else {
                 sendHTTP(session, status: "401 Unauthorized", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"invalid token\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
