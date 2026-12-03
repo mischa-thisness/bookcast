@@ -3,16 +3,24 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
+/// Where the PWA is served from. When BookCast runs from an app bundle, only the bundle's own
+/// (signed) Resources are used: the page and the JavaScript that handles the token cannot be
+/// swapped by pointing BOOKCAST_RESOURCES or a working copy at other files. BOOKCAST_RESOURCES
+/// and the working-copy fallbacks apply only to a development binary such as .build/BookCast.
 func resolveResourcesDir() -> URL {
     let fm = FileManager.default
-    if let env = ProcessInfo.processInfo.environment["BOOKCAST_RESOURCES"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+    let env = ProcessInfo.processInfo.environment["BOOKCAST_RESOURCES"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if Bundle.main.bundleURL.pathExtension == "app", let res = Bundle.main.resourceURL {
+        if !env.isEmpty {
+            fputs("[BookCast] Ignoring BOOKCAST_RESOURCES: an app bundle serves only its own Resources\n", stderr)
+        }
+        return res
+    }
+    if !env.isEmpty {
         let u = URL(fileURLWithPath: (env as NSString).expandingTildeInPath)
         if fm.fileExists(atPath: u.appendingPathComponent("index.html").path) {
             return u
         }
-    }
-    if let res = Bundle.main.resourceURL, fm.fileExists(atPath: res.appendingPathComponent("index.html").path) {
-        return res
     }
     let execDir = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
     let candidates: [URL] = [
@@ -56,7 +64,7 @@ if cliArgs.contains("--help") || cliArgs.contains("-h") {
       BOOKCAST_TOKEN                     PWA/WebSocket auth token, at least 32 characters (fallback: ~/.config/bookcast/token)
       BOOKCAST_HOST_NAME                 Display hostname override (default: config host_name or macOS localizedName)
       BOOKCAST_CONFIG                    Path to config.json (default: ~/.config/bookcast/config.json)
-      BOOKCAST_RESOURCES                 Path to PWA Resources directory
+      BOOKCAST_RESOURCES                 PWA Resources directory (development binaries only; ignored inside an .app)
       BOOKCAST_AGENT_TOKEN               Bearer token for MCP and /api/v1/* (fallback: agent_remote_token, then ~/.config/bookcast/agent-token)
     """)
     exit(0)

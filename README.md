@@ -239,6 +239,8 @@ chmod +x scripts/build.sh
 open /Applications/BookCast.app
 ```
 
+`build.sh` signs the bundle with the hardened runtime (`codesign --options runtime`) and checks the signature and bundled PWA files before it finishes. The default signature is ad hoc, so macOS asks for Screen Recording and Accessibility again after each rebuild; set `BOOKCAST_SIGN_IDENTITY` to a Developer ID or other code-signing identity in your keychain to keep the grants across rebuilds. The installed app serves the PWA only from its own `Resources/`. Builds are not notarized.
+
 On first launch, BookCast generates two 256-bit tokens (mode `0600`) if they do not already exist: the PWA login in `~/.config/bookcast/token` (or `BOOKCAST_TOKEN`) and the agent API token in `~/.config/bookcast/agent-token` (or `BOOKCAST_AGENT_TOKEN` / `agent_remote_token`). Tokens must be at least 32 characters without spaces; BookCast refuses to start with a shorter PWA token, changes a token file that other users can read to mode `0600`, and refuses one owned by another user. `~/.config/antigravity-mesh/token` is no longer read.
 
 To replace a token (for example after losing a phone), run `/Applications/BookCast.app/Contents/MacOS/BookCast --rotate-token` for the PWA token, then restart BookCast (`launchctl kickstart -k gui/$(id -u)/dev.bookcast.app`) and enter the new token on each device; or `--rotate-token agent` for the agent token, which takes effect at once. Add `--show-token` to print the new value.
@@ -328,7 +330,7 @@ BookCast also refuses to run a `displayplacer` whose file or any parent director
 | `BOOKCAST_TOKEN` | `~/.config/bookcast/token` | PWA/WebSocket auth token (at least 32 characters). Never accepted on MCP & `/api/v1/*` |
 | `BOOKCAST_HOST_NAME` | `host_name` or macOS localized name | Display name shown in PWA header, title, and status JSON |
 | `BOOKCAST_CONFIG` | `~/.config/bookcast/config.json` | Custom config file path |
-| `BOOKCAST_RESOURCES` | Bundle `Resources/` | Override PWA static asset directory |
+| `BOOKCAST_RESOURCES` | Bundle `Resources/` | PWA static asset directory for a development binary (`.build/BookCast`). Ignored when BookCast runs from an app bundle, which serves only its own signed `Resources/` |
 | `BOOKCAST_ADAPTIVE_BITRATE` | `adaptive_bitrate` in config (`true`) | Set to `false` to keep the encoder at the configured bitrate instead of following viewer congestion feedback |
 | `BOOKCAST_AGENT_TOKEN` | `agent_remote_token` in config, then `~/.config/bookcast/agent-token` | Bearer token for MCP & `/api/v1/*` callers (at least 32 characters) |
 | `BOOKCAST_AGENT_ALLOWED_HOSTS` | `agent_allowed_hosts` in config (`*.ts.net`) | Comma-separated `Host` names (besides loopback) that MCP & `/api/v1/*` answer to; `*.suffix` matches sub-domains. Add the name you use if you reach the Mac by anything other than a `*.ts.net` name |
