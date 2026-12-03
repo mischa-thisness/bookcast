@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import http.server
+import ipaddress
 import json
 import math
 import os
@@ -395,6 +396,22 @@ def _float_arg(args: Dict[str, Any], key: str) -> Optional[float]:
     except Exception:
         return None
     return value if math.isfinite(value) else None
+
+
+def _cfg_int(cfg: Dict[str, Any], key: str, default: int) -> int:
+    """Config number for status output: a hand-edited non-number, NaN or huge value falls back to
+    the default (or is clamped) instead of raising."""
+    if isinstance(cfg.get(key), bool):
+        return default
+    value = _int_arg(cfg, key)
+    return default if value is None else value
+
+
+def _cfg_float(cfg: Dict[str, Any], key: str, default: float) -> float:
+    if isinstance(cfg.get(key), bool):
+        return default
+    value = _float_arg(cfg, key)
+    return default if value is None else max(-1_000_000_000.0, min(1_000_000_000.0, value))
 
 
 # ---------------------------------------------------------------------------
@@ -1012,14 +1029,14 @@ def build_standalone_status() -> Dict[str, Any]:
             "capture_active": False,
             "active_codec": str(cfg.get("default_codec", "h264")),
             "requested_codec": str(cfg.get("default_codec", "h264")),
-            "fps": int(cfg.get("default_fps", 60)),
-            "bitrate_mbps": float(cfg.get("default_bitrate_mbps", 10.0)),
-            "live_bitrate_mbps": float(cfg.get("default_bitrate_mbps", 10.0)),
+            "fps": _cfg_int(cfg, "default_fps", 60),
+            "bitrate_mbps": _cfg_float(cfg, "default_bitrate_mbps", 10.0),
+            "live_bitrate_mbps": _cfg_float(cfg, "default_bitrate_mbps", 10.0),
             "adaptive_bitrate": bool(cfg.get("adaptive_bitrate", True)),
             "sharp_text_2x": bool(cfg.get("default_sharp_text", False)),
             "audio_enabled": bool(cfg.get("default_audio_enabled", False)),
-            "configured_width": int(cfg.get("default_width", 1600)),
-            "configured_height": int(cfg.get("default_height", 900)),
+            "configured_width": _cfg_int(cfg, "default_width", 1600),
+            "configured_height": _cfg_int(cfg, "default_height", 900),
         },
         "virtual_display": {
             "active": False,
@@ -1061,14 +1078,14 @@ def build_standalone_encoder() -> Dict[str, Any]:
         "capture_active": False,
         "active_codec": str(cfg.get("default_codec", "h264")),
         "requested_codec": str(cfg.get("default_codec", "h264")),
-        "fps": int(cfg.get("default_fps", 60)),
-        "bitrate_mbps": float(cfg.get("default_bitrate_mbps", 10.0)),
-        "live_bitrate_mbps": float(cfg.get("default_bitrate_mbps", 10.0)),
+        "fps": _cfg_int(cfg, "default_fps", 60),
+        "bitrate_mbps": _cfg_float(cfg, "default_bitrate_mbps", 10.0),
+        "live_bitrate_mbps": _cfg_float(cfg, "default_bitrate_mbps", 10.0),
         "adaptive_bitrate": bool(cfg.get("adaptive_bitrate", True)),
         "sharp_text_2x": bool(cfg.get("default_sharp_text", False)),
         "audio_enabled": bool(cfg.get("default_audio_enabled", False)),
-        "configured_width": int(cfg.get("default_width", 1600)),
-        "configured_height": int(cfg.get("default_height", 900)),
+        "configured_width": _cfg_int(cfg, "default_width", 1600),
+        "configured_height": _cfg_int(cfg, "default_height", 900),
     }
 
 
@@ -1278,8 +1295,18 @@ def audit_summary(name: str, args: Dict[str, Any], ok: bool, payload: Dict[str, 
 
 def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     """Single entry point for MCP tools/call and the REST tool routes: marks untrusted fields and
-    writes an audit line to stderr. Mirrors BookCastAgentServer.executeTool in Swift."""
-    ok, raw = _dispatch_standalone_tool(name, args)
+    writes an audit line to stderr. Mirrors BookCastAgentServer.executeTool in Swift.
+    Never raises: bad argument types, a hung helper or a malformed config become an error result."""
+    if not isinstance(args, dict):
+        ok, raw = False, {"ok": False, "error": "invalid_arguments", "hint": "Tool arguments must be a JSON object."}
+        args = {}
+    else:
+        try:
+            ok, raw = _dispatch_standalone_tool(name, args)
+        except subprocess.TimeoutExpired:
+            ok, raw = False, {"ok": False, "error": "helper_timeout", "tool": name, "hint": "A helper program did not finish in time and was stopped."}
+        except Exception as e:  # noqa: BLE001 - one bad call must not end the server
+            ok, raw = False, {"ok": False, "error": "internal_error", "tool": name, "detail": type(e).__name__}
     payload = mark_untrusted(raw, name)
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
@@ -1513,12 +1540,34 @@ def read_standalone_resource(uri: str) -> Optional[str]:
     return None
 
 
-def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    method = str(req.get("method", ""))
+def handle_standalone_rpc(req: Any) -> Optional[Dict[str, Any]]:
+    """Answer one JSON-RPC request with the local engine. Never raises: malformed input gets a
+    JSON-RPC error instead of ending the stdio loop or the HTTP handler."""
+    if not isinstance(req, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected a JSON-RPC object"}}
+    try:
+        return _handle_standalone_rpc(req)
+    except Exception as e:  # noqa: BLE001
+        rid = req.get("id")
+        if "id" not in req or not isinstance(rid, (str, int, float)) or isinstance(rid, bool):
+            rid = None
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": f"Internal error ({type(e).__name__})"}}
+
+
+def _handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    method = req.get("method")
+    if not isinstance(method, str):
+        if "id" not in req:
+            return None
+        return {"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32600, "message": "Invalid Request: method must be a string"}}
     if "id" not in req or method.startswith("notifications/"):
         return None
     rid = req["id"]
-    params = req.get("params") or {}
+    params = req.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params: params must be an object"}}
 
     if not is_agent_mcp_enabled() and method not in ("initialize", "ping"):
         return {
@@ -1577,7 +1626,12 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown prompt: {pname}"}}
         return {"jsonrpc": "2.0", "id": rid, "result": prompt}
     if method == "tools/call":
-        ok, payload = execute_standalone_tool(str(params.get("name", "")), params.get("arguments") or {})
+        tool_args = params.get("arguments")
+        if tool_args is None:
+            tool_args = {}
+        if not isinstance(tool_args, dict):
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params: arguments must be an object"}}
+        ok, payload = execute_standalone_tool(str(params.get("name", "")), tool_args)
         content = [{"type": "text", "text": json.dumps(payload, indent=2)}]
         if "untrusted_fields" in payload:
             content.append({"type": "text", "text": UNTRUSTED_CONTENT_NOTICE})
@@ -1597,9 +1651,76 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 # Built-In Streamable HTTP MCP + REST API v1 + OpenAPI 3.1 + SSE Server
 # ---------------------------------------------------------------------------
 
+HTTP_REQUEST_TIMEOUT_SECONDS = 30
+HTTP_MAX_CONCURRENT_CONNECTIONS = 32
+
+
+def is_loopback_bind_host(host: str) -> bool:
+    h = host.strip().strip("[]").lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def http_bind_error(host: str, allow_remote_bind: bool, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Why --http must not bind this address, or None. A non-loopback address serves plain HTTP,
+    so the Bearer token would cross the network unencrypted: it needs --allow-remote-bind and a
+    dedicated agent token (BOOKCAST_AGENT_TOKEN or agent_remote_token), so the PWA/server token
+    is never the one exposed."""
+    if is_loopback_bind_host(host):
+        return None
+    if not allow_remote_bind:
+        return (
+            f"refusing to bind --host {host}: only loopback addresses are allowed by default because this server "
+            "speaks plain HTTP. Prefer keeping 127.0.0.1 and publishing it with `tailscale serve` (HTTPS). To bind "
+            "anyway, pass --allow-remote-bind and set a dedicated BOOKCAST_AGENT_TOKEN or agent_remote_token."
+        )
+    c = cfg if cfg is not None else load_config()
+    dedicated = os.environ.get("BOOKCAST_AGENT_TOKEN", "").strip() or str(c.get("agent_remote_token", "") or "").strip()
+    if not dedicated:
+        return (
+            f"refusing to bind --host {host}: --allow-remote-bind also needs a dedicated agent token "
+            "(BOOKCAST_AGENT_TOKEN or agent_remote_token in ~/.config/bookcast/config.json)."
+        )
+    return None
+
+
+class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    """ThreadingHTTPServer with a cap on concurrent connections: extra connections are closed at
+    once instead of each getting a thread. Combined with the handler's socket timeout, slow or idle
+    clients cannot pile up threads without limit."""
+
+    daemon_threads = True
+
+    def __init__(self, server_address: Any, handler_class: Any, max_connections: int = HTTP_MAX_CONCURRENT_CONNECTIONS) -> None:
+        self._connection_slots = threading.BoundedSemaphore(max(1, max_connections))
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._connection_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
+
+
 def make_http_handler(bind_port: int, session_id: str) -> type:
     class BookCastHTTPHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # Socket timeout for every read and write, so an idle or very slow client releases its thread
+        timeout = HTTP_REQUEST_TIMEOUT_SECONDS
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -1824,7 +1945,17 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
     return BookCastHTTPHandler
 
 
-def serve_http(host: str, port: int) -> int:
+def serve_http(host: str, port: int, allow_remote_bind: bool = False) -> int:
+    problem = http_bind_error(host, allow_remote_bind)
+    if problem:
+        sys.stderr.write(f"[bookcast-mcp] {problem}\n")
+        sys.stderr.flush()
+        return 2
+    if not is_loopback_bind_host(host):
+        sys.stderr.write(
+            f"[bookcast-mcp] WARNING: --host {host} serves plain HTTP; the Bearer token and all results cross the "
+            "network unencrypted. Use only on a network you trust, or keep 127.0.0.1 behind `tailscale serve`.\n"
+        )
     sid = "bookcast-py-" + uuid.uuid4().hex[:12]
     # Fail closed: make sure a bearer credential exists before the first request is served
     try:
@@ -1832,7 +1963,7 @@ def serve_http(host: str, port: int) -> int:
     except OSError as e:
         sys.stderr.write(f"[bookcast-mcp] Cannot create ~/.config/bookcast/token ({e}); set BOOKCAST_AGENT_TOKEN. All requests will be rejected.\n")
     handler = make_http_handler(port, sid)
-    httpd = http.server.ThreadingHTTPServer((host, port), handler)
+    httpd = BoundedThreadingHTTPServer((host, port), handler)
     actual_port = httpd.server_address[1]
     sys.stderr.write(
         f"[bookcast-mcp] Streamable HTTP MCP v{SERVER_VERSION} listening on http://{host}:{actual_port}/mcp "
@@ -2016,7 +2147,10 @@ def serve_stdio(local_fallback: bool = False) -> int:
         line = raw.strip()
         if not line:
             continue
-        resp = stdio_handle_line(line, local_fallback)
+        try:
+            resp = stdio_handle_line(line, local_fallback)
+        except Exception as e:  # noqa: BLE001 - keep serving after one bad message
+            resp = _rpc_error(None, -32603, f"Internal error ({type(e).__name__})")
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
@@ -2278,7 +2412,7 @@ def run_self_test() -> int:
 
             # 4. Ephemeral Streamable HTTP server smoke test (port 0)
             sid = "selftest-" + uuid.uuid4().hex[:8]
-            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(0, sid))
+            httpd = BoundedThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(0, sid))
             ephemeral_port = httpd.server_address[1]
             # Rebind handler with actual port for accurate manifest/OpenAPI URLs
             httpd.RequestHandlerClass = make_http_handler(ephemeral_port, sid)
@@ -2530,6 +2664,74 @@ def run_self_test() -> int:
                         else:
                             os.environ[k] = v
 
+                # Malformed input and config never take the server down
+                for bad_req, label in (
+                    ([1, 2], "a JSON array"),
+                    ({"jsonrpc": "2.0", "id": 90, "method": 5}, "a non-string method"),
+                    ({"jsonrpc": "2.0", "id": 91, "method": "tools/call", "params": [1]}, "non-object params"),
+                    ({"jsonrpc": "2.0", "id": 92, "method": "tools/call", "params": {"name": "bookcast_status", "arguments": ["x"]}}, "non-object arguments"),
+                    ({"jsonrpc": "2.0", "id": 93, "method": "resources/read", "params": "bookcast://status"}, "string params"),
+                ):
+                    bad_resp = handle_standalone_rpc(bad_req)
+                    _assert(bad_resp is not None and "error" in bad_resp and bad_resp["error"]["code"] in (-32600, -32602), f"JSON-RPC request with {label} gets an error object")
+                bad_args_ok, bad_args_payload = execute_standalone_tool("bookcast_config", ["action", "set"])  # type: ignore[arg-type]
+                _assert(not bad_args_ok and bad_args_payload["error"] == "invalid_arguments", "non-object tool arguments are refused, not raised")
+                crash_ok, crash_payload = execute_standalone_tool("bookcast_display_preset", {"action": "save", "preset": "desk", "args": [None]})
+                _assert(not crash_ok and crash_payload["error"] == "missing_args", "non-string preset args are refused")
+                weird_cfg = load_config()
+                saved_numbers = {k: weird_cfg.get(k) for k in ("default_fps", "default_bitrate_mbps", "default_width", "default_height")}
+                weird_cfg.update({"default_fps": "fast", "default_bitrate_mbps": [10], "default_width": 1e400, "default_height": None})
+                save_config(weird_cfg)
+                weird_status = handle_standalone_rpc({"jsonrpc": "2.0", "id": 94, "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}})
+                weird_stream = weird_status["result"]["structuredContent"]["stream"] if "result" in weird_status else {}
+                _assert(
+                    "result" in weird_status and not weird_status["result"]["isError"]
+                    and weird_stream.get("fps") == 60 and weird_stream.get("bitrate_mbps") == 10.0 and weird_stream.get("configured_height") == 900,
+                    "status survives non-numeric config values (defaults used)",
+                )
+                enc_resp = handle_standalone_rpc({"jsonrpc": "2.0", "id": 95, "method": "resources/read", "params": {"uri": "bookcast://encoder"}})
+                _assert("result" in enc_resp, "encoder resource survives non-numeric config values")
+                weird_cfg.update(saved_numbers)
+                save_config(weird_cfg)
+
+                # --http binds loopback only unless explicitly allowed with a dedicated agent token
+                _assert(
+                    all(http_bind_error(h, False) is None for h in ("127.0.0.1", "localhost", "::1", "[::1]", "127.0.0.2")),
+                    "--http accepts loopback bind addresses",
+                )
+                _assert(http_bind_error("0.0.0.0", False) is not None and http_bind_error("192.0.2.10", False) is not None, "--http refuses a non-loopback bind by default")
+                saved_agent_env = os.environ.pop("BOOKCAST_AGENT_TOKEN", None)
+                try:
+                    _assert(http_bind_error("0.0.0.0", True, {"agent_remote_token": ""}) is not None, "--allow-remote-bind still needs a dedicated agent token")
+                    _assert(http_bind_error("0.0.0.0", True, {"agent_remote_token": "x" * 32}) is None, "--allow-remote-bind with agent_remote_token is allowed")
+                finally:
+                    if saved_agent_env is not None:
+                        os.environ["BOOKCAST_AGENT_TOKEN"] = saved_agent_env
+                _assert(httpd.RequestHandlerClass.timeout == HTTP_REQUEST_TIMEOUT_SECONDS, "HTTP handler sets a socket timeout")
+
+                # Connection cap: past the limit, new connections are closed instead of getting a thread
+                capped = BoundedThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(0, sid), max_connections=1)
+                capped_port = capped.server_address[1]
+                capped_thread = threading.Thread(target=capped.serve_forever, daemon=True)
+                capped_thread.start()
+                try:
+                    holder = socket.create_connection(("127.0.0.1", capped_port), timeout=3)
+                    time.sleep(0.3)
+                    refused = False
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{capped_port}/health", timeout=3) as r:
+                            r.read()
+                    except Exception:
+                        refused = True
+                    holder.close()
+                    time.sleep(0.3)
+                    with urllib.request.urlopen(f"http://127.0.0.1:{capped_port}/health", timeout=3) as r:
+                        served_after = r.status == 200
+                    _assert(refused and served_after, "connections over the cap are closed; capacity returns when a client leaves")
+                finally:
+                    capped.shutdown()
+                    capped.server_close()
+
                 # Check master kill switch agent_mcp_enabled=false -> 503
                 disabled_cfg = load_config()
                 disabled_cfg["agent_mcp_enabled"] = False
@@ -2565,7 +2767,12 @@ def run_self_test() -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description="BookCast Universal Zero-Dependency MCP Server (Stdio + Streamable HTTP)")
     parser.add_argument("--http", action="store_true", help="Run Streamable HTTP MCP + REST v1 + OpenAPI + SSE server")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind address for --http mode (default: 127.0.0.1)")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address for --http mode (default: 127.0.0.1; other addresses need --allow-remote-bind)")
+    parser.add_argument(
+        "--allow-remote-bind",
+        action="store_true",
+        help="--http: allow a non-loopback --host (plain HTTP; also requires BOOKCAST_AGENT_TOKEN or agent_remote_token)",
+    )
     parser.add_argument("--port", type=int, default=0, help="Bind port for --http mode (default: BOOKCAST_PORT or 18790)")
     parser.add_argument(
         "--print-config",
@@ -2589,7 +2796,7 @@ def main() -> None:
     if args.self_test:
         sys.exit(run_self_test())
     if args.http:
-        sys.exit(serve_http(args.host, port))
+        sys.exit(serve_http(args.host, port, allow_remote_bind=args.allow_remote_bind))
     sys.exit(serve_stdio(local_fallback=args.local_fallback))
 
 
