@@ -328,7 +328,7 @@ If `config.json` exists but cannot be parsed (for example a trailing comma left 
 
 ### Setting Up Custom `displayplacer` Presets
 
-Run `displayplacer list` on your Mac to inspect your persistent screen IDs and current layout command, then paste the display spec arguments into `display_presets.phone.args` and `display_presets.desk.args` (or save them via `bookcast_display_preset(action="save", ...)`). BookCast automatically filters presets to whichever monitors are currently connected across docked, undocked, and clamshell states.
+Run `displayplacer list` on your Mac to inspect your persistent screen IDs and current layout command, then paste the display spec arguments into `display_presets.phone.args` and `display_presets.desk.args` (or save them via `bookcast_display_preset(action="save", ...)`). BookCast automatically filters presets to whichever monitors are currently connected across docked, undocked, and clamshell states. With no saved arguments, `phone` switches the main display to 1920x1080 at 60 Hz, and `desk` puts back the layout that was in place before BookCast first applied a preset (remembered in memory until BookCast quits; quitting does not restore it). The `phone` fallback runs only when BookCast can read and remember the current layout.
 
 Preset arguments are validated before they are saved and again before they run: each entry must be a single display spec that starts with `id:` and contains only the `displayplacer` tokens `id`, `res`, `hz`, `color_depth`, `enabled`, `scaling`, `origin`, `degree`, `mode`, and `quiet`. Anything else is rejected (`invalid_preset_args`), and `apply` runs saved presets only.
 
