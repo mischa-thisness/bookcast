@@ -71,6 +71,28 @@ final class AgentAuthTests: XCTestCase {
         XCTAssertEqual(evaluate(["origin": ""]).status, 401)
     }
 
+    func testForwardingHeadersNeitherGrantNorDenyAccess() {
+        // Trust is never inferred from proxy headers (or their absence): a raw TCP forwarder that
+        // adds none of them must still need the bearer, and a proxied caller with it is accepted.
+        let forwarding: [[String: String]] = [
+            [:],
+            ["x-forwarded-for": "100.64.0.20"],
+            ["forwarded": "for=100.64.0.20"],
+            ["x-real-ip": "100.64.0.20"],
+            ["tailscale-user-login": "user@example.com"],
+            ["x-forwarded-host": "example.invalid"],
+        ]
+        for extra in forwarding {
+            let without = evaluate(extra)
+            XCTAssertFalse(without.allowed, "headers \(extra) must not stand in for a bearer token")
+            XCTAssertEqual(without.status, 401)
+
+            var withToken = extra
+            withToken["authorization"] = "Bearer \(serverToken)"
+            XCTAssertTrue(evaluate(withToken).allowed, "headers \(extra) must not block a valid bearer token")
+        }
+    }
+
     func testAgentTokenReplacesTheServerTokenWhenConfigured() {
         let withAgentToken = evaluate(["authorization": "Bearer \(agentToken)"], agentRemoteToken: agentToken)
         XCTAssertTrue(withAgentToken.allowed)
