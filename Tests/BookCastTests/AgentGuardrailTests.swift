@@ -6,7 +6,7 @@ import XCTest
 /// process. The server reads the shared config store, so each test points `BOOKCAST_CONFIG`
 /// at its own scratch file.
 final class AgentGuardrailTests: XCTestCase {
-    private let token = "guardrail-test-token"
+    private let token = "guardrail-test-token-0123456789abcdef"
     private var env: EnvironmentGuard!
     private var scratch: TemporaryDirectory!
     private var configURL: URL!
@@ -25,13 +25,15 @@ final class AgentGuardrailTests: XCTestCase {
         scratch = try TemporaryDirectory()
         configURL = scratch.url.appendingPathComponent("config.json")
         env.set("BOOKCAST_CONFIG", configURL.path)
+        // The agent credential (never the PWA token); set in the environment so no file is read
+        env.set("BOOKCAST_AGENT_TOKEN", token)
+        AuthFailureThrottle.agent.reset()
         // Drop anything the shared store cached from an earlier test's config file
         _ = BookCastConfigStore.shared.loadRaw(forceReload: true)
 
         broadcastCount = 0
         server = BookCastAgentServer(
             port: 18790,
-            serverAuthToken: token,
             tokenSource: "test",
             resourceDir: scratch.url,
             capture: CaptureEngine(),
@@ -45,6 +47,7 @@ final class AgentGuardrailTests: XCTestCase {
 
     override func tearDown() {
         server = nil
+        AuthFailureThrottle.agent.reset()
         env.restore()
         scratch.remove()
         _ = BookCastConfigStore.shared.loadRaw(forceReload: true)
@@ -121,11 +124,23 @@ final class AgentGuardrailTests: XCTestCase {
         }
     }
 
-    func testAgentTokenFromConfigReplacesTheServerToken() throws {
-        try writeJSON(["agent_remote_token": "separate-agent-token"], to: configURL)
-        XCTAssertEqual(try call("DELETE", "mcp").status, 401, "the server token no longer works")
-        let response = try call("DELETE", "mcp", headers: ["authorization": "Bearer separate-agent-token"])
+    func testAgentTokenFromConfigIsUsedWhenTheEnvironmentHasNone() throws {
+        env.set("BOOKCAST_AGENT_TOKEN", nil)
+        try writeJSON(["agent_remote_token": "separate-agent-token-0123456789abcdef"], to: configURL)
+        XCTAssertEqual(try call("DELETE", "mcp").status, 401, "a token that is not the configured one does not work")
+        let response = try call("DELETE", "mcp", headers: ["authorization": "Bearer separate-agent-token-0123456789abcdef"])
         XCTAssertEqual(response.status, 204)
+    }
+
+    func testRepeatedWrongTokensAreThrottledEvenForTheRightOne() throws {
+        for _ in 0..<AuthFailureThrottle.agent.maxFailures {
+            _ = try call("GET", "api/v1/status", headers: ["authorization": "Bearer wrong-token"])
+        }
+        let throttled = try call("DELETE", "mcp")
+        XCTAssertEqual(throttled.status, 429)
+        XCTAssertEqual(throttled.json["error"] as? String, "too_many_failed_attempts")
+        AuthFailureThrottle.agent.reset()
+        XCTAssertEqual(try call("DELETE", "mcp").status, 204)
     }
 
     // MARK: - Kill switch
@@ -369,8 +384,9 @@ final class AgentGuardrailTests: XCTestCase {
     }
 
     func testConfigReadRedactsTheAgentToken() throws {
-        try writeJSON(["agent_remote_token": "separate-agent-token", "host_name": "Studio Mac"], to: configURL)
-        let response = try call("GET", "api/v1/config", headers: ["authorization": "Bearer separate-agent-token"])
+        env.set("BOOKCAST_AGENT_TOKEN", nil)
+        try writeJSON(["agent_remote_token": "separate-agent-token-0123456789abcdef", "host_name": "Studio Mac"], to: configURL)
+        let response = try call("GET", "api/v1/config", headers: ["authorization": "Bearer separate-agent-token-0123456789abcdef"])
         XCTAssertEqual(response.status, 200)
         let config = try XCTUnwrap(response.json["config"] as? [String: Any])
         XCTAssertEqual(config["agent_remote_token"] as? String, "***REDACTED***")

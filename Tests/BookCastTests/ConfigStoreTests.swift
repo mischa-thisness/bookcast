@@ -157,6 +157,23 @@ final class ConfigStoreTests: XCTestCase {
         store.update { $0["default_fps"] = 30 }
         XCTAssertEqual(try readJSON(at: nested)["default_fps"] as? Int, 30)
         XCTAssertEqual(try posixPermissions(of: nested), 0o600)
+        XCTAssertEqual(try posixPermissions(of: nested.deletingLastPathComponent()), 0o700, "a new config directory is owner-only")
+    }
+
+    func testAnExistingDirectoryPickedForTheConfigIsLeftAlone() throws {
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scratch.url.path)
+        makeStore().update { $0["default_fps"] = 30 }
+        XCTAssertEqual(try posixPermissions(of: scratch.url), 0o755, "only BookCast's own directory is tightened")
+        XCTAssertEqual(try posixPermissions(of: configURL), 0o600)
+    }
+
+    func testAConfigFileOtherUsersCanReadIsTightenedOnLoad() throws {
+        try writeJSON(["agent_remote_token": String(repeating: "c3", count: 20)], to: configURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: configURL.path)
+        let store = makeStore()
+        XCTAssertEqual(store.agentRemoteToken(), String(repeating: "c3", count: 20))
+        XCTAssertEqual(try posixPermissions(of: configURL), 0o600)
+        XCTAssertNil(store.checkConfigFilePermissions(configURL))
     }
 
     // MARK: - Redaction

@@ -4,17 +4,18 @@ import XCTest
 /// Truth table for the agent API auth policy (MCP, REST v1, SSE, OpenAPI, manifest).
 /// Mirrors the HTTP assertions in `python3 mcp/bookcast_mcp.py --self-test`.
 final class AgentAuthTests: XCTestCase {
-    private let serverToken = "server-token-for-tests"
-    private let agentToken = "agent-token-for-tests"
+    /// The agent credential the policy expects (BOOKCAST_AGENT_TOKEN / agent_remote_token / agent-token file).
+    private let validToken = "agent-token-for-tests-0123456789abcdef"
+    /// The PWA token, which agent routes must never accept.
+    private let pwaToken = "pwa-token-for-tests-0123456789abcdef"
 
     private func evaluate(
         _ headers: [String: String],
-        agentRemoteToken: String = ""
+        agentToken: String? = nil
     ) -> (allowed: Bool, status: Int, error: String, hint: String) {
         BookCastAgentServer.evaluateAgentAuth(
             headers: headers,
-            serverAuthToken: serverToken,
-            agentRemoteToken: agentRemoteToken
+            agentToken: agentToken ?? validToken
         )
     }
 
@@ -27,19 +28,19 @@ final class AgentAuthTests: XCTestCase {
     }
 
     func testValidServerTokenIsAccepted() {
-        let result = evaluate(["authorization": "Bearer \(serverToken)"])
+        let result = evaluate(["authorization": "Bearer \(validToken)"])
         XCTAssertTrue(result.allowed)
         XCTAssertEqual(result.status, 200)
         XCTAssertEqual(result.error, "")
     }
 
     func testBearerSchemeIsCaseInsensitiveAndTokenIsTrimmed() {
-        XCTAssertTrue(evaluate(["authorization": "bearer \(serverToken)"]).allowed)
-        XCTAssertTrue(evaluate(["authorization": "BEARER   \(serverToken)  "]).allowed)
+        XCTAssertTrue(evaluate(["authorization": "bearer \(validToken)"]).allowed)
+        XCTAssertTrue(evaluate(["authorization": "BEARER   \(validToken)  "]).allowed)
     }
 
     func testWrongTokenIsRejectedWith401() {
-        for wrong in ["nope", serverToken + "x", String(serverToken.dropLast()), serverToken.uppercased()] {
+        for wrong in ["nope", validToken + "x", String(validToken.dropLast()), validToken.uppercased()] {
             let result = evaluate(["authorization": "Bearer \(wrong)"])
             XCTAssertFalse(result.allowed, "token '\(wrong)' must not be accepted")
             XCTAssertEqual(result.status, 401)
@@ -48,7 +49,7 @@ final class AgentAuthTests: XCTestCase {
     }
 
     func testOtherAuthSchemesAndEmptyBearerCountAsMissing() {
-        for value in ["Basic dXNlcjpwYXNz", "Token \(serverToken)", serverToken, "Bearer ", "Bearer    "] {
+        for value in ["Basic dXNlcjpwYXNz", "Token \(validToken)", validToken, "Bearer ", "Bearer    "] {
             let result = evaluate(["authorization": value])
             XCTAssertFalse(result.allowed, "Authorization '\(value)' must not be accepted")
             XCTAssertEqual(result.status, 401)
@@ -58,7 +59,7 @@ final class AgentAuthTests: XCTestCase {
 
     func testBrowserOriginIsRejectedWith403EvenWithAValidToken() {
         for origin in ["https://evil.example", "http://127.0.0.1:18790", "null"] {
-            let result = evaluate(["origin": origin, "authorization": "Bearer \(serverToken)"])
+            let result = evaluate(["origin": origin, "authorization": "Bearer \(validToken)"])
             XCTAssertFalse(result.allowed, "Origin '\(origin)' must be rejected")
             XCTAssertEqual(result.status, 403)
             XCTAssertEqual(result.error, "browser_origin_forbidden")
@@ -67,7 +68,7 @@ final class AgentAuthTests: XCTestCase {
     }
 
     func testBlankOriginHeaderIsNotTreatedAsABrowser() {
-        XCTAssertTrue(evaluate(["origin": "   ", "authorization": "Bearer \(serverToken)"]).allowed)
+        XCTAssertTrue(evaluate(["origin": "   ", "authorization": "Bearer \(validToken)"]).allowed)
         XCTAssertEqual(evaluate(["origin": ""]).status, 401)
     }
 
@@ -88,13 +89,13 @@ final class AgentAuthTests: XCTestCase {
             XCTAssertEqual(without.status, 401)
 
             var withToken = extra
-            withToken["authorization"] = "Bearer \(serverToken)"
+            withToken["authorization"] = "Bearer \(validToken)"
             XCTAssertTrue(evaluate(withToken).allowed, "headers \(extra) must not block a valid bearer token")
         }
     }
 
     func testLoopbackAndAllowedHostsAreAccepted() {
-        let good = "Bearer \(serverToken)"
+        let good = "Bearer \(validToken)"
         for host in ["127.0.0.1:18790", "127.0.0.1", "localhost:18790", "LOCALHOST.", "[::1]:18790", "[::1]",
                      "mac.example-tailnet.ts.net", "mac.example-tailnet.ts.net:8444"] {
             XCTAssertTrue(evaluate(["host": host, "authorization": good]).allowed, "Host '\(host)' must be accepted")
@@ -105,7 +106,7 @@ final class AgentAuthTests: XCTestCase {
     func testForeignHostIsRejectedWith403EvenWithAValidToken() {
         for host in ["evil.example", "evil.example:18790", "127.0.0.1.evil.example", "ts.net", "evilts.net",
                      "localhost.evil.example", "[::1", "127.0.0.1:abc", "127.0.0.1:", "a b", "::1"] {
-            let result = evaluate(["host": host, "authorization": "Bearer \(serverToken)"])
+            let result = evaluate(["host": host, "authorization": "Bearer \(validToken)"])
             XCTAssertFalse(result.allowed, "Host '\(host)' must be rejected")
             XCTAssertEqual(result.status, 403)
             XCTAssertEqual(result.error, "host_not_allowed")
@@ -113,55 +114,57 @@ final class AgentAuthTests: XCTestCase {
     }
 
     func testConfiguredAllowedHostsReplaceTheDefault() {
-        let headers = ["host": "bookcast.example.internal", "authorization": "Bearer \(serverToken)"]
+        let headers = ["host": "bookcast.example.internal", "authorization": "Bearer \(validToken)"]
         XCTAssertFalse(evaluate(headers).allowed)
         let exact = BookCastAgentServer.evaluateAgentAuth(
-            headers: headers, serverAuthToken: serverToken, agentRemoteToken: "",
+            headers: headers, agentToken: validToken,
             allowedHosts: ["bookcast.example.internal"])
         XCTAssertTrue(exact.allowed)
         let wildcard = BookCastAgentServer.evaluateAgentAuth(
-            headers: headers, serverAuthToken: serverToken, agentRemoteToken: "",
+            headers: headers, agentToken: validToken,
             allowedHosts: ["*.example.internal"])
         XCTAssertTrue(wildcard.allowed)
         let noTailnet = BookCastAgentServer.evaluateAgentAuth(
-            headers: ["host": "mac.example-tailnet.ts.net", "authorization": "Bearer \(serverToken)"],
-            serverAuthToken: serverToken, agentRemoteToken: "", allowedHosts: [])
+            headers: ["host": "mac.example-tailnet.ts.net", "authorization": "Bearer \(validToken)"],
+            agentToken: validToken, allowedHosts: [])
         XCTAssertFalse(noTailnet.allowed, "an empty list leaves only loopback names")
         XCTAssertTrue(BookCastAgentServer.evaluateAgentAuth(
-            headers: ["host": "localhost:18790", "authorization": "Bearer \(serverToken)"],
-            serverAuthToken: serverToken, agentRemoteToken: "", allowedHosts: []).allowed)
+            headers: ["host": "localhost:18790", "authorization": "Bearer \(validToken)"],
+            agentToken: validToken, allowedHosts: []).allowed)
     }
 
     func testBrowserFetchMetadataIsRejectedWith403() {
         for site in ["same-origin", "same-site", "cross-site", "Cross-Site"] {
-            let result = evaluate(["sec-fetch-site": site, "host": "127.0.0.1:18790", "authorization": "Bearer \(serverToken)"])
+            let result = evaluate(["sec-fetch-site": site, "host": "127.0.0.1:18790", "authorization": "Bearer \(validToken)"])
             XCTAssertFalse(result.allowed, "Sec-Fetch-Site '\(site)' must be rejected")
             XCTAssertEqual(result.status, 403)
             XCTAssertEqual(result.error, "browser_fetch_forbidden")
         }
-        XCTAssertTrue(evaluate(["sec-fetch-site": "none", "authorization": "Bearer \(serverToken)"]).allowed)
+        XCTAssertTrue(evaluate(["sec-fetch-site": "none", "authorization": "Bearer \(validToken)"]).allowed)
     }
 
-    func testAgentTokenReplacesTheServerTokenWhenConfigured() {
-        let withAgentToken = evaluate(["authorization": "Bearer \(agentToken)"], agentRemoteToken: agentToken)
-        XCTAssertTrue(withAgentToken.allowed)
+    func testThePwaTokenIsNeverAnAgentCredential() {
+        let withPwaToken = evaluate(["authorization": "Bearer \(pwaToken)"])
+        XCTAssertFalse(withPwaToken.allowed, "agent routes take the agent token only, never the PWA token")
+        XCTAssertEqual(withPwaToken.status, 401)
+        XCTAssertEqual(withPwaToken.error, "invalid_bearer_token")
+    }
 
-        let withServerToken = evaluate(["authorization": "Bearer \(serverToken)"], agentRemoteToken: agentToken)
-        XCTAssertFalse(withServerToken.allowed, "the server token is no longer valid on agent routes")
-        XCTAssertEqual(withServerToken.status, 401)
-        XCTAssertEqual(withServerToken.error, "invalid_bearer_token")
-
-        let agentTokenNotConfigured = evaluate(["authorization": "Bearer \(agentToken)"])
-        XCTAssertFalse(agentTokenNotConfigured.allowed)
+    func testAWeakConfiguredAgentTokenBlocksTheApi() {
+        for weak in ["short", String(repeating: "a", count: AuthTokenFile.minimumLength - 1), "spaced token " + String(repeating: "b", count: 40)] {
+            let result = evaluate(["authorization": "Bearer \(weak)"], agentToken: weak)
+            XCTAssertFalse(result.allowed, "agent token '\(weak)' is too weak to authenticate anything")
+            XCTAssertEqual(result.status, 503)
+            XCTAssertEqual(result.error, "agent_token_too_weak")
+        }
     }
 
     func testNothingIsAcceptedWhenNoCredentialIsConfigured() {
         // Fail closed: an empty expected token never matches, whatever the caller sends
-        for value in ["Bearer ", "Bearer x", "Bearer \(serverToken)"] {
+        for value in ["Bearer ", "Bearer x", "Bearer \(validToken)"] {
             let result = BookCastAgentServer.evaluateAgentAuth(
                 headers: ["authorization": value],
-                serverAuthToken: "",
-                agentRemoteToken: ""
+                agentToken: ""
             )
             XCTAssertFalse(result.allowed, "Authorization '\(value)' must not be accepted")
             XCTAssertEqual(result.status, 401)

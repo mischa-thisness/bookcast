@@ -23,6 +23,7 @@
       "args": []
     }
   },
+  "remote_view_only": false,
   "agent_mcp_enabled": true,
   "agent_allow_input": false,
   "agent_allow_clipboard_read": false,

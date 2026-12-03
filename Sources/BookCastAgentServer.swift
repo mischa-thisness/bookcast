@@ -20,7 +20,6 @@ final class BookCastAgentServer: @unchecked Sendable {
     ]
 
     private let port: UInt16
-    private let serverAuthToken: String
     private let tokenSource: String
     private let resourceDir: URL
     private let capture: CaptureEngine
@@ -33,7 +32,6 @@ final class BookCastAgentServer: @unchecked Sendable {
 
     init(
         port: UInt16,
-        serverAuthToken: String,
         tokenSource: String,
         resourceDir: URL,
         capture: CaptureEngine,
@@ -44,7 +42,6 @@ final class BookCastAgentServer: @unchecked Sendable {
         stateBroadcastHandler: @escaping () -> Void
     ) {
         self.port = port
-        self.serverAuthToken = serverAuthToken
         self.tokenSource = tokenSource
         self.resourceDir = resourceDir
         self.capture = capture
@@ -136,29 +133,37 @@ final class BookCastAgentServer: @unchecked Sendable {
     }
 
     /// Placeholder printed by `--mcp-config` when the real credential is not requested.
-    static let tokenPlaceholder = "<contents of ~/.config/bookcast/token>"
+    static let tokenPlaceholder = "<contents of ~/.config/bookcast/agent-token>"
 
     /// Every agent route (MCP, REST v1, SSE, OpenAPI, manifest) requires a bearer credential,
     /// including direct loopback callers: 127.0.0.1 is shared by every local user and process,
     /// so the peer address is never treated as proof of identity.
-    /// Accepted credential: `agent_remote_token` / `BOOKCAST_AGENT_TOKEN` when configured,
-    /// otherwise the server token (`BOOKCAST_TOKEN` or `~/.config/bookcast/token`, mode 0600).
+    /// Accepted credential: `BOOKCAST_AGENT_TOKEN`, else `agent_remote_token`, else
+    /// `~/.config/bookcast/agent-token` (mode 0600). The PWA token is never accepted here.
+    /// Wrong tokens count towards `AuthFailureThrottle.agent`; past its limit requests get 429.
     func authorizeAgentRequest(remoteHost: String, headers: [String: String]) -> (allowed: Bool, status: Int, error: String, hint: String) {
-        Self.evaluateAgentAuth(
+        let throttle = AuthFailureThrottle.agent
+        if throttle.isLocked() {
+            return (false, 429, "too_many_failed_attempts", "Too many requests with a wrong Bearer token; try again in a minute.")
+        }
+        let result = Self.evaluateAgentAuth(
             headers: headers,
-            serverAuthToken: serverAuthToken,
-            agentRemoteToken: BookCastConfigStore.shared.agentRemoteToken(),
+            agentToken: BookCastConfigStore.shared.agentCredential()?.value ?? "",
             allowedHosts: BookCastConfigStore.shared.agentAllowedHosts()
         )
+        if result.error == "invalid_bearer_token" {
+            throttle.recordFailure()
+        }
+        return result
     }
 
     /// The agent auth policy as a pure function of its inputs so it can be unit-tested.
     /// `headers` must use lower-cased names (as produced by `HTTPRequestParser`).
-    /// Order: browser Origin, browser fetch metadata, Host allow-list, then the bearer token.
+    /// Order: browser Origin, browser fetch metadata, Host allow-list, token strength, then the
+    /// bearer token. An empty `agentToken` never matches anything (fail closed).
     static func evaluateAgentAuth(
         headers: [String: String],
-        serverAuthToken: String,
-        agentRemoteToken: String,
+        agentToken: String,
         allowedHosts: [String] = BookCastConfigStore.defaultAgentAllowedHosts
     ) -> (allowed: Bool, status: Int, error: String, hint: String) {
         if isBrowserOriginPresent(headers) {
@@ -173,7 +178,9 @@ final class BookCastAgentServer: @unchecked Sendable {
             return (false, 403, "host_not_allowed", "The Host header must be 127.0.0.1, localhost or [::1], or match agent_allowed_hosts (default *.ts.net) in ~/.config/bookcast/config.json on the Mac.")
         }
 
-        let expected = agentRemoteToken.isEmpty ? serverAuthToken : agentRemoteToken
+        if !agentToken.isEmpty, AuthTokenFile.validationProblem(agentToken) != nil {
+            return (false, 503, "agent_token_too_weak", "The configured agent token is shorter than \(AuthTokenFile.minimumLength) characters or contains spaces. On the Mac, set a longer BOOKCAST_AGENT_TOKEN / agent_remote_token, or clear them and run BookCast --rotate-token agent.")
+        }
 
         var suppliedBearer = ""
         if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
@@ -185,13 +192,13 @@ final class BookCastAgentServer: @unchecked Sendable {
                 false,
                 401,
                 "bearer_token_required",
-                "Every request needs Authorization: Bearer <token>, including local ones. Use agent_remote_token (or BOOKCAST_AGENT_TOKEN) when configured, otherwise the contents of ~/.config/bookcast/token."
+                "Every request needs Authorization: Bearer <agent token>, including local ones: BOOKCAST_AGENT_TOKEN or agent_remote_token when configured, otherwise the contents of ~/.config/bookcast/agent-token (the PWA token is not accepted here)."
             )
         }
 
         // Constant-time comparison (also false when either side is empty)
-        guard constantTimeEquals(suppliedBearer, expected) else {
-            return (false, 401, "invalid_bearer_token", "Authorization Bearer token is invalid.")
+        guard constantTimeEquals(suppliedBearer, agentToken) else {
+            return (false, 401, "invalid_bearer_token", "Authorization Bearer token is invalid. Agent routes take the agent token (~/.config/bookcast/agent-token), not the PWA token.")
         }
         return (true, 200, "", "")
     }
@@ -214,7 +221,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 ]
             ]
         case "stdio", "claude", "python":
-            // The stdio proxy reads the credential itself (env or ~/.config/bookcast/token)
+            // The stdio proxy reads the credential itself (env, config or ~/.config/bookcast/agent-token)
             obj = [
                 "mcpServers": [
                     "bookcast": [
@@ -462,6 +469,10 @@ final class BookCastAgentServer: @unchecked Sendable {
 
     /// Most characters of clipboard text one `bookcast_clipboard(action="get")` returns.
     static let maxClipboardReadChars = 16_384
+    /// Most characters of text one input call may type (agent API and the PWA WebSocket alike).
+    static let maxInputTextChars = 4096
+    /// Largest clipboard text, in UTF-8 bytes, one write may set (agent API and the PWA WebSocket alike).
+    static let maxClipboardWriteBytes = 262_144
     /// Longest `host_name` the agent API stores.
     static let maxHostNameChars = 64
     /// Longest display name returned in status and display snapshots.
@@ -789,8 +800,8 @@ final class BookCastAgentServer: @unchecked Sendable {
             guard let text = args["text"] as? String else {
                 return (false, ["ok": false, "error": "missing_text", "hint": "Provide 'text' string for clipboard set."])
             }
-            guard text.utf8.count <= 262_144 else {
-                return (false, ["ok": false, "error": "payload_too_large", "max_bytes": 262_144])
+            guard text.utf8.count <= Self.maxClipboardWriteBytes else {
+                return (false, ["ok": false, "error": "payload_too_large", "max_bytes": Self.maxClipboardWriteBytes])
             }
             input.setClipboard(text)
             return (true, ["ok": true, "action": "set", "length": text.count])
@@ -890,8 +901,8 @@ final class BookCastAgentServer: @unchecked Sendable {
             guard let text = args["text"] as? String, !text.isEmpty else {
                 return (false, ["ok": false, "error": "missing_text"])
             }
-            guard text.count <= 4096 else {
-                return (false, ["ok": false, "error": "text_too_long", "max_chars": 4096])
+            guard text.count <= Self.maxInputTextChars else {
+                return (false, ["ok": false, "error": "text_too_long", "max_chars": Self.maxInputTextChars])
             }
             input.sendText(text)
             return (true, ["ok": true, "action": "text", "length": text.count])

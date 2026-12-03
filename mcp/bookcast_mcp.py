@@ -5,11 +5,15 @@ bookcast_mcp.py — Universal Zero-Dependency MCP Server (Stdio + Streamable HTT
 Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, and Linux:
   1. Fast Path (Live BookCast.app): Proxies MCP JSON-RPC 2.0 directly to the embedded Streamable HTTP
      MCP server inside BookCast.app at http://127.0.0.1:18790/mcp. Every request carries
-     Authorization: Bearer <token>: BOOKCAST_AGENT_TOKEN / BOOKCAST_TOKEN when set, otherwise (local
-     app only) agent_remote_token or ~/.config/bookcast/token. For a remote host set BOOKCAST_URL
+     Authorization: Bearer <agent token>: BOOKCAST_AGENT_TOKEN when set, otherwise (local app only)
+     agent_remote_token or ~/.config/bookcast/agent-token. The PWA token (BOOKCAST_TOKEN,
+     ~/.config/bookcast/token) is never used for the agent API. For a remote host set BOOKCAST_URL
      together with BOOKCAST_AGENT_TOKEN; the on-disk token is never sent to a BOOKCAST_URL host.
-     BOOKCAST_URL must be https:// unless it names a loopback host. If the app cannot be reached,
-     tool calls return a JSON-RPC error; with BOOKCAST_URL set nothing ever runs on this machine.
+     BOOKCAST_URL must be https:// unless it names a loopback host. Before the token is sent, the
+     server must prove it holds it (GET /api/identity, an HMAC over a fresh nonce), so a program
+     squatting on the port never receives it (opt out for old builds: BOOKCAST_SKIP_IDENTITY_CHECK=1).
+     If the app cannot be reached, tool calls return a JSON-RPC error; with BOOKCAST_URL set nothing
+     ever runs on this machine.
   2. Standalone Fallback (opt-in: --local-fallback / BOOKCAST_LOCAL_FALLBACK=1, or BOOKCAST_OFFLINE=1
      for local-only use; never together with BOOKCAST_URL; results are labelled): Reads and writes
      ~/.config/bookcast/config.json (override via BOOKCAST_CONFIG), probes live BookCast health,
@@ -28,6 +32,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import http.server
 import ipaddress
@@ -36,6 +41,7 @@ import math
 import os
 import platform
 import re
+import secrets
 import socket
 import stat
 import subprocess
@@ -49,7 +55,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 SERVER_VERSION = "1.2.0"
 DEFAULT_PORT = 18790
@@ -80,6 +86,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "args": [],
         },
     },
+    "remote_view_only": False,
     "agent_mcp_enabled": True,
     "agent_allow_input": False,
     "agent_allow_clipboard_read": False,
@@ -100,9 +107,33 @@ def config_path() -> Path:
     return Path.home() / ".config" / "bookcast" / "config.json"
 
 
+def check_config_file_permissions(p: Path) -> Optional[str]:
+    """The config can hold agent_remote_token, so on POSIX a config file other users can read is
+    changed to mode 0600 when it is loaded. Returns why a token stored in it must not be used (it
+    stays readable by others, e.g. because another user owns it), or None.
+    Mirrors checkConfigFilePermissions in BookCastConfig.swift."""
+    if os.name != "posix":
+        return None
+    try:
+        st = os.stat(str(p))
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o077):
+        return None
+    if hasattr(os, "getuid") and st.st_uid == os.getuid():
+        try:
+            os.chmod(str(p), 0o600)
+            sys.stderr.write(f"[bookcast-mcp] Changed {display_home_path(p)} to mode 0600 (other users could read it)\n")
+            return None
+        except OSError:
+            pass
+    return "can be read by other users and could not be changed to mode 0600"
+
+
 def load_config() -> Dict[str, Any]:
     merged = json.loads(json.dumps(DEFAULT_CONFIG))
     p = config_path()
+    check_config_file_permissions(p)
     try:
         if p.exists():
             data = json.loads(p.read_text(encoding="utf-8"))
@@ -114,16 +145,12 @@ def load_config() -> Dict[str, Any]:
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
+    """Write the config owner-only from the moment the file exists (it can hold agent_remote_token).
+    BookCast's own ~/.config/bookcast is created, or tightened, to 0700; a directory picked with
+    BOOKCAST_CONFIG is created 0700 but otherwise left alone. Raises when the write fails."""
     p = config_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
-    if os.name == "posix":
-        try:
-            os.chmod(p, 0o600)
-        except Exception:
-            pass
+    write_private_file(p, json.dumps(cfg, indent=2, sort_keys=True) + "\n",
+                       tighten_directory=_same_path(p.parent, agent_token_file().parent))
 
 
 def redact_secrets(obj: Any) -> Any:
@@ -148,7 +175,7 @@ PUBLIC_CONFIG_KEYS = frozenset({
     "host_name", "bundle_id", "port",
     "default_codec", "default_width", "default_height", "default_fps", "default_bitrate_mbps",
     "default_sharp_text", "default_audio_enabled", "adaptive_bitrate", "default_virtual_display_profile",
-    "displayplacer_path", "displayplacer_allow_user_writable", "display_presets",
+    "displayplacer_path", "displayplacer_allow_user_writable", "display_presets", "remote_view_only",
     "agent_mcp_enabled", "agent_allow_input", "agent_allow_clipboard_read", "agent_allowed_hosts",
 })
 
@@ -295,61 +322,209 @@ def is_browser_initiated_fetch(sec_fetch_site: Optional[str]) -> bool:
     return bool(site) and site != "none"
 
 
-TOKEN_PLACEHOLDER = "<contents of ~/.config/bookcast/token>"
+TOKEN_PLACEHOLDER = "<contents of ~/.config/bookcast/agent-token>"
+
+# Shortest token accepted from a file, the environment or the config (generated tokens are 64 hex
+# characters, 256 bits). Mirrors AuthTokenFile.minimumLength in BookCastConfig.swift.
+MIN_TOKEN_LENGTH = 32
 
 
-def token_file_candidates() -> List[Path]:
-    """Token files written by BookCast.app, in the order the app itself reads them."""
-    return [
-        Path.home() / ".config" / "bookcast" / "token",
-        Path.home() / ".config" / "antigravity-mesh" / "token",
-    ]
+def token_validation_problem(token: str) -> Optional[str]:
+    """Why `token` is not acceptable as a credential, or None when it is."""
+    if len(token) < MIN_TOKEN_LENGTH:
+        return f"is shorter than {MIN_TOKEN_LENGTH} characters"
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in token):
+        return "contains spaces or control characters"
+    return None
 
 
-def read_token_file() -> str:
-    for candidate in token_file_candidates():
-        try:
-            value = candidate.read_text(encoding="utf-8").strip()
-        except Exception:
-            continue
-        if value:
-            return value
-    return ""
+def agent_token_file() -> Path:
+    """The agent API credential file written by BookCast.app (and by --http on first start)."""
+    return Path.home() / ".config" / "bookcast" / "agent-token"
+
+
+def read_secret_file(path: Path) -> Tuple[str, Optional[str]]:
+    """Read one credential file as (value, problem). On POSIX a file other users can read is changed
+    to mode 0600 first (refused if that fails); a file owned by another user or anything that is not
+    a regular file (symlinks are not followed) is refused. A missing or empty file gives ("", None)."""
+    try:
+        st = os.lstat(str(path))
+    except OSError:
+        return "", None
+    if not stat.S_ISREG(st.st_mode):
+        return "", "is not a regular file (symbolic links are not followed)"
+    if os.name == "posix":
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return "", "is owned by another user"
+        if st.st_mode & 0o077:
+            try:
+                os.chmod(str(path), 0o600)
+                sys.stderr.write(f"[bookcast-mcp] Changed {display_home_path(path)} to mode 0600 (other users could read it)\n")
+            except OSError:
+                return "", "can be read by other users and could not be changed to mode 0600"
+    try:
+        return path.read_text(encoding="utf-8").strip(), None
+    except (OSError, UnicodeDecodeError):
+        return "", "cannot be read as UTF-8 text"
+
+
+def display_home_path(path: Path) -> str:
+    try:
+        return "~/" + path.resolve().relative_to(Path.home().resolve()).as_posix()
+    except (ValueError, OSError):
+        return str(path)
 
 
 def configured_agent_token(cfg: Optional[Dict[str, Any]] = None, allow_token_file: bool = True) -> str:
     """Bearer credential for the agent API, resolved like BookCast.app does:
-    BOOKCAST_AGENT_TOKEN -> agent_remote_token -> BOOKCAST_TOKEN -> ~/.config/bookcast/token."""
+    BOOKCAST_AGENT_TOKEN -> agent_remote_token -> ~/.config/bookcast/agent-token.
+    The PWA token (BOOKCAST_TOKEN, ~/.config/bookcast/token) is never an agent credential."""
     env = os.environ.get("BOOKCAST_AGENT_TOKEN", "").strip()
     if env:
         return env
     c = cfg if cfg is not None else load_config()
     val = str(c.get("agent_remote_token", "") or "").strip()
     if val:
-        return val
-    env_token = os.environ.get("BOOKCAST_TOKEN", "").strip()
-    if env_token:
-        return env_token
-    return read_token_file() if allow_token_file else ""
+        problem = check_config_file_permissions(config_path())
+        if not problem:
+            return val
+        warning = (f"[bookcast-mcp] WARNING: {display_config_path()} {problem}; its agent_remote_token is ignored "
+                   "until the file is fixed (chmod 600, owned by you)\n")
+        if warning not in _shown_warnings:
+            _shown_warnings.add(warning)
+            sys.stderr.write(warning)
+    if not allow_token_file:
+        return ""
+    value, _problem = read_secret_file(agent_token_file())
+    return value
 
 
-def load_or_create_auth_token() -> str:
-    """Return the agent bearer credential, generating ~/.config/bookcast/token (0600) on first run
-    so the --http server never starts without one. Mirrors loadOrCreateAuthToken() in Swift."""
+_shown_warnings: Set[str] = set()
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        return os.path.abspath(str(a.resolve())) == os.path.abspath(str(b.resolve()))
+    except OSError:
+        return False
+
+
+def ensure_private_dir(directory: Path, tighten_existing: bool) -> None:
+    """Create `directory` (and missing parents) with mode 0700. With `tighten_existing`, an existing
+    directory owned by this user that others can list is changed to 0700 too; only asked for
+    BookCast's own credentials directory, which older versions left at the default 0755.
+    Mirrors AuthTokenFile.ensurePrivateDirectory in BookCastConfig.swift."""
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not tighten_existing or os.name != "posix":
+        return
+    try:
+        st = os.lstat(str(directory))
+    except OSError:
+        return
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or not (st.st_mode & 0o077):
+        return
+    try:
+        os.chmod(str(directory), 0o700)
+        sys.stderr.write(f"[bookcast-mcp] Changed {display_home_path(directory)} to mode 0700 (other users could list it)\n")
+    except OSError as exc:
+        sys.stderr.write(f"[bookcast-mcp] WARNING: could not change {display_home_path(directory)} to mode 0700: {exc}\n")
+
+
+def write_private_file(path: Path, text: str, tighten_directory: bool) -> None:
+    """Write `text` so the file is owner-only from the moment it exists: a temporary file is created
+    with mode 0600 (O_EXCL, so an existing file or link is never reused) in the same directory, its
+    mode is set explicitly, and it is renamed over the target. Raises when any step fails."""
+    ensure_private_dir(path.parent, tighten_directory)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
+        raise
+
+
+def write_secret_file(path: Path, value: str) -> None:
+    """Write one credential file owner-only (see write_private_file); its directory is BookCast's
+    own credentials directory, so it is tightened to 0700 as well."""
+    write_private_file(path, value + "\n", tighten_directory=True)
+
+
+def load_or_create_agent_token() -> str:
+    """Return the agent bearer credential, generating ~/.config/bookcast/agent-token (0600) on first
+    run so the --http server never starts without one. Mirrors ensureAgentToken() in Swift."""
     existing = configured_agent_token()
     if existing:
         return existing
-    target = token_file_candidates()[0]
-    generated = os.urandom(32).hex()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return read_token_file()
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(generated + "\n")
-    sys.stderr.write("[bookcast-mcp] Generated new 256-bit auth token at ~/.config/bookcast/token (chmod 600)\n")
+    target = agent_token_file()
+    _value, problem = read_secret_file(target)
+    if problem:
+        raise OSError(f"{display_home_path(target)} {problem}")
+    generated = secrets.token_hex(32)
+    write_secret_file(target, generated)
+    sys.stderr.write(f"[bookcast-mcp] Generated new 256-bit agent token at {display_home_path(target)} (chmod 600)\n")
     return generated
+
+
+def rotate_agent_token() -> str:
+    """Replace ~/.config/bookcast/agent-token with a new random token (like `BookCast --rotate-token
+    agent`). Refused when BOOKCAST_AGENT_TOKEN or agent_remote_token overrides the file."""
+    if os.environ.get("BOOKCAST_AGENT_TOKEN", "").strip():
+        raise ValueError("BOOKCAST_AGENT_TOKEN is set and overrides ~/.config/bookcast/agent-token; change or unset it instead")
+    if str(load_config().get("agent_remote_token", "") or "").strip():
+        raise ValueError("agent_remote_token in the config overrides ~/.config/bookcast/agent-token; replace or clear it there instead")
+    value = secrets.token_hex(32)
+    write_secret_file(agent_token_file(), value)
+    return value
+
+
+class AuthFailureThrottle:
+    """Brute-force brake for the agent token, like AuthFailureThrottle in BookCastConfig.swift:
+    once `max_failures` wrong tokens fall inside the sliding `window` (seconds), further checks are
+    refused (HTTP 429) without comparing, until the oldest failure leaves the window."""
+
+    def __init__(self, max_failures: int = 20, window: float = 60.0, clock: Any = time.monotonic) -> None:
+        self.max_failures = max(1, max_failures)
+        self.window = window
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._failures: List[float] = []
+
+    def _prune(self) -> None:
+        cutoff = self._clock() - self.window
+        self._failures = [t for t in self._failures if t > cutoff]
+
+    def is_locked(self) -> bool:
+        with self._lock:
+            self._prune()
+            return len(self._failures) >= self.max_failures
+
+    def record_failure(self) -> None:
+        with self._lock:
+            self._prune()
+            if len(self._failures) < self.max_failures:
+                self._failures.append(self._clock())
+
+    def reset(self) -> None:
+        with self._lock:
+            self._failures.clear()
+
+
+AGENT_AUTH_THROTTLE = AuthFailureThrottle()
 
 
 def constant_time_equals(a: str, b: str) -> bool:
@@ -424,6 +599,9 @@ LOOPBACK_URL_HOSTS: Tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 RPC_ERROR_LIVE_UNREACHABLE = -32002
 RPC_ERROR_LIVE_HTTP = -32001
 RPC_ERROR_AGENT_DISABLED = -32003
+RPC_ERROR_LIVE_IDENTITY = -32004
+# proxy_to_live_mcp status meaning "something answered but did not prove it holds the token"
+LIVE_IDENTITY_FAILED = 0
 
 
 def _env_flag(name: str) -> bool:
@@ -479,21 +657,69 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _LIVE_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+def identity_proof(token: str, label: str, nonce: str) -> str:
+    """HMAC-SHA256 proof that a server holds `token`, as served by GET /api/identity. Mirrors
+    BookCastServer.identityProof in WebSocketServer.swift."""
+    message = f"bookcast-identity-v1:{label}:{nonce}".encode("utf-8")
+    return hmac.new(token.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def is_valid_identity_nonce(nonce: str) -> bool:
+    return 32 <= len(nonce) <= 128 and all(c in "0123456789abcdef" for c in nonce)
+
+
+def verify_live_identity(base_url: str, token: str) -> Tuple[Optional[bool], str]:
+    """Ask the server at base_url to prove it holds `token` before the token is sent to it.
+    Returns (True, "") when it does, (False, reason) when something answered without a valid proof
+    (wrong token, an older BookCast without /api/identity, or another program on the port), and
+    (None, reason) when nothing answered. The token itself never crosses the connection here."""
+    if _env_flag("BOOKCAST_SKIP_IDENTITY_CHECK"):
+        return True, ""
+    nonce = secrets.token_hex(16)
+    req = urllib.request.Request(
+        f"{base_url}/api/identity?nonce={nonce}", headers={"Accept": "application/json"}, method="GET"
+    )
+    try:
+        with _LIVE_OPENER.open(req, timeout=4.0) as resp:
+            payload = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        return False, f"/api/identity answered HTTP {e.code}"
+    except ValueError:
+        return False, "/api/identity did not return JSON"
+    except Exception as e:
+        reason = getattr(e, "reason", None) or e
+        return None, f"{type(e).__name__}: {reason}"
+    if not isinstance(payload, dict):
+        return False, "/api/identity did not return a JSON object"
+    # Only the agent proof counts: the proxy holds the agent token, never the PWA token
+    offered = payload.get("agentProof")
+    if isinstance(offered, str) and hmac.compare_digest(offered, identity_proof(token, "agent", nonce)):
+        return True, ""
+    return False, "the server's proof does not match this token"
+
+
 def proxy_to_live_mcp(raw_line: str) -> Tuple[Optional[int], str]:
     """POST one JSON-RPC message to the live BookCast MCP endpoint. Returns (status, body) for any
-    HTTP response, error statuses included, or (None, reason) when no HTTP response arrived."""
+    HTTP response, error statuses included, (LIVE_IDENTITY_FAILED, reason) when the server did not
+    prove it holds the token (which is then not sent), or (None, reason) when no HTTP response
+    arrived."""
     base_url = live_base_url()
     if remote_url_configured():
         problem = validate_live_url(base_url)
         if problem:
             return None, problem
-    token = os.environ.get("BOOKCAST_AGENT_TOKEN", "").strip() or os.environ.get("BOOKCAST_TOKEN", "").strip()
+    token = os.environ.get("BOOKCAST_AGENT_TOKEN", "").strip()
     if not token and not remote_url_configured():
         # Local BookCast.app requires a bearer on loopback too. The on-disk credentials are only
         # ever sent to the default loopback endpoint, never to a host named by BOOKCAST_URL.
         token = configured_agent_token()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
+        verified, why = verify_live_identity(base_url, token)
+        if verified is None:
+            return None, why
+        if not verified:
+            return LIVE_IDENTITY_FAILED, why
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
         f"{base_url}/mcp",
@@ -789,8 +1015,6 @@ def detect_token_source() -> str:
         return "env:BOOKCAST_TOKEN"
     if (Path.home() / ".config" / "bookcast" / "token").exists():
         return "~/.config/bookcast/token"
-    if (Path.home() / ".config" / "antigravity-mesh" / "token").exists():
-        return "~/.config/antigravity-mesh/token"
     return "not_yet_generated"
 
 
@@ -1699,6 +1923,16 @@ class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
     clients cannot pile up threads without limit."""
 
     daemon_threads = True
+    # Bind the port exclusively, like BookCast.app. On Windows the SO_REUSEADDR that HTTPServer
+    # sets lets another process bind the same port and take connections (and the Bearer tokens
+    # they carry), so it is off there and SO_EXCLUSIVEADDRUSE is set instead. On macOS and Linux
+    # SO_REUSEADDR only allows rebinding over old TIME_WAIT sockets, so it stays.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, server_address: Any, handler_class: Any, max_connections: int = HTTP_MAX_CONCURRENT_CONNECTIONS) -> None:
         self._connection_slots = threading.BoundedSemaphore(max(1, max_connections))
@@ -1768,19 +2002,30 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                     "hint": "The Host header must be 127.0.0.1, localhost or [::1], or match agent_allowed_hosts (default *.ts.net) in ~/.config/bookcast/config.json.",
                 }
 
+            if AGENT_AUTH_THROTTLE.is_locked():
+                return 429, {"ok": False, "error": "too_many_failed_attempts", "hint": "Too many requests with a wrong Bearer token; try again in a minute."}
+
+            expected = configured_agent_token()
+            if expected and token_validation_problem(expected):
+                return 503, {
+                    "ok": False,
+                    "error": "agent_token_too_weak",
+                    "hint": f"The configured agent token is shorter than {MIN_TOKEN_LENGTH} characters or contains spaces. Set a longer BOOKCAST_AGENT_TOKEN / agent_remote_token, or clear them and run --rotate-token agent.",
+                }
+
             auth_hdr = (self.headers.get("Authorization") or "").strip()
             supplied = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
             if not supplied:
                 return 401, {
                     "ok": False,
                     "error": "bearer_token_required",
-                    "hint": "Every request needs Authorization: Bearer <token>, including local ones. Use agent_remote_token (or BOOKCAST_AGENT_TOKEN) when configured, otherwise the contents of ~/.config/bookcast/token.",
+                    "hint": "Every request needs Authorization: Bearer <agent token>, including local ones: BOOKCAST_AGENT_TOKEN or agent_remote_token when configured, otherwise the contents of ~/.config/bookcast/agent-token (the PWA token is not accepted here).",
                 }
 
-            expected = configured_agent_token()
             if expected and constant_time_equals(supplied, expected):
                 return None
-            return 401, {"ok": False, "error": "invalid_bearer_token", "hint": "Authorization Bearer token is invalid."}
+            AGENT_AUTH_THROTTLE.record_failure()
+            return 401, {"ok": False, "error": "invalid_bearer_token", "hint": "Authorization Bearer token is invalid. Agent routes take the agent token (~/.config/bookcast/agent-token), not the PWA token."}
 
         def _send_auth_error(self, err: Tuple[int, Dict[str, Any]]) -> None:
             extra = {"WWW-Authenticate": 'Bearer realm="bookcast"'} if err[0] == 401 else None
@@ -1815,8 +2060,26 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
         def do_GET(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
             if path == "/health":
-                # Only unauthenticated route: bare liveness, no host name, service version or other fingerprint
+                # Unauthenticated: bare liveness, no host name, service version or other fingerprint
                 self._send_json(200, {"ok": True})
+                return
+            if path == "/api/identity":
+                # Unauthenticated by design: proves possession of the token without revealing it
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                nonce = (query.get("nonce") or [""])[0].lower()
+                if not is_valid_identity_nonce(nonce):
+                    self._send_json(400, {"ok": False, "error": "invalid_nonce"})
+                    return
+                expected = configured_agent_token()
+                if not expected:
+                    self._send_json(503, {"ok": False, "error": "no_token_configured"})
+                    return
+                self._send_json(200, {
+                    "ok": True,
+                    "service": "BookCast",
+                    "alg": "HMAC-SHA256",
+                    "agentProof": identity_proof(expected, "agent", nonce),
+                })
                 return
 
             err = self._authorize()
@@ -1964,9 +2227,9 @@ def serve_http(host: str, port: int, allow_remote_bind: bool = False) -> int:
     sid = "bookcast-py-" + uuid.uuid4().hex[:12]
     # Fail closed: make sure a bearer credential exists before the first request is served
     try:
-        load_or_create_auth_token()
+        load_or_create_agent_token()
     except OSError as e:
-        sys.stderr.write(f"[bookcast-mcp] Cannot create ~/.config/bookcast/token ({e}); set BOOKCAST_AGENT_TOKEN. All requests will be rejected.\n")
+        sys.stderr.write(f"[bookcast-mcp] Cannot create ~/.config/bookcast/agent-token ({e}); set BOOKCAST_AGENT_TOKEN. All requests will be rejected.\n")
     handler = make_http_handler(port, sid)
     httpd = BoundedThreadingHTTPServer((host, port), handler)
     actual_port = httpd.server_address[1]
@@ -2001,12 +2264,12 @@ def print_client_config(client: str, port: int = DEFAULT_PORT, show_token: bool 
     if c == "vscode":
         out: Dict[str, Any] = {"servers": {"bookcast": {"type": "http", "url": url, "headers": headers}}}
     elif c in ("claude", "stdio"):
-        # The stdio proxy reads the credential itself (env or ~/.config/bookcast/token)
+        # The stdio proxy reads the credential itself (env, config or ~/.config/bookcast/agent-token)
         out = {"mcpServers": {"bookcast": {"command": "python3", "args": [script_path]}}}
     else:
         out = {"mcpServers": {"bookcast": {"url": url, "headers": headers}}}
     if c not in ("claude", "stdio") and bearer == TOKEN_PLACEHOLDER:
-        sys.stderr.write("[bookcast-mcp] Replace the placeholder with your token (or re-run with --show-token). Token file: ~/.config/bookcast/token\n")
+        sys.stderr.write("[bookcast-mcp] Replace the placeholder with your agent token (or re-run with --show-token). Token file: ~/.config/bookcast/agent-token\n")
     print(json.dumps(out, indent=2))
 
 
@@ -2116,6 +2379,17 @@ def stdio_handle_line(line: str, local_fallback: bool) -> Optional[Dict[str, Any
         return resp
 
     status, body = proxy_to_live_mcp(line)
+    if status == LIVE_IDENTITY_FAILED:
+        # Never fall back to local execution here: something is listening, it just is not a
+        # BookCast that holds this token.
+        return _rpc_error(
+            req.get("id"),
+            RPC_ERROR_LIVE_IDENTITY,
+            f"bookcast_identity_unverified: {live_base_url()} did not prove it holds the configured token, "
+            "so the token was not sent. Check BOOKCAST_AGENT_TOKEN (or ~/.config/bookcast/agent-token); if it is right, "
+            "another program may be listening on BookCast's port.",
+            {"url": live_base_url() + "/mcp", "reason": body[:300]},
+        )
     if status is not None:
         return relay_live_response(status, body, req)
 
@@ -2164,6 +2438,8 @@ def serve_stdio(local_fallback: bool = False) -> int:
 
 def run_self_test() -> int:
     """Isolated end-to-end verification using a temporary config directory (zero mutation to user config)."""
+    # Some checks swap these module functions for the duration of one block (and put them back)
+    global agent_token_file, configured_agent_token
     orig_cfg_env = os.environ.get("BOOKCAST_CONFIG")
     orig_offline = os.environ.get("BOOKCAST_OFFLINE")
     orig_token = os.environ.get("BOOKCAST_AGENT_TOKEN")
@@ -2179,7 +2455,7 @@ def run_self_test() -> int:
             tmp_cfg = Path(tmpdir) / "config.json"
             seed = json.loads(json.dumps(DEFAULT_CONFIG))
             seed["host_name"] = "studio-mac"
-            seed["agent_remote_token"] = "super-secret-test-token-12345"
+            seed["agent_remote_token"] = "super-secret-test-token-0123456789abcdef"
             tmp_cfg.write_text(json.dumps(seed, indent=2), encoding="utf-8")
 
             os.environ["BOOKCAST_CONFIG"] = str(tmp_cfg)
@@ -2215,7 +2491,7 @@ def run_self_test() -> int:
             for uri in res_uris:
                 rr = handle_standalone_rpc({"jsonrpc": "2.0", "id": 41, "method": "resources/read", "params": {"uri": uri}})
                 text = rr["result"]["contents"][0]["text"]
-                _assert("super-secret-test-token-12345" not in text, f"resources/read {uri} leaks zero secrets")
+                _assert("super-secret-test-token-0123456789abcdef" not in text, f"resources/read {uri} leaks zero secrets")
                 if uri == "bookcast://config":
                     _assert("***REDACTED***" in text, "bookcast://config redacts agent_remote_token")
 
@@ -2425,7 +2701,22 @@ def run_self_test() -> int:
             t.start()
             try:
                 base = f"http://127.0.0.1:{ephemeral_port}"
-                good_auth = {"Authorization": "Bearer super-secret-test-token-12345"}
+                good_auth = {"Authorization": "Bearer super-secret-test-token-0123456789abcdef"}
+
+                # Exclusive bind: another socket (even one asking for address reuse) cannot listen
+                # on the same port alongside the server and take its connections
+                squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    try:
+                        squatter.bind(("127.0.0.1", ephemeral_port))
+                        squatter.listen(1)
+                        squatted = True
+                    except OSError:
+                        squatted = False
+                finally:
+                    squatter.close()
+                _assert(not squatted, "HTTP server port cannot be bound by a second listener")
 
                 def _get(path: str, headers: Optional[Dict[str, str]] = None) -> Tuple[int, Dict[str, str], bytes]:
                     request = urllib.request.Request(f"{base}{path}", headers=headers or {})
@@ -2434,6 +2725,16 @@ def run_self_test() -> int:
                             return r.status, dict(r.headers.items()), r.read()
                     except urllib.error.HTTPError as e:
                         return e.code, dict(e.headers.items()), e.read()
+
+                # /api/identity serves only the agent proof (no second proof to guess the token from)
+                id_nonce = "ab" * 16
+                code, _hdrs, raw_body = _get(f"/api/identity?nonce={id_nonce}")
+                id_payload = json.loads(raw_body.decode("utf-8"))
+                _assert(
+                    code == 200 and "proof" not in id_payload
+                    and id_payload.get("agentProof") == identity_proof("super-secret-test-token-0123456789abcdef", "agent", id_nonce),
+                    "HTTP GET /api/identity returns only agentProof",
+                )
 
                 # Bearer is required on every agent route, including direct loopback callers
                 for path in ("/openapi.json", "/.well-known/agent.json", "/mcp", "/api/v1/status", "/api/v1/displays",
@@ -2549,32 +2850,109 @@ def run_self_test() -> int:
                     ro_code = e.code
                 _assert(ro_code == 403, "HTTP POST /api/v1/config with a read-only key returns 403")
 
-                # Token-file fallback: with no agent token configured, the server token file is the credential
-                global token_file_candidates
-                orig_candidates = token_file_candidates
+                # Agent-token file: with no agent token configured, ~/.config/bookcast/agent-token is the
+                # credential. The PWA token (BOOKCAST_TOKEN, ~/.config/bookcast/token) never is.
+                orig_agent_token_file = agent_token_file
                 orig_env_token = os.environ.pop("BOOKCAST_TOKEN", None)
                 try:
                     file_cfg = load_config()
                     file_cfg["agent_remote_token"] = ""
                     save_config(file_cfg)
-                    tmp_token = Path(tmpdir) / "token"
-                    token_file_candidates = lambda: [tmp_token]  # noqa: E731
+                    tmp_token = Path(tmpdir) / "agent-token"
+                    agent_token_file = lambda: tmp_token  # noqa: E731
+                    pwa_token = "pwa-token-0123456789abcdef0123456789abcdef"
+                    os.environ["BOOKCAST_TOKEN"] = pwa_token
+                    _assert(configured_agent_token() == "", "BOOKCAST_TOKEN (the PWA token) is never an agent credential")
+                    code, _hdrs, _raw = _get("/api/v1/status", {"Authorization": f"Bearer {pwa_token}"})
+                    _assert(code == 401, "HTTP request with the PWA token is rejected on agent routes")
+                    os.environ.pop("BOOKCAST_TOKEN", None)
                     code, _hdrs, _raw = _get("/api/v1/status", good_auth)
                     _assert(code == 401, "HTTP request rejected while no credential exists at all (fail closed)")
-                    created = load_or_create_auth_token()
-                    _assert(len(created) == 64 and tmp_token.read_text(encoding="utf-8").strip() == created, "token file generated on first run (256-bit hex)")
+                    created = load_or_create_agent_token()
+                    _assert(len(created) == 64 and tmp_token.read_text(encoding="utf-8").strip() == created, "agent-token file generated on first run (256-bit hex)")
                     if os.name == "posix":
-                        _assert((tmp_token.stat().st_mode & 0o777) == 0o600, "generated token file has mode 0600")
+                        _assert((tmp_token.stat().st_mode & 0o777) == 0o600, "generated agent-token file has mode 0600")
+                        tmp_token.chmod(0o644)
+                        _assert(read_secret_file(tmp_token) == (created, None) and (tmp_token.stat().st_mode & 0o777) == 0o600,
+                                "a token file other users can read is tightened to 0600 before use")
+                        _assert((tmp_cfg.stat().st_mode & 0o777) == 0o600, "save_config writes the config with mode 0600")
+                        tmp_cfg.chmod(0o644)
+                        load_config()
+                        _assert((tmp_cfg.stat().st_mode & 0o777) == 0o600, "a config file other users can read is tightened to 0600 on load")
+                        Path(tmpdir).chmod(0o755)
+                        save_config(load_config())
+                        _assert((Path(tmpdir).stat().st_mode & 0o777) == 0o700,
+                                "a config save tightens BookCast's own directory (left at 0755 by older versions) to 0700")
+                        other_cfg = Path(tmpdir) / "elsewhere" / "config.json"
+                        os.environ["BOOKCAST_CONFIG"] = str(other_cfg)
+                        try:
+                            save_config(load_config())
+                            _assert((other_cfg.parent.stat().st_mode & 0o777) == 0o700 and (other_cfg.stat().st_mode & 0o777) == 0o600,
+                                    "a new BOOKCAST_CONFIG directory is created 0700 with a 0600 file")
+                            other_cfg.parent.chmod(0o755)
+                            save_config(load_config())
+                            _assert((other_cfg.parent.stat().st_mode & 0o777) == 0o755, "an existing BOOKCAST_CONFIG directory is left alone")
+                            _assert(not [n for n in os.listdir(str(other_cfg.parent)) if n.endswith(".tmp")], "no temporary file is left behind")
+                        finally:
+                            os.environ["BOOKCAST_CONFIG"] = str(tmp_cfg)
                     code, _hdrs, _raw = _get("/api/v1/status", {"Authorization": f"Bearer {created}"})
-                    _assert(code == 200, "HTTP request authorized with the token-file credential")
+                    _assert(code == 200, "HTTP request authorized with the agent-token file credential")
                     code, _hdrs, _raw = _get("/api/v1/status", good_auth)
-                    _assert(code == 401, "HTTP stale credential rejected once the token file is the credential")
-                    file_cfg["agent_remote_token"] = "super-secret-test-token-12345"
+                    _assert(code == 401, "HTTP stale credential rejected once the agent-token file is the credential")
+                    rotated = rotate_agent_token()
+                    _assert(rotated != created and len(rotated) == 64 and tmp_token.read_text(encoding="utf-8").strip() == rotated,
+                            "--rotate-token agent replaces the agent-token file")
+                    code, _hdrs, _raw = _get("/api/v1/status", {"Authorization": f"Bearer {created}"})
+                    _assert(code == 401, "the rotated-out agent token is rejected at once")
+                    code, _hdrs, _raw = _get("/api/v1/status", {"Authorization": f"Bearer {rotated}"})
+                    _assert(code == 200, "the new agent token is accepted without a restart")
+                    file_cfg["agent_remote_token"] = "super-secret-test-token-0123456789abcdef"
                     save_config(file_cfg)
+                    try:
+                        rotate_agent_token()
+                        rotate_refused = False
+                    except ValueError:
+                        rotate_refused = True
+                    _assert(rotate_refused, "--rotate-token agent refuses while agent_remote_token overrides the file")
                 finally:
-                    token_file_candidates = orig_candidates
+                    agent_token_file = orig_agent_token_file
+                    os.environ.pop("BOOKCAST_TOKEN", None)
                     if orig_env_token is not None:
                         os.environ["BOOKCAST_TOKEN"] = orig_env_token
+
+                # Token strength: short or spaced tokens are refused; a weak configured token blocks the API
+                _assert(
+                    token_validation_problem("a" * 31) is not None and token_validation_problem("a" * 32) is None
+                    and token_validation_problem("a" * 20 + " " + "b" * 20) is not None,
+                    f"tokens need at least {MIN_TOKEN_LENGTH} characters and no spaces",
+                )
+                weak_cfg = load_config()
+                weak_cfg["agent_remote_token"] = "short-token"
+                save_config(weak_cfg)
+                code, _hdrs, raw_body = _get("/api/v1/status", {"Authorization": "Bearer short-token"})
+                _assert(code == 503 and json.loads(raw_body.decode("utf-8")).get("error") == "agent_token_too_weak",
+                        "a configured agent token shorter than the minimum blocks the agent API (503)")
+                weak_cfg["agent_remote_token"] = "super-secret-test-token-0123456789abcdef"
+                save_config(weak_cfg)
+
+                # Failed-attempt throttle: past the limit even the right token gets 429 until the window passes
+                fake_now = [1000.0]
+                unit = AuthFailureThrottle(max_failures=3, window=60.0, clock=lambda: fake_now[0])
+                for _ in range(3):
+                    _assert(not unit.is_locked(), "throttle stays open below the limit")
+                    unit.record_failure()
+                _assert(unit.is_locked(), "throttle locks after max_failures inside the window")
+                fake_now[0] += 61.0
+                _assert(not unit.is_locked(), "throttle reopens once the failures leave the window")
+                AGENT_AUTH_THROTTLE.reset()
+                for _ in range(AGENT_AUTH_THROTTLE.max_failures):
+                    _get("/api/v1/status", {"Authorization": "Bearer wrong-token-0123456789abcdef0123456789"})
+                code, _hdrs, raw_body = _get("/api/v1/status", good_auth)
+                _assert(code == 429 and json.loads(raw_body.decode("utf-8")).get("error") == "too_many_failed_attempts",
+                        "HTTP agent routes answer 429 (without checking the token) after too many wrong tokens")
+                AGENT_AUTH_THROTTLE.reset()
+                code, _hdrs, _raw = _get("/api/v1/status", good_auth)
+                _assert(code == 200, "HTTP agent routes accept the right token again once the throttle clears")
 
                 # Stdio proxy: no silent local fallback, validated BOOKCAST_URL, wrapped HTTP errors
                 _assert(
@@ -2589,7 +2967,7 @@ def run_self_test() -> int:
                                 "https://example.com/?x=1", "https://example.com:99999"):
                     _assert(validate_live_url(bad_url) is not None, f"BOOKCAST_URL rejected: {bad_url}")
 
-                saved_env = {k: os.environ.get(k) for k in ("BOOKCAST_URL", "BOOKCAST_OFFLINE", "BOOKCAST_AGENT_TOKEN", "BOOKCAST_TOKEN", "BOOKCAST_PORT", "BOOKCAST_LOCAL_FALLBACK", "BOOKCAST_ALLOW_INSECURE_URL")}
+                saved_env = {k: os.environ.get(k) for k in ("BOOKCAST_URL", "BOOKCAST_OFFLINE", "BOOKCAST_AGENT_TOKEN", "BOOKCAST_TOKEN", "BOOKCAST_PORT", "BOOKCAST_LOCAL_FALLBACK", "BOOKCAST_ALLOW_INSECURE_URL", "BOOKCAST_SKIP_IDENTITY_CHECK")}
                 try:
                     for k in saved_env:
                         os.environ.pop(k, None)
@@ -2642,20 +3020,97 @@ def run_self_test() -> int:
                     os.environ.pop("BOOKCAST_OFFLINE", None)
                     os.environ.pop("BOOKCAST_PORT", None)
 
-                    # Live server HTTP errors become JSON-RPC errors with the request id
+                    # Server identity: the proof format matches the Swift server's test vectors
+                    vector_nonce = "00112233445566778899aabbccddeeff"
+                    _assert(
+                        identity_proof("example-token-0123456789", "server", vector_nonce) == "f5cdceae04f8c094e486b3f6387853dbd2b8cd470493ee78595219dac9d5c0da"
+                        and identity_proof("example-token-0123456789", "agent", vector_nonce) == "298eff0dfc134b88fe3c0df644bc3058a902a8c7541e5a9d6290a1757f4248c3",
+                        "identity proofs match the shared Swift/Python vectors",
+                    )
+                    _assert(
+                        is_valid_identity_nonce(vector_nonce) and not is_valid_identity_nonce(vector_nonce[:31])
+                        and not is_valid_identity_nonce(vector_nonce.upper()),
+                        "identity nonces must be 32-128 lower-case hex characters",
+                    )
+
+                    # A token the server cannot prove it holds is never sent (wrong token or impostor)
                     os.environ["BOOKCAST_URL"] = base
-                    # (BOOKCAST_TOKEN: this in-process server keeps expecting agent_remote_token)
-                    os.environ["BOOKCAST_TOKEN"] = "wrong-token"
+                    # (this in-process server keeps expecting the configured token, while the proxy
+                    # sends BOOKCAST_AGENT_TOKEN)
+                    orig_configured_agent_token = configured_agent_token
+                    configured_agent_token = lambda cfg=None, allow_token_file=True: "super-secret-test-token-0123456789abcdef"  # noqa: E731
+                    os.environ["BOOKCAST_AGENT_TOKEN"] = "wrong-token"
                     wrapped = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": "req-77", "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), False)
                     _assert(
                         wrapped is not None and wrapped.get("jsonrpc") == "2.0" and wrapped.get("id") == "req-77"
-                        and wrapped["error"]["code"] == RPC_ERROR_LIVE_HTTP and wrapped["error"]["data"]["http_status"] == 401
-                        and wrapped["error"]["data"]["error"] == "invalid_bearer_token",
+                        and wrapped["error"]["code"] == RPC_ERROR_LIVE_IDENTITY,
+                        "a server that cannot prove it holds the token gets a JSON-RPC identity error",
+                    )
+                    _assert("wrong-token" not in json.dumps(wrapped), "identity errors never echo the Bearer token")
+                    # With the check skipped (old BookCast builds), HTTP errors are relayed as before
+                    os.environ["BOOKCAST_SKIP_IDENTITY_CHECK"] = "1"
+                    relayed = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": "req-79", "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), False)
+                    _assert(
+                        relayed is not None and relayed.get("id") == "req-79"
+                        and relayed["error"]["code"] == RPC_ERROR_LIVE_HTTP and relayed["error"]["data"]["http_status"] == 401
+                        and relayed["error"]["data"]["error"] == "invalid_bearer_token",
                         "HTTP 401 from the live server is relayed as a JSON-RPC error",
                     )
-                    _assert("wrong-token" not in json.dumps(wrapped), "relayed errors never echo the Bearer token")
-                    os.environ.pop("BOOKCAST_TOKEN", None)
-                    os.environ["BOOKCAST_AGENT_TOKEN"] = "super-secret-test-token-12345"
+                    _assert("wrong-token" not in json.dumps(relayed), "relayed errors never echo the Bearer token")
+                    os.environ.pop("BOOKCAST_SKIP_IDENTITY_CHECK", None)
+                    os.environ.pop("BOOKCAST_AGENT_TOKEN", None)
+                    configured_agent_token = orig_configured_agent_token
+                    AGENT_AUTH_THROTTLE.reset()
+
+                    # An impostor on the port (bogus proof, or no /api/identity) never sees the token
+                    impostor_auth: List[str] = []
+
+                    class _ImpostorHandler(http.server.BaseHTTPRequestHandler):
+                        bogus_proof = True
+
+                        def log_message(self, format: str, *args: Any) -> None:
+                            return
+
+                        def _reply(self, code: int, payload: Dict[str, Any]) -> None:
+                            impostor_auth.append(self.headers.get("Authorization") or "")
+                            data = json.dumps(payload).encode("utf-8")
+                            self.send_response(code)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            self.wfile.write(data)
+
+                        def do_GET(self) -> None:
+                            if self.path.startswith("/api/identity") and type(self).bogus_proof:
+                                self._reply(200, {"ok": True, "proof": "00" * 32, "agentProof": "11" * 32})
+                            else:
+                                self._reply(404, {"ok": False})
+
+                        def do_POST(self) -> None:
+                            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                            self._reply(200, {"jsonrpc": "2.0", "id": 80, "result": {"content": [], "isError": False}})
+
+                    impostor = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ImpostorHandler)
+                    impostor_thread = threading.Thread(target=impostor.serve_forever, daemon=True)
+                    impostor_thread.start()
+                    try:
+                        os.environ["BOOKCAST_URL"] = f"http://127.0.0.1:{impostor.server_address[1]}"
+                        os.environ["BOOKCAST_AGENT_TOKEN"] = "impostor-must-not-see-this"
+                        for bogus in (True, False):
+                            _ImpostorHandler.bogus_proof = bogus
+                            impostor_auth.clear()
+                            fooled = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 80, "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), True)
+                            _assert(
+                                fooled is not None and fooled["error"]["code"] == RPC_ERROR_LIVE_IDENTITY
+                                and not any(impostor_auth),
+                                "impostor listener " + ("with a bogus proof" if bogus else "without /api/identity") + " never receives the token",
+                            )
+                    finally:
+                        impostor.shutdown()
+                        impostor.server_close()
+                        os.environ.pop("BOOKCAST_AGENT_TOKEN", None)
+                        os.environ["BOOKCAST_URL"] = base
+                    os.environ["BOOKCAST_AGENT_TOKEN"] = "super-secret-test-token-0123456789abcdef"
                     proxied = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 78, "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), False)
                     _assert(
                         proxied is not None and proxied.get("id") == 78 and not proxied["result"]["isError"]
@@ -2784,7 +3239,14 @@ def main() -> None:
         choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"],
         help="Print ready-to-paste MCP client JSON snippet and exit",
     )
-    parser.add_argument("--show-token", action="store_true", help="With --print-config: embed the real Bearer token instead of a placeholder")
+    parser.add_argument("--show-token", action="store_true", help="With --print-config or --rotate-token: print the real agent token instead of a placeholder")
+    parser.add_argument(
+        "--rotate-token",
+        nargs="?",
+        const="agent",
+        choices=["agent"],
+        help="Replace ~/.config/bookcast/agent-token with a new random token and exit (the PWA token is rotated with BookCast --rotate-token)",
+    )
     parser.add_argument("--self-test", action="store_true", help="Run isolated self-test against temp config and exit")
     parser.add_argument(
         "--local-fallback",
@@ -2795,6 +3257,19 @@ def main() -> None:
     args = parser.parse_args()
 
     port = args.port if args.port > 0 else resolved_port()
+    if args.rotate_token:
+        try:
+            value = rotate_agent_token()
+        except (ValueError, OSError) as e:
+            sys.stderr.write(f"[bookcast-mcp] Cannot rotate the agent token: {e}\n")
+            sys.exit(1)
+        sys.stderr.write(
+            "[bookcast-mcp] Wrote a new 256-bit agent token to ~/.config/bookcast/agent-token (mode 0600). "
+            "Update MCP clients that embed it (--print-config <client> --show-token); the stdio proxy reads the file itself.\n"
+        )
+        if args.show_token:
+            print(value)
+        return
     if args.print_config:
         print_client_config(args.print_config, port=port, show_token=args.show_token)
         return
