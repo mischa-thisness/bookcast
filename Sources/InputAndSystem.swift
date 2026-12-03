@@ -107,6 +107,9 @@ final class InputAndSystem: @unchecked Sendable {
     private var _activePreset = "desk"
 
     var onStateChanged: (() -> Void)?
+    /// Called on the main thread after curtain windows were created, so capture can refresh
+    /// its content filter and exclude them explicitly (see `CaptureEngine.refreshContentFilter`).
+    var onCurtainWindowsCreated: (() -> Void)?
 
     /// True only while curtain windows actually cover every screen, not merely when one was asked for.
     var privacyCurtainActive: Bool {
@@ -404,6 +407,10 @@ final class InputAndSystem: @unchecked Sendable {
         _curtainCoveredScreens = fresh.filter { $0.isVisible }.count
         _curtainScreenCount = screens.count
         stateLock.unlock()
+
+        if !fresh.isEmpty {
+            onCurtainWindowsCreated?()
+        }
     }
 
     // MARK: - Session lock (used when the last viewer leaves with the curtain up)

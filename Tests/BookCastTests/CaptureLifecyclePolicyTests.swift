@@ -99,3 +99,19 @@ final class CaptureRecoveryPolicyTests: XCTestCase {
         XCTAssertEqual(action(running: false), .restart)
     }
 }
+
+final class CaptureExclusionPolicyTests: XCTestCase {
+    func testBookCastIsExcludedAsAnApplicationWheneverItIsListed() {
+        // Application exclusion also covers curtain windows created after capture started.
+        XCTAssertEqual(CaptureExclusionPolicy.mode(ownAppListed: true, ownerExclusions: 0), .applications)
+        XCTAssertEqual(CaptureExclusionPolicy.mode(ownAppListed: true, ownerExclusions: 2), .applications)
+    }
+
+    func testOwnerExclusionListNeedsTheApplicationFilter() {
+        XCTAssertEqual(CaptureExclusionPolicy.mode(ownAppListed: false, ownerExclusions: 1), .applications)
+    }
+
+    func testWindowSnapshotIsOnlyTheFallback() {
+        XCTAssertEqual(CaptureExclusionPolicy.mode(ownAppListed: false, ownerExclusions: 0), .windows)
+    }
+}

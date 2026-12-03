@@ -73,3 +73,21 @@ enum CaptureRecoveryPolicy {
         return .ignore
     }
 }
+
+/// How BookCast keeps its own windows (the Privacy Curtain) out of the stream.
+///
+/// Excluding BookCast as an application covers every window it owns, including curtain
+/// windows created after capture started. Excluding a snapshot of its windows does not, so
+/// that is only the fallback for when ScreenCaptureKit does not list BookCast as an
+/// application; the stream's filter is then refreshed whenever the curtain windows change.
+/// An owner exclusion list (`capture_excluded_bundle_ids`) always needs the application form.
+enum CaptureExclusionPolicy {
+    enum Mode: Equatable {
+        case applications
+        case windows
+    }
+
+    static func mode(ownAppListed: Bool, ownerExclusions: Int) -> Mode {
+        (ownAppListed || ownerExclusions > 0) ? .applications : .windows
+    }
+}

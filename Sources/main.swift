@@ -134,6 +134,11 @@ let agentToken = BookCastConfigStore.shared.ensureAgentToken()
 let resDir = resolveResourcesDir()
 let capture = CaptureEngine()
 let input = InputAndSystem()
+// Curtain windows created after capture started are excluded from the stream explicitly,
+// not only through their sharingType (which some macOS releases ignore).
+input.onCurtainWindowsCreated = {
+    capture.refreshContentFilter()
+}
 let server = BookCastServer(
     port: port,
     token: resolvedToken.value,

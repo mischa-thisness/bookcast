@@ -912,20 +912,12 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             let clampedFps = plan.fps
             cfg.fps = clampedFps
 
-            // Exclude our own Privacy Curtain windows if any (also marked sharingType = .none)
-            let ownPID = ProcessInfo.processInfo.processIdentifier
-            let excludedBundleIDs = BookCastConfigStore.shared.captureExcludedBundleIDs()
-            let filter: SCContentFilter
-            if excludedBundleIDs.isEmpty {
-                let excluded = content.windows.filter { $0.owningApplication?.processID == ownPID }
-                filter = SCContentFilter(display: scDisplay, excludingWindows: excluded)
-            } else {
-                // Owner's exclusion list (capture_excluded_bundle_ids), plus BookCast itself
-                let excludedApps = content.applications.filter {
-                    $0.processID == ownPID || excludedBundleIDs.contains($0.bundleIdentifier)
-                }
-                filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
-            }
+            // Leave BookCast itself (the Privacy Curtain) and the owner's exclusion list out.
+            let filter = CaptureEngine.makeContentFilter(
+                content: content,
+                display: scDisplay,
+                excludedBundleIDs: BookCastConfigStore.shared.captureExcludedBundleIDs()
+            )
 
             let effectiveBitrate = plan.bitrateMbps
 
@@ -1011,6 +1003,57 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             fputs("[BookCast] Failed to start capture: \(error)\n", stderr)
             self.onStateChanged?()
             scheduleRecoveryRestart()
+        }
+    }
+
+    /// What the stream leaves out: BookCast's own windows (the Privacy Curtain) and the apps
+    /// in `capture_excluded_bundle_ids`. BookCast is excluded as an application whenever
+    /// ScreenCaptureKit lists it, which also covers windows it creates later; `sharingType =
+    /// .none` on the curtain windows is not relied on, since some macOS releases capture such
+    /// windows anyway. See `CaptureExclusionPolicy`.
+    private static func makeContentFilter(content: SCShareableContent, display: SCDisplay, excludedBundleIDs: Set<String>) -> SCContentFilter {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let ownAppListed = content.applications.contains { $0.processID == ownPID }
+        switch CaptureExclusionPolicy.mode(ownAppListed: ownAppListed, ownerExclusions: excludedBundleIDs.count) {
+        case .applications:
+            let excludedApps = content.applications.filter {
+                $0.processID == ownPID || excludedBundleIDs.contains($0.bundleIdentifier)
+            }
+            return SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+        case .windows:
+            let excluded = content.windows.filter { $0.owningApplication?.processID == ownPID }
+            return SCContentFilter(display: display, excludingWindows: excluded)
+        }
+    }
+
+    /// Rebuilds the running stream's content filter from the windows that exist now. Called
+    /// after the Privacy Curtain windows are created, so they are excluded even when BookCast
+    /// had to be excluded window by window when capture started.
+    func refreshContentFilter() {
+        scheduleStep { [weak self] in
+            await self?.refreshContentFilterAsync()
+        }
+    }
+
+    /// One step of the serial chain (see `scheduleStep`).
+    private func refreshContentFilterAsync() async {
+        let state = stateLock.withLock {
+            (stream: self.stream, running: self.isRunning, displayID: self.activeDisplayID)
+        }
+        guard state.running, let liveStream = state.stream else { return }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let scDisplay = content.displays.first(where: { $0.displayID == state.displayID }) else { return }
+            let filter = CaptureEngine.makeContentFilter(
+                content: content,
+                display: scDisplay,
+                excludedBundleIDs: BookCastConfigStore.shared.captureExcludedBundleIDs()
+            )
+            try await liveStream.updateContentFilter(filter)
+            fputs("[BookCast] Capture content filter refreshed\n", stderr)
+        } catch {
+            fputs("[BookCast] Could not refresh the capture content filter (\(error)); rebuilding the stream\n", stderr)
+            scheduleReconcile(forceRestart: true)
         }
     }
 
