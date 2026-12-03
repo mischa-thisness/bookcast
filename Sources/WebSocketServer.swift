@@ -2082,7 +2082,10 @@ final class BookCastServer: @unchecked Sendable {
                 input.sendText(s)
             }
         case "clipboard_get":
-            let clip = input.getClipboard()
+            guard let clip = input.getClipboard() else {
+                sendToast(to: session, "Mac clipboard not read: BookCast is busy, try again")
+                break
+            }
             if let d = try? JSONSerialization.data(withJSONObject: ["type": "clipboard", "text": clip]),
                let s = String(data: d, encoding: .utf8) {
                 session.sendText(s)
@@ -2094,7 +2097,10 @@ final class BookCastServer: @unchecked Sendable {
                     sendToast(to: session, "Clipboard not synced: larger than \(BookCastAgentServer.maxClipboardWriteBytes / 1024) KB")
                     break
                 }
-                input.setClipboard(clip)
+                guard input.setClipboard(clip) else {
+                    sendToast(to: session, "Clipboard not synced: BookCast is busy, try again")
+                    break
+                }
                 if let d = try? JSONSerialization.data(withJSONObject: ["type": "toast", "message": "Synced to Mac clipboard (\(clip.count) chars)"]),
                    let s = String(data: d, encoding: .utf8) {
                     session.sendText(s)

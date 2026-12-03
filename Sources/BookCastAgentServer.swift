@@ -887,7 +887,10 @@ final class BookCastAgentServer: @unchecked Sendable {
                     "hint": "Reading the Mac's clipboard is off by default and cannot be enabled through MCP/REST. The Mac's owner opts in by setting \"agent_allow_clipboard_read\": true in ~/.config/bookcast/config.json. action='set' is not affected.",
                 ])
             }
-            let full = input.getClipboard()
+            guard let full = input.getClipboard() else {
+                return (false, ["ok": false, "action": "get", "error": "main_thread_busy",
+                                "hint": "BookCast's main thread did not answer within \(Int(InputAndSystem.mainThreadTimeout)) s; try again shortly."])
+            }
             let text = String(full.prefix(Self.maxClipboardReadChars))
             return (true, ["ok": true, "action": "get", "text": text, "length": full.count, "truncated": text.count < full.count])
         case "set":
@@ -897,7 +900,10 @@ final class BookCastAgentServer: @unchecked Sendable {
             guard text.utf8.count <= Self.maxClipboardWriteBytes else {
                 return (false, ["ok": false, "error": "payload_too_large", "max_bytes": Self.maxClipboardWriteBytes])
             }
-            input.setClipboard(text)
+            guard input.setClipboard(text) else {
+                return (false, ["ok": false, "action": "set", "error": "main_thread_busy",
+                                "hint": "BookCast's main thread did not answer within \(Int(InputAndSystem.mainThreadTimeout)) s; the clipboard was not changed. Try again shortly."])
+            }
             return (true, ["ok": true, "action": "set", "length": text.count])
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["get", "set"]])

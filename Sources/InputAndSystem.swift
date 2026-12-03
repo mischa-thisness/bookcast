@@ -369,24 +369,67 @@ final class InputAndSystem: @unchecked Sendable {
         }
     }
 
-    func getClipboard() -> String {
-        var out = ""
+    /// Longest a clipboard read or write waits for the main thread. Callers run on the server
+    /// queue, which also carries every viewer's input and sends, so a busy or stuck main thread
+    /// must not hold it indefinitely (DispatchQueue.main.sync had no deadline).
+    static let mainThreadTimeout: TimeInterval = 2
+
+    /// Runs `work` on the main thread and waits up to `timeout` for it. If the deadline passes
+    /// before the main thread has picked the work up, it is cancelled and never runs, so a
+    /// reported failure never turns into a late clipboard write. Returns whether `work` ran.
+    static func runOnMain(timeout: TimeInterval, _ work: @escaping () -> Void) -> Bool {
         if Thread.isMainThread {
-            out = NSPasteboard.general.string(forType: .string) ?? ""
-        } else {
-            DispatchQueue.main.sync {
-                out = NSPasteboard.general.string(forType: .string) ?? ""
-            }
+            work()
+            return true
         }
-        return out
+        final class Gate: @unchecked Sendable {
+            let lock = NSLock()
+            var started = false
+            var cancelled = false
+        }
+        let gate = Gate()
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            gate.lock.lock()
+            let skip = gate.cancelled
+            gate.started = !skip
+            gate.lock.unlock()
+            if !skip { work() }
+            done.signal()
+        }
+        if done.wait(timeout: .now() + timeout) == .success {
+            gate.lock.lock()
+            defer { gate.lock.unlock() }
+            return gate.started
+        }
+        gate.lock.lock()
+        let started = gate.started
+        if !started { gate.cancelled = true }
+        gate.lock.unlock()
+        // Already running: a pasteboard call is short, so give it one more period to finish.
+        if started, done.wait(timeout: .now() + timeout) == .success { return true }
+        return false
     }
 
-    func setClipboard(_ text: String) {
-        let work = {
+    /// The clipboard's plain text, or nil when the main thread did not answer within
+    /// `mainThreadTimeout`.
+    func getClipboard() -> String? {
+        final class Box: @unchecked Sendable { var text = "" }
+        let box = Box()
+        let ran = Self.runOnMain(timeout: Self.mainThreadTimeout) {
+            box.text = NSPasteboard.general.string(forType: .string) ?? ""
+        }
+        return ran ? box.text : nil
+    }
+
+    /// Replaces the clipboard with `text`. Returns false when the main thread did not take the
+    /// write within `mainThreadTimeout`; the write is then cancelled and the clipboard unchanged.
+    @discardableResult
+    func setClipboard(_ text: String) -> Bool {
+        Self.runOnMain(timeout: Self.mainThreadTimeout) {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         }
-        if Thread.isMainThread { work() } else { DispatchQueue.main.sync(execute: work) }
     }
 
     func wakeDisplay() {
@@ -588,26 +631,46 @@ final class InputAndSystem: @unchecked Sendable {
         return nil
     }
 
-    /// Queries currently connected persistent screen IDs via `displayplacer list`.
-    func inspectDisplayplacer() -> [String: Any] {
-        let resolution = BookCastConfigStore.shared.resolveDisplayplacer()
-        let bin = resolution.path
-        guard !bin.isEmpty else {
-            return [
-                "installed": false,
-                "path": "",
-                "custom_path_ignored": resolution.ignoredCustomPath,
-                "untrusted_paths": resolution.untrustedPaths,
-                "persistent_ids": [] as [String],
-                "configured_presets": Array(BookCastConfigStore.shared.displayPresets().keys).sorted(),
-            ]
+    /// How long one `displayplacer list` result is reused. Status, displays and diagnostics
+    /// requests each inspect displayplacer, and every run blocks the server queue; a successful
+    /// preset apply clears the cache because the layout changed.
+    static let displayplacerListCacheSeconds: TimeInterval = 3
+
+    private struct DisplayplacerListing {
+        let path: String
+        let ids: [String]
+        let currentCommand: String
+        let timedOut: Bool
+        let at: Date
+    }
+
+    private let displayplacerCacheLock = NSLock()
+    private var displayplacerCache: DisplayplacerListing?
+
+    private func invalidateDisplayplacerCache() {
+        displayplacerCacheLock.lock()
+        displayplacerCache = nil
+        displayplacerCacheLock.unlock()
+    }
+
+    /// Runs `displayplacer list` (or reuses a result younger than
+    /// `displayplacerListCacheSeconds` for the same binary) and parses it.
+    private func displayplacerListing(bin: String) -> DisplayplacerListing {
+        displayplacerCacheLock.lock()
+        if let cached = displayplacerCache, cached.path == bin,
+           Date().timeIntervalSince(cached.at) < Self.displayplacerListCacheSeconds {
+            displayplacerCacheLock.unlock()
+            return cached
         }
+        displayplacerCacheLock.unlock()
 
         var ids: [String] = []
         var currentCommand = ""
         var listTimedOut = false
+        var ran = false
         do {
             let result = try HelperProcess.run(bin, arguments: ["list"], timeout: Self.displayplacerListTimeout, includeStandardError: false)
+            ran = true
             listTimedOut = result.timedOut
             if let out = String(data: result.output, encoding: .utf8) {
                 for rawLine in out.split(separator: "\n") {
@@ -624,15 +687,41 @@ final class InputAndSystem: @unchecked Sendable {
             }
         } catch {}
 
+        let listing = DisplayplacerListing(path: bin, ids: ids, currentCommand: currentCommand, timedOut: listTimedOut, at: Date())
+        // Only complete answers are reused; a timeout or launch failure is retried next time.
+        if ran && !listTimedOut {
+            displayplacerCacheLock.lock()
+            displayplacerCache = listing
+            displayplacerCacheLock.unlock()
+        }
+        return listing
+    }
+
+    /// Queries currently connected persistent screen IDs via `displayplacer list`.
+    func inspectDisplayplacer() -> [String: Any] {
+        let resolution = BookCastConfigStore.shared.resolveDisplayplacer()
+        let bin = resolution.path
+        guard !bin.isEmpty else {
+            return [
+                "installed": false,
+                "path": "",
+                "custom_path_ignored": resolution.ignoredCustomPath,
+                "untrusted_paths": resolution.untrustedPaths,
+                "persistent_ids": [] as [String],
+                "configured_presets": Array(BookCastConfigStore.shared.displayPresets().keys).sorted(),
+            ]
+        }
+
+        let listing = displayplacerListing(bin: bin)
         var info: [String: Any] = [
             "installed": true,
             "path": bin,
             "custom_path_ignored": resolution.ignoredCustomPath,
-            "persistent_ids": ids,
-            "current_command": currentCommand,
+            "persistent_ids": listing.ids,
+            "current_command": listing.currentCommand,
             "configured_presets": Array(BookCastConfigStore.shared.displayPresets().keys).sorted(),
         ]
-        if listTimedOut {
+        if listing.timedOut {
             info["error"] = "displayplacer list did not finish within \(Int(Self.displayplacerListTimeout)) s and was stopped."
         }
         return info
@@ -746,6 +835,8 @@ final class InputAndSystem: @unchecked Sendable {
 
         do {
             let result = try HelperProcess.run(bin, arguments: args, timeout: Self.displayplacerApplyTimeout)
+            // Any run may have changed the layout (a timed-out one partly), so list afresh next time
+            invalidateDisplayplacerCache()
             let msg = String(decoding: result.output, as: UTF8.self)
             if result.timedOut {
                 return failure("helper_timeout", "displayplacer did not finish within \(Int(Self.displayplacerApplyTimeout)) s and was stopped; the display layout may be partly applied.")
