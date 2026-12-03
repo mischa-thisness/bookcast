@@ -723,14 +723,10 @@ final class BookCastServer: @unchecked Sendable {
             return
         }
 
-        // Public healthz & static PWA assets (no secrets and no host name exposed without a credential)
+        // Public healthz & static PWA assets. /health is a bare liveness probe: no host name, service
+        // version or other fingerprint before a credential (version is in the authenticated status).
         if method == "GET" && path == "/health" {
-            let body = try? JSONSerialization.data(withJSONObject: [
-                "ok": true,
-                "service": "BookCast",
-                "version": BookCastConfigStore.version,
-            ])
-            sendHTTP(session, status: "200 OK", contentType: "application/json", body: body ?? Data("{}".utf8), extraHeaders: ["Cache-Control": "no-store"])
+            sendHTTP(session, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8), extraHeaders: ["Cache-Control": "no-store"])
             return
         }
 

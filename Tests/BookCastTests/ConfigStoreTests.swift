@@ -228,7 +228,35 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertFalse(text.contains("s3cret-nested-value"))
         XCTAssertTrue(text.contains("Visible Name"))
         XCTAssertEqual(sanitized["agent_remote_token"] as? String, "***REDACTED***")
-        XCTAssertEqual((sanitized["service"] as? [String: Any])?["name"] as? String, "visible")
+        XCTAssertEqual(sanitized["service"] as? String, "***REDACTED***", "keys BookCast does not know are masked whole")
+    }
+
+    func testSanitizeIsAnAllowList() throws {
+        let out = BookCastConfigStore.sanitize([
+            "host_name": "Visible",
+            "default_fps": 60,
+            "agent_allowed_hosts": ["*.ts.net"],
+            "display_presets": ["desk": ["args": [] as [String], "api_key": "s3cret-in-preset"] as [String: Any]],
+            "webhook_url": "https://hooks.example.invalid/s3cret-url",
+            "extra_list": [["auth": "s3cret-list"]] as [Any],
+            "empty_unknown": "",
+            "null_unknown": NSNull(),
+        ])
+        XCTAssertEqual(out["host_name"] as? String, "Visible")
+        XCTAssertEqual(out["default_fps"] as? Int, 60)
+        XCTAssertEqual(out["agent_allowed_hosts"] as? [String], ["*.ts.net"])
+        XCTAssertEqual(out["webhook_url"] as? String, "***REDACTED***")
+        XCTAssertEqual(out["extra_list"] as? String, "***REDACTED***")
+        XCTAssertEqual(out["empty_unknown"] as? String, "")
+        XCTAssertEqual(out["null_unknown"] as? String, "")
+        let text = try XCTUnwrap(String(data: JSONSerialization.data(withJSONObject: out), encoding: .utf8))
+        XCTAssertFalse(text.contains("s3cret"))
+    }
+
+    func testDisplayPathHidesTheHomeDirectory() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        XCTAssertEqual(BookCastConfigStore.displayPath(home.appendingPathComponent(".config/bookcast/config.json")), "~/.config/bookcast/config.json")
+        XCTAssertEqual(BookCastConfigStore.displayPath(URL(fileURLWithPath: "/etc/bookcast/config.json")), "/etc/bookcast/config.json")
     }
 
     // MARK: - Typed accessors
@@ -279,8 +307,56 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertTrue(fromEnv.path.isEmpty || BookCastConfigStore.displayplacerAllowedPaths.contains(fromEnv.path))
     }
 
+    func testHelperTrustRequiresARootOwnedNonWritableLocation() throws {
+        XCTAssertTrue(BookCastConfigStore.isProtectedHelperPath("/bin/sh"), "SIP-protected system binaries are trusted")
+        let userOwned = scratch.url.appendingPathComponent("helper").path
+        FileManager.default.createFile(atPath: userOwned, contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o755])
+        XCTAssertFalse(BookCastConfigStore.isProtectedHelperPath(userOwned), "a binary in a user-owned directory is not trusted")
+        XCTAssertFalse(BookCastConfigStore.isProtectedHelperPath("relative/helper"))
+        XCTAssertFalse(BookCastConfigStore.isProtectedHelperPath("/nonexistent-bookcast-helper"))
+    }
+
+    func testUserWritableDisplayplacerOptInIsOffByDefault() throws {
+        XCTAssertFalse(makeStore().isUserWritableDisplayplacerAllowed())
+        try writeJSON(["displayplacer_allow_user_writable": "true"], to: configURL)
+        XCTAssertFalse(makeStore().isUserWritableDisplayplacerAllowed(), "only a JSON true opts in")
+        try writeJSON(["displayplacer_allow_user_writable": true], to: configURL)
+        XCTAssertTrue(makeStore().isUserWritableDisplayplacerAllowed())
+    }
+
+    func testResolvedDisplayplacerIsAlwaysTrustedOrOptedIn() {
+        let resolution = makeStore().resolveDisplayplacer()
+        if !resolution.path.isEmpty {
+            XCTAssertTrue(BookCastConfigStore.isProtectedHelperPath(resolution.path), "without the opt-in only protected locations resolve")
+        }
+        for path in resolution.untrustedPaths {
+            XCTAssertTrue(BookCastConfigStore.displayplacerAllowedPaths.contains(path))
+        }
+    }
+
+    func testTailscaleIsOnlyRunFromTheAppBundle() {
+        XCTAssertEqual(BookCastConfigStore.tailscaleAppExecutable, "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+        XCTAssertFalse(BookCastConfigStore.satisfiesCodeRequirement(path: "/bin/sh", requirement: BookCastConfigStore.tailscaleCodeRequirement),
+                       "an Apple system binary does not satisfy the Tailscale team requirement")
+    }
+
     func testNoCustomDisplayplacerPathMeansNothingWasIgnored() {
         XCTAssertFalse(makeStore().resolveDisplayplacer().ignoredCustomPath)
+    }
+
+    func testOutOfRangeConfigNumbersDoNotCrashLaunch() throws {
+        // A hand-edited config.json with huge numbers used to trap in Int(Double) on every launch
+        let raw = #"{"default_fps":1e300,"default_width":-1e300,"default_height":1e19,"default_bitrate_mbps":1e308}"#
+        try Data(raw.utf8).write(to: configURL)
+        let stream = makeStore().defaultStreamConfig()
+        XCTAssertEqual(stream.fps, 120)
+        XCTAssertEqual(stream.width, 0)
+        XCTAssertEqual(stream.height, 2160)
+        XCTAssertEqual(stream.bitrateMbps, 50.0)
+        XCTAssertNil(BookCastConfigStore.intVal(Double.nan))
+        XCTAssertNil(BookCastConfigStore.intVal("inf"))
+        XCTAssertEqual(BookCastConfigStore.intVal("1e300"), Int(BookCastConfigStore.intConversionLimit))
+        XCTAssertNil(BookCastConfigStore.doubleVal(Double.infinity))
     }
 
     func testNumericCoercionHelpers() {

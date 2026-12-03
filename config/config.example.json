@@ -12,6 +12,7 @@
   "adaptive_bitrate": true,
   "default_virtual_display_profile": "phone",
   "displayplacer_path": "",
+  "displayplacer_allow_user_writable": false,
   "display_presets": {
     "phone": {
       "description": "Mobile-friendly HiDPI 1080p @ 120Hz preset (fill in your persistent screen IDs from `displayplacer list`)",
@@ -24,5 +25,7 @@
   },
   "agent_mcp_enabled": true,
   "agent_allow_input": false,
-  "agent_remote_token": ""
+  "agent_allow_clipboard_read": false,
+  "agent_remote_token": "",
+  "agent_allowed_hosts": ["*.ts.net"]
 }

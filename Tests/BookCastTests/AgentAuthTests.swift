@@ -71,6 +71,77 @@ final class AgentAuthTests: XCTestCase {
         XCTAssertEqual(evaluate(["origin": ""]).status, 401)
     }
 
+    func testForwardingHeadersNeitherGrantNorDenyAccess() {
+        // Trust is never inferred from proxy headers (or their absence): a raw TCP forwarder that
+        // adds none of them must still need the bearer, and a proxied caller with it is accepted.
+        let forwarding: [[String: String]] = [
+            [:],
+            ["x-forwarded-for": "100.64.0.20"],
+            ["forwarded": "for=100.64.0.20"],
+            ["x-real-ip": "100.64.0.20"],
+            ["tailscale-user-login": "user@example.com"],
+            ["x-forwarded-host": "example.invalid"],
+        ]
+        for extra in forwarding {
+            let without = evaluate(extra)
+            XCTAssertFalse(without.allowed, "headers \(extra) must not stand in for a bearer token")
+            XCTAssertEqual(without.status, 401)
+
+            var withToken = extra
+            withToken["authorization"] = "Bearer \(serverToken)"
+            XCTAssertTrue(evaluate(withToken).allowed, "headers \(extra) must not block a valid bearer token")
+        }
+    }
+
+    func testLoopbackAndAllowedHostsAreAccepted() {
+        let good = "Bearer \(serverToken)"
+        for host in ["127.0.0.1:18790", "127.0.0.1", "localhost:18790", "LOCALHOST.", "[::1]:18790", "[::1]",
+                     "mac.example-tailnet.ts.net", "mac.example-tailnet.ts.net:8444"] {
+            XCTAssertTrue(evaluate(["host": host, "authorization": good]).allowed, "Host '\(host)' must be accepted")
+        }
+        XCTAssertTrue(evaluate(["authorization": good]).allowed, "a request without Host is not a browser")
+    }
+
+    func testForeignHostIsRejectedWith403EvenWithAValidToken() {
+        for host in ["evil.example", "evil.example:18790", "127.0.0.1.evil.example", "ts.net", "evilts.net",
+                     "localhost.evil.example", "[::1", "127.0.0.1:abc", "127.0.0.1:", "a b", "::1"] {
+            let result = evaluate(["host": host, "authorization": "Bearer \(serverToken)"])
+            XCTAssertFalse(result.allowed, "Host '\(host)' must be rejected")
+            XCTAssertEqual(result.status, 403)
+            XCTAssertEqual(result.error, "host_not_allowed")
+        }
+    }
+
+    func testConfiguredAllowedHostsReplaceTheDefault() {
+        let headers = ["host": "bookcast.example.internal", "authorization": "Bearer \(serverToken)"]
+        XCTAssertFalse(evaluate(headers).allowed)
+        let exact = BookCastAgentServer.evaluateAgentAuth(
+            headers: headers, serverAuthToken: serverToken, agentRemoteToken: "",
+            allowedHosts: ["bookcast.example.internal"])
+        XCTAssertTrue(exact.allowed)
+        let wildcard = BookCastAgentServer.evaluateAgentAuth(
+            headers: headers, serverAuthToken: serverToken, agentRemoteToken: "",
+            allowedHosts: ["*.example.internal"])
+        XCTAssertTrue(wildcard.allowed)
+        let noTailnet = BookCastAgentServer.evaluateAgentAuth(
+            headers: ["host": "mac.example-tailnet.ts.net", "authorization": "Bearer \(serverToken)"],
+            serverAuthToken: serverToken, agentRemoteToken: "", allowedHosts: [])
+        XCTAssertFalse(noTailnet.allowed, "an empty list leaves only loopback names")
+        XCTAssertTrue(BookCastAgentServer.evaluateAgentAuth(
+            headers: ["host": "localhost:18790", "authorization": "Bearer \(serverToken)"],
+            serverAuthToken: serverToken, agentRemoteToken: "", allowedHosts: []).allowed)
+    }
+
+    func testBrowserFetchMetadataIsRejectedWith403() {
+        for site in ["same-origin", "same-site", "cross-site", "Cross-Site"] {
+            let result = evaluate(["sec-fetch-site": site, "host": "127.0.0.1:18790", "authorization": "Bearer \(serverToken)"])
+            XCTAssertFalse(result.allowed, "Sec-Fetch-Site '\(site)' must be rejected")
+            XCTAssertEqual(result.status, 403)
+            XCTAssertEqual(result.error, "browser_fetch_forbidden")
+        }
+        XCTAssertTrue(evaluate(["sec-fetch-site": "none", "authorization": "Bearer \(serverToken)"]).allowed)
+    }
+
     func testAgentTokenReplacesTheServerTokenWhenConfigured() {
         let withAgentToken = evaluate(["authorization": "Bearer \(agentToken)"], agentRemoteToken: agentToken)
         XCTAssertTrue(withAgentToken.allowed)
