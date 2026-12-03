@@ -117,6 +117,15 @@ final class ClientSession: @unchecked Sendable {
     var isSSE = false
     var authenticated = false
     var wantsAudio = false
+    /// Set once a final (non-upgrade) HTTP response is queued, or a WebSocket close is under way:
+    /// every later byte from the peer is discarded unread, so input that arrives before the
+    /// asynchronous cancel lands is never parsed as a new request.
+    var inputClosed = false
+    /// HTTP read progress (touched only on the server queue), so a slowly arriving request is not
+    /// re-scanned and re-parsed from the start on every read.
+    var httpHeadScanFrom = 0
+    var httpBytesNeeded = 0
+    var httpBodyAdmitted = false
     private var recvBuffer = Data()
     private let sendQueue = DispatchQueue(label: "\(BookCastConfigStore.defaultBundleID).ws.send", qos: .userInteractive)
     private var videoGate = VideoSendGate()
@@ -214,6 +223,17 @@ final class ClientSession: @unchecked Sendable {
         }
     }
 
+    /// Sends a WebSocket Close frame with `code` (RFC 6455 section 7.4) and then closes the connection.
+    func sendCloseAndCancel(code: UInt16) {
+        let frame = WebSocketFraming.encodeFrame(opcode: 0x08, payload: Data([UInt8(code >> 8), UInt8(code & 0xFF)]))
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            self.conn.send(content: frame, completion: .contentProcessed { [weak self] _ in
+                self?.conn.cancel()
+            })
+        }
+    }
+
     func sendSSEChunk(_ text: String) {
         let data = Data(text.utf8)
         sendQueue.async { [weak self] in
@@ -270,8 +290,40 @@ enum WebSocketFraming {
         let bytesConsumed: Int
     }
 
+    /// Largest payload accepted in one frame from a browser client. Client messages are small JSON
+    /// commands; the largest legitimate one is a clipboard upload of up to
+    /// `BookCastAgentServer.maxClipboardWriteBytes` plus JSON escaping.
+    static let maxClientPayloadBytes = 1024 * 1024
+    /// RFC 6455 close status codes used when a client breaks the protocol.
+    static let closeProtocolError: UInt16 = 1002
+    static let closeMessageTooBig: UInt16 = 1009
+
+    enum ClientFrameOutcome {
+        /// Not enough bytes for a whole frame yet.
+        case incomplete
+        case frame(ParsedFrame)
+        /// The client broke the protocol (unmasked frame, reserved bits or opcode, bad control
+        /// frame) or exceeded the size limit: close the connection with this status code.
+        case violation(code: UInt16)
+    }
+
+    /// Lenient decoder (no masking or opcode rules) for tests and server-to-client frames.
+    /// Returns nil for an incomplete frame or one declaring more than 16 MiB.
     static func parseNextFrame(from data: Data) -> ParsedFrame? {
-        guard data.count >= 2 else { return nil }
+        if case .frame(let frame) = decodeFrame(from: data, maxPayload: 16 * 1024 * 1024, strict: false) {
+            return frame
+        }
+        return nil
+    }
+
+    /// Strict decoder for frames received from a browser client. A violation is reported as soon
+    /// as the frame header shows it, so an oversized frame is refused before its payload is buffered.
+    static func readClientFrame(from data: Data, maxPayload: Int = WebSocketFraming.maxClientPayloadBytes) -> ClientFrameOutcome {
+        decodeFrame(from: data, maxPayload: maxPayload, strict: true)
+    }
+
+    private static func decodeFrame(from data: Data, maxPayload: Int, strict: Bool) -> ClientFrameOutcome {
+        guard data.count >= 2 else { return .incomplete }
         let b0 = data[data.startIndex]
         let b1 = data[data.startIndex + 1]
         let opcode = b0 & 0x0F
@@ -279,24 +331,42 @@ enum WebSocketFraming {
         var payloadLen = Int(b1 & 0x7F)
         var offset = 2
 
+        if strict {
+            let isFinal = (b0 & 0x80) != 0
+            let isControl = (opcode & 0x08) != 0
+            // No extension is negotiated, so the reserved bits must be clear
+            if (b0 & 0x70) != 0 { return .violation(code: closeProtocolError) }
+            // Continuation, text, binary, close, ping, pong; everything else is reserved
+            if ![0x0, 0x1, 0x2, 0x8, 0x9, 0xA].contains(opcode) { return .violation(code: closeProtocolError) }
+            // RFC 6455 section 5.1: every client-to-server frame is masked
+            if !masked { return .violation(code: closeProtocolError) }
+            // Control frames are never fragmented and carry at most 125 bytes
+            if isControl && (!isFinal || payloadLen > 125) { return .violation(code: closeProtocolError) }
+        }
+
         if payloadLen == 126 {
-            guard data.count >= offset + 2 else { return nil }
+            guard data.count >= offset + 2 else { return .incomplete }
             payloadLen = (Int(data[data.startIndex + offset]) << 8) | Int(data[data.startIndex + offset + 1])
             offset += 2
         } else if payloadLen == 127 {
-            guard data.count >= offset + 8 else { return nil }
+            guard data.count >= offset + 8 else { return .incomplete }
             var v: UInt64 = 0
             for i in 0..<8 {
                 v = (v << 8) | UInt64(data[data.startIndex + offset + i])
             }
-            guard v <= 16 * 1024 * 1024 else { return nil }
+            guard v <= UInt64(maxPayload) else {
+                return strict ? .violation(code: closeMessageTooBig) : .incomplete
+            }
             payloadLen = Int(v)
             offset += 8
+        }
+        if payloadLen > maxPayload {
+            return strict ? .violation(code: closeMessageTooBig) : .incomplete
         }
 
         var maskKey: [UInt8] = []
         if masked {
-            guard data.count >= offset + 4 else { return nil }
+            guard data.count >= offset + 4 else { return .incomplete }
             maskKey = [
                 data[data.startIndex + offset],
                 data[data.startIndex + offset + 1],
@@ -306,14 +376,14 @@ enum WebSocketFraming {
             offset += 4
         }
 
-        guard data.count >= offset + payloadLen else { return nil }
+        guard data.count >= offset + payloadLen else { return .incomplete }
         var payload = Data(data[(data.startIndex + offset)..<(data.startIndex + offset + payloadLen)])
         if masked {
             for i in 0..<payload.count {
                 payload[i] ^= maskKey[i & 3]
             }
         }
-        return ParsedFrame(opcode: opcode, payload: payload, bytesConsumed: offset + payloadLen)
+        return .frame(ParsedFrame(opcode: opcode, payload: payload, bytesConsumed: offset + payloadLen))
     }
 }
 
@@ -326,7 +396,8 @@ struct ParsedHTTPRequest {
     /// Percent-decoded path component of `target`.
     let path: String
     let query: [String: String]
-    /// Header fields keyed by lower-cased name; a repeated field keeps its last value.
+    /// Header fields keyed by lower-cased name. A repeated field keeps its last value, except
+    /// those in `HTTPRequestParser.singletonHeaders`, whose repetition is rejected.
     let headers: [String: String]
     let body: Data
     /// Bytes of the input this request occupied (head, blank line and body).
@@ -334,47 +405,92 @@ struct ParsedHTTPRequest {
 }
 
 /// HTTP/1.1 request parser. Pure logic with no I/O so it can be unit-tested.
+///
+/// It is deliberately strict, because BookCast can sit behind an HTTP reverse proxy
+/// (`tailscale serve`) and must never disagree with the proxy about where a request ends:
+/// `Transfer-Encoding`, repeated framing or credential headers, header lines without a
+/// colon, folded lines and bare CR/LF are refused instead of being interpreted.
 enum HTTPRequestParser {
     /// Largest request body accepted, in bytes.
     static let maxBodyBytes = 4 * 1024 * 1024
+    /// Largest request head (request line plus header fields, without the blank line), in bytes.
+    static let maxHeadBytes = 16 * 1024
+    /// Header fields that must appear at most once. A repeat makes the request ambiguous
+    /// (which value does a proxy in front of BookCast act on?), so it is rejected.
+    static let singletonHeaders: Set<String> = [
+        "content-length", "transfer-encoding", "host", "authorization", "origin", "sec-websocket-key",
+    ]
 
     enum Outcome {
-        /// The head or the declared body has not fully arrived yet; read more and try again.
+        /// The head has not fully arrived yet; read more and try again.
         case incomplete
-        /// The head is not valid UTF-8 or has no usable request line.
+        /// The head is complete and valid but the declared body has not fully arrived.
+        /// `head` carries everything except the body; `totalBytes` is the full request size.
+        case awaitingBody(head: ParsedHTTPRequest, totalBytes: Int)
+        /// The head is longer than `maxHeadBytes`.
+        case headTooLarge
+        /// The head is not valid UTF-8, has no usable request line, or has a malformed header line.
         case malformed
-        /// `Content-Length` is negative or larger than `maxBodyBytes`.
+        /// A header in `singletonHeaders` appears more than once.
+        case duplicateHeader(String)
+        /// The request uses `Transfer-Encoding`, which BookCast does not implement.
+        case unsupportedTransferEncoding
+        /// `Content-Length` is not a plain decimal number or is larger than `maxBodyBytes`.
         case invalidContentLength
         case request(ParsedHTTPRequest)
     }
 
-    static func parse(_ buf: Data) -> Outcome {
+    /// Parses the request at the start of `buf`. `headSearchFrom` (an offset into `buf`) lets a
+    /// caller that already scanned a prefix for the blank line skip it on the next read.
+    static func parse(_ buf: Data, headSearchFrom: Int = 0) -> Outcome {
         let sep = Data("\r\n\r\n".utf8)
-        guard let range = buf.range(of: sep) else { return .incomplete }
+        let searchStart = buf.startIndex + min(max(0, headSearchFrom), buf.count)
+        guard let range = buf.range(of: sep, in: searchStart..<buf.endIndex) else {
+            // Without the blank line the buffer may legitimately hold the head plus 3 bytes of it
+            return buf.count > maxHeadBytes + sep.count - 1 ? .headTooLarge : .incomplete
+        }
+        guard range.lowerBound - buf.startIndex <= maxHeadBytes else { return .headTooLarge }
         let headerData = buf[buf.startIndex..<range.lowerBound]
         guard let headerStr = String(data: headerData, encoding: .utf8) else { return .malformed }
 
         let lines = headerStr.components(separatedBy: "\r\n")
         guard let reqLine = lines.first else { return .malformed }
-        let parts = reqLine.split(separator: " ")
-        guard parts.count >= 2 else { return .malformed }
+        // A bare CR or LF anywhere in the head is read differently by different parsers
+        let hasBareLineBreak = lines.contains { line in
+            line.unicodeScalars.contains { $0 == "\r" || $0 == "\n" }
+        }
+        guard !hasBareLineBreak else { return .malformed }
+        let parts = reqLine.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts[0].isEmpty, !parts[1].isEmpty,
+              parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0" else { return .malformed }
         let method = String(parts[0]).uppercased()
         let rawTarget = String(parts[1])
 
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
-            }
+            // Every field line is "name: value"; a line without a colon, an empty name, or a name
+            // with white space (including an obs-fold continuation line) is refused.
+            guard let colon = line.firstIndex(of: ":") else { return .malformed }
+            let rawName = line[..<colon]
+            guard !rawName.isEmpty, !rawName.contains(where: { $0 == " " || $0 == "\t" }) else { return .malformed }
+            let k = rawName.lowercased()
+            let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if headers[k] != nil, singletonHeaders.contains(k) { return .duplicateHeader(k) }
+            headers[k] = v
         }
 
-        let contentLen = Int(headers["content-length"] ?? "0") ?? 0
-        if contentLen < 0 || contentLen > maxBodyBytes { return .invalidContentLength }
+        if headers["transfer-encoding"] != nil { return .unsupportedTransferEncoding }
+
+        var contentLen = 0
+        if let raw = headers["content-length"] {
+            guard !raw.isEmpty, raw.count <= 10,
+                  raw.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }),
+                  let n = Int(raw) else { return .invalidContentLength }
+            contentLen = n
+        }
+        if contentLen > maxBodyBytes { return .invalidContentLength }
         let bodyStart = range.upperBound
-        guard buf.endIndex - bodyStart >= contentLen else { return .incomplete }
-        let body = Data(buf[bodyStart..<(bodyStart + contentLen)])
+        let totalBytes = (bodyStart - buf.startIndex) + contentLen
 
         let urlComps = URLComponents(string: "http://localhost" + rawTarget)
         let path = urlComps?.path ?? "/"
@@ -383,6 +499,19 @@ enum HTTPRequestParser {
             query[item.name] = item.value ?? ""
         }
 
+        guard buf.endIndex - bodyStart >= contentLen else {
+            return .awaitingBody(head: ParsedHTTPRequest(
+                method: method,
+                target: rawTarget,
+                path: path,
+                query: query,
+                headers: headers,
+                body: Data(),
+                bytesConsumed: totalBytes
+            ), totalBytes: totalBytes)
+        }
+        let body = Data(buf[bodyStart..<(bodyStart + contentLen)])
+
         return .request(ParsedHTTPRequest(
             method: method,
             target: rawTarget,
@@ -390,7 +519,7 @@ enum HTTPRequestParser {
             query: query,
             headers: headers,
             body: body,
-            bytesConsumed: (bodyStart - buf.startIndex) + contentLen
+            bytesConsumed: totalBytes
         ))
     }
 }
@@ -406,6 +535,15 @@ final class BookCastServer: @unchecked Sendable {
     private var listener: NWListener?
     private var wsClients: [String: ClientSession] = [:]
     private var sseClients: [String: ClientSession] = [:]
+    /// Connections that have not become a WebSocket or SSE stream yet (no credential checked).
+    private var pendingClients: [String: ClientSession] = [:]
+    /// Most connections allowed to be waiting for a complete HTTP request at once; past this,
+    /// new connections are closed straight away so unauthenticated peers cannot pile them up.
+    static let maxPendingConnections = 64
+    /// Time a connection has to deliver one complete HTTP request before it is closed.
+    static let requestDeadlineSeconds: Double = 30
+    /// Largest body accepted on POST /api/auth, the only route that reads a body before a credential.
+    static let maxAuthBodyBytes = 8 * 1024
     private let clientsLock = NSLock()
     private let startedAt = Date()
     private var sseTimer: DispatchSourceTimer?
@@ -495,6 +633,22 @@ final class BookCastServer: @unchecked Sendable {
 
     private func accept(_ conn: NWConnection) {
         let session = ClientSession(conn: conn)
+        clientsLock.lock()
+        let admitted = pendingClients.count < Self.maxPendingConnections
+        if admitted { pendingClients[session.id] = session }
+        clientsLock.unlock()
+        guard admitted else {
+            conn.start(queue: queue)
+            conn.cancel()
+            return
+        }
+        // A connection that has not delivered a complete request in time is closed. Upgraded
+        // (WebSocket / SSE) connections and ones that already got their response are left alone.
+        queue.asyncAfter(deadline: .now() + Self.requestDeadlineSeconds) { [weak session] in
+            guard let session, !session.isWebSocket, !session.isSSE, !session.inputClosed else { return }
+            session.inputClosed = true
+            session.conn.cancel()
+        }
         conn.stateUpdateHandler = { [weak self] state in
             if case .failed = state {
                 self?.removeClient(session)
@@ -508,6 +662,7 @@ final class BookCastServer: @unchecked Sendable {
 
     private func removeClient(_ session: ClientSession) {
         clientsLock.lock()
+        pendingClients.removeValue(forKey: session.id)
         let wsExisted = wsClients.removeValue(forKey: session.id) != nil
         let sseExisted = sseClients.removeValue(forKey: session.id) != nil
         let remainingWS = wsClients.count
@@ -532,10 +687,13 @@ final class BookCastServer: @unchecked Sendable {
         session.conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
-                session.appendRecv(data)
-                if session.isWebSocket {
+                if session.inputClosed || session.isSSE {
+                    // Answered, closing, or an SSE stream (which takes no input): drop it unread
+                } else if session.isWebSocket {
+                    session.appendRecv(data)
                     self.drainWebSocketFrames(session)
-                } else if !session.isSSE {
+                } else {
+                    session.appendRecv(data)
                     self.tryHandleHTTP(session)
                 }
             }
@@ -600,24 +758,76 @@ final class BookCastServer: @unchecked Sendable {
         case 403: return "403 Forbidden"
         case 404: return "404 Not Found"
         case 405: return "405 Method Not Allowed"
+        case 413: return "413 Content Too Large"
+        case 431: return "431 Request Header Fields Too Large"
         case 500: return "500 Internal Server Error"
+        case 501: return "501 Not Implemented"
         case 503: return "503 Service Unavailable"
         default: return "\(code) Status"
         }
     }
 
+    private func sendHTTPError(_ session: ClientSession, code: Int, error: String) {
+        let payload: [String: Any] = ["ok": false, "error": error]
+        let body = BookCastAgentServer.encodeJSON(payload, pretty: false)
+        sendHTTP(session, status: Self.httpStatusString(code), contentType: "application/json", body: body, extraHeaders: ["Cache-Control": "no-store"])
+    }
+
+    /// A declared request body is only buffered for a caller that already presented a credential
+    /// in the head (Bearer header, or the PWA cookie / query token), so an unauthenticated peer
+    /// cannot make BookCast hold megabytes per connection. POST /api/auth, which carries its
+    /// credential in the body, is limited to `maxAuthBodyBytes`. Returns (status, error) to refuse.
+    private func bodyAdmissionError(_ head: ParsedHTTPRequest) -> (Int, String)? {
+        let declared = Int(head.headers["content-length"] ?? "0") ?? 0
+        if head.path == "/api/auth" {
+            return declared > Self.maxAuthBodyBytes ? (413, "payload_too_large") : nil
+        }
+        let supplied = extractToken(headers: head.headers, query: head.query)
+        if constantTimeEquals(supplied, token) { return nil }
+        let agentToken = BookCastConfigStore.shared.agentRemoteToken()
+        if !agentToken.isEmpty, constantTimeEquals(supplied, agentToken) { return nil }
+        return (401, "unauthorized")
+    }
+
     private func tryHandleHTTP(_ session: ClientSession) {
         let buf = session.takeRecvBuffer()
-        let request: ParsedHTTPRequest
-        switch HTTPRequestParser.parse(buf) {
-        case .incomplete:
+        if buf.count < session.httpBytesNeeded {
+            // The body is still arriving; nothing to parse until all of it is here
             session.putBackRecv(buf)
             return
+        }
+        let request: ParsedHTTPRequest
+        switch HTTPRequestParser.parse(buf, headSearchFrom: session.httpHeadScanFrom) {
+        case .incomplete:
+            // The blank line can only end in the last 3 bytes already seen or in new data
+            session.httpHeadScanFrom = max(0, buf.count - 3)
+            session.putBackRecv(buf)
+            return
+        case .awaitingBody(let head, let totalBytes):
+            if !session.httpBodyAdmitted {
+                if let refusal = bodyAdmissionError(head) {
+                    sendHTTPError(session, code: refusal.0, error: refusal.1)
+                    return
+                }
+                session.httpBodyAdmitted = true
+            }
+            session.httpBytesNeeded = totalBytes
+            session.putBackRecv(buf)
+            return
+        case .headTooLarge:
+            sendHTTPError(session, code: 431, error: "request_head_too_large")
+            return
         case .malformed:
-            session.conn.cancel()
+            sendHTTPError(session, code: 400, error: "malformed_request")
+            return
+        case .duplicateHeader(let name):
+            sendHTTPError(session, code: 400, error: "duplicate_header_\(name)")
+            return
+        case .unsupportedTransferEncoding:
+            sendHTTPError(session, code: 501, error: "transfer_encoding_not_supported")
             return
         case .invalidContentLength:
-            sendHTTP(session, status: "400 Bad Request", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"invalid_content_length\"}".utf8))
+            sendHTTPError(session, code: 400, error: "invalid_content_length")
             return
         case .request(let parsed):
             request = parsed
@@ -654,6 +864,7 @@ final class BookCastServer: @unchecked Sendable {
             session.sendRawHTTP(Data(sseHdr.utf8), closeAfter: false)
 
             clientsLock.lock()
+            pendingClients.removeValue(forKey: session.id)
             sseClients[session.id] = session
             clientsLock.unlock()
 
@@ -702,6 +913,7 @@ final class BookCastServer: @unchecked Sendable {
             session.sendRawHTTP(Data(upgrade.utf8), closeAfter: false)
 
             clientsLock.lock()
+            pendingClients.removeValue(forKey: session.id)
             let wasEmpty = wsClients.isEmpty
             wsClients[session.id] = session
             let count = wsClients.count
@@ -836,12 +1048,27 @@ final class BookCastServer: @unchecked Sendable {
         hdr += "\r\n"
         var out = Data(hdr.utf8)
         out.append(body)
+        // One request per connection: nothing the peer sends after this is ever parsed
+        session.inputClosed = true
         session.sendRawHTTP(out, closeAfter: true)
     }
 
     private func drainWebSocketFrames(_ session: ClientSession) {
         var buf = session.takeRecvBuffer()
-        while let frame = WebSocketFraming.parseNextFrame(from: buf) {
+        frames: while true {
+            let frame: WebSocketFraming.ParsedFrame
+            switch WebSocketFraming.readClientFrame(from: buf) {
+            case .incomplete:
+                break frames
+            case .violation(let code):
+                fputs("[BookCast] Closing WebSocket after a protocol violation (close code \(code))\n", stderr)
+                session.inputClosed = true
+                removeClient(session)
+                session.sendCloseAndCancel(code: code)
+                return
+            case .frame(let parsed):
+                frame = parsed
+            }
             buf.removeFirst(frame.bytesConsumed)
             switch frame.opcode {
             case 0x01: // Text JSON command
@@ -849,6 +1076,7 @@ final class BookCastServer: @unchecked Sendable {
                     handleWSCommand(text, from: session)
                 }
             case 0x08: // Close
+                session.inputClosed = true
                 removeClient(session)
                 session.conn.cancel()
                 return

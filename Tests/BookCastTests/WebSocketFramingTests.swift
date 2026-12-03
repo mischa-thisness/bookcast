@@ -167,6 +167,72 @@ final class WebSocketFramingTests: XCTestCase {
         XCTAssertEqual(parsed?.bytesConsumed, frame.count)
     }
 
+    // MARK: - Strict client-frame rules
+
+    private func violationCode(_ data: Data, maxPayload: Int = WebSocketFraming.maxClientPayloadBytes) -> UInt16? {
+        if case .violation(let code) = WebSocketFraming.readClientFrame(from: data, maxPayload: maxPayload) { return code }
+        return nil
+    }
+
+    func testClientFrameAcceptsMaskedTextAndPing() {
+        let key: [UInt8] = [1, 2, 3, 4]
+        for (opcode, payload) in [(UInt8(0x01), Data("{\"type\":\"ping\"}".utf8)), (UInt8(0x09), Data("p".utf8))] {
+            let frame = clientFrame(opcode: opcode, payload: payload, maskKey: key)
+            guard case .frame(let parsed) = WebSocketFraming.readClientFrame(from: frame) else {
+                XCTFail("masked opcode \(opcode) must parse")
+                continue
+            }
+            XCTAssertEqual(parsed.payload, payload)
+            XCTAssertEqual(parsed.bytesConsumed, frame.count)
+        }
+        if case .incomplete = WebSocketFraming.readClientFrame(from: Data([0x81])) {} else {
+            XCTFail("one byte is incomplete")
+        }
+    }
+
+    func testUnmaskedClientFrameIsAProtocolError() {
+        let frame = clientFrame(opcode: 0x01, payload: Data("hi".utf8), maskKey: nil)
+        XCTAssertEqual(violationCode(frame), WebSocketFraming.closeProtocolError)
+        // Reported from the two header bytes alone, before any payload arrives
+        XCTAssertEqual(violationCode(frame.prefix(2)), WebSocketFraming.closeProtocolError)
+    }
+
+    func testReservedBitsAndOpcodesAreProtocolErrors() {
+        let key: [UInt8] = [5, 6, 7, 8]
+        var rsv = clientFrame(opcode: 0x01, payload: Data("x".utf8), maskKey: key)
+        rsv[0] |= 0x40
+        XCTAssertEqual(violationCode(rsv), WebSocketFraming.closeProtocolError)
+        for opcode: UInt8 in [0x3, 0x7, 0xB, 0xF] {
+            XCTAssertEqual(violationCode(clientFrame(opcode: opcode, payload: Data(), maskKey: key)), WebSocketFraming.closeProtocolError, "opcode \(opcode)")
+        }
+    }
+
+    func testControlFramesMustBeShortAndFinal() {
+        let key: [UInt8] = [5, 6, 7, 8]
+        XCTAssertEqual(violationCode(clientFrame(opcode: 0x09, payload: patternedPayload(126), maskKey: key)), WebSocketFraming.closeProtocolError)
+        var fragmentedPing = clientFrame(opcode: 0x09, payload: Data("p".utf8), maskKey: key)
+        fragmentedPing[0] &= 0x7F
+        XCTAssertEqual(violationCode(fragmentedPing), WebSocketFraming.closeProtocolError)
+    }
+
+    func testOversizedClientFrameIsRefusedFromItsHeader() {
+        let key: [UInt8] = [9, 9, 9, 9]
+        // 16-bit length over a small limit: only the 4 header bytes are needed to refuse it
+        let medium = clientFrame(opcode: 0x01, payload: patternedPayload(300), maskKey: key)
+        XCTAssertEqual(violationCode(medium.prefix(4), maxPayload: 200), WebSocketFraming.closeMessageTooBig)
+        // 64-bit length over the default limit, payload never sent
+        var huge = Data([0x82, 0x80 | 127])
+        let declared = UInt64(WebSocketFraming.maxClientPayloadBytes + 1)
+        for shift in stride(from: 56, through: 0, by: -8) {
+            huge.append(UInt8((declared >> UInt64(shift)) & 0xFF))
+        }
+        XCTAssertEqual(violationCode(huge), WebSocketFraming.closeMessageTooBig)
+        // At the limit it waits for the payload instead
+        if case .incomplete = WebSocketFraming.readClientFrame(from: medium.prefix(8), maxPayload: 300) {} else {
+            XCTFail("a frame at the limit waits for its payload")
+        }
+    }
+
     func testOpcodeIgnoresReservedBits() {
         // FIN + RSV1 set, opcode 0x2
         let frame = Data([0xC2, 0x01, 0xAB])

@@ -14,8 +14,26 @@ final class HTTPRequestParserTests: XCTestCase {
         return nil
     }
 
+    /// True while more bytes are needed: the head has not arrived, or the body has not.
     private func isIncomplete(_ data: Data) -> Bool {
-        if case .incomplete = HTTPRequestParser.parse(data) { return true }
+        switch HTTPRequestParser.parse(data) {
+        case .incomplete, .awaitingBody: return true
+        default: return false
+        }
+    }
+
+    private func isHeadTooLarge(_ data: Data) -> Bool {
+        if case .headTooLarge = HTTPRequestParser.parse(data) { return true }
+        return false
+    }
+
+    private func duplicateHeaderName(_ text: String) -> String? {
+        if case .duplicateHeader(let name) = HTTPRequestParser.parse(Data(text.utf8)) { return name }
+        return nil
+    }
+
+    private func isUnsupportedTransferEncoding(_ text: String) -> Bool {
+        if case .unsupportedTransferEncoding = HTTPRequestParser.parse(Data(text.utf8)) { return true }
         return false
     }
 
@@ -131,6 +149,83 @@ final class HTTPRequestParserTests: XCTestCase {
         guard let request = parsed(data) else { return }
         XCTAssertEqual(request.body, body)
         XCTAssertEqual(request.bytesConsumed, data.count)
+    }
+
+    // MARK: - Framing ambiguity (request smuggling) and size limits
+
+    func testTransferEncodingIsRefusedInAnyForm() {
+        XCTAssertTrue(isUnsupportedTransferEncoding("POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n"))
+        XCTAssertTrue(isUnsupportedTransferEncoding("POST /mcp HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\nabcd"))
+        XCTAssertTrue(isUnsupportedTransferEncoding("POST /mcp HTTP/1.1\r\ntransfer-encoding: identity\r\n\r\n"))
+    }
+
+    func testRepeatedFramingAndCredentialHeadersAreRefused() {
+        XCTAssertEqual(duplicateHeaderName("POST /mcp HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx"), "content-length")
+        XCTAssertEqual(duplicateHeaderName("GET / HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n"), "host")
+        XCTAssertEqual(duplicateHeaderName("GET / HTTP/1.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n"), "authorization")
+        XCTAssertEqual(duplicateHeaderName("GET /ws HTTP/1.1\r\nOrigin: https://a.example\r\nOrigin: https://b.example\r\n\r\n"), "origin")
+        // Other repeated fields still keep their last value
+        guard let request = parsed("GET / HTTP/1.1\r\nAccept: a\r\nAccept: b\r\n\r\n") else { return }
+        XCTAssertEqual(request.headers["accept"], "b")
+    }
+
+    func testContentLengthMustBePlainDigits() {
+        for value in ["abc", "+4", "4 4", "0x10", "", "4.0", "99999999999"] {
+            XCTAssertTrue(
+                isInvalidContentLength(Data("POST /mcp HTTP/1.1\r\nContent-Length: \(value)\r\n\r\nabcd".utf8)),
+                "Content-Length '\(value)' must be refused, not read as 0"
+            )
+        }
+    }
+
+    func testHeaderLinesMustBeNameColonValue() {
+        XCTAssertTrue(isMalformed(Data("GET / HTTP/1.1\r\nNoColonHere\r\n\r\n".utf8)), "line without a colon")
+        XCTAssertTrue(isMalformed(Data("GET / HTTP/1.1\r\nContent-Length : 4\r\n\r\nabcd".utf8)), "white space before the colon")
+        XCTAssertTrue(isMalformed(Data("GET / HTTP/1.1\r\nX-A: 1\r\n folded: 2\r\n\r\n".utf8)), "obs-fold continuation line")
+        XCTAssertTrue(isMalformed(Data("GET / HTTP/1.1\r\n: empty-name\r\n\r\n".utf8)), "empty field name")
+        XCTAssertTrue(isMalformed(Data("GET / HTTP/1.1\r\nX-A: 1\nContent-Length: 4\r\n\r\nabcd".utf8)), "bare LF inside the head")
+        XCTAssertTrue(isMalformed(Data("GET / HTTP/1.1\r\nX-A: 1\rX-B: 2\r\n\r\n".utf8)), "bare CR inside the head")
+    }
+
+    func testRequestLineNeedsMethodTargetAndHTTP1Version() {
+        XCTAssertTrue(isMalformed(Data("GET /\r\n\r\n".utf8)))
+        XCTAssertTrue(isMalformed(Data("GET / HTTP/2.0\r\n\r\n".utf8)))
+        XCTAssertTrue(isMalformed(Data("GET  / HTTP/1.1\r\n\r\n".utf8)))
+        XCTAssertNotNil(parsed("GET / HTTP/1.0\r\n\r\n"))
+    }
+
+    func testUnterminatedHeadIsCappedAndAnOversizedHeadIsRefused() {
+        let filler = String(repeating: "a", count: HTTPRequestParser.maxHeadBytes)
+        XCTAssertTrue(isHeadTooLarge(Data("GET / HTTP/1.1\r\nX-Fill: \(filler)".utf8)), "no blank line after the cap")
+        XCTAssertTrue(isHeadTooLarge(Data("GET / HTTP/1.1\r\nX-Fill: \(filler)\r\n\r\n".utf8)), "complete but oversized head")
+        let fits = String(repeating: "a", count: HTTPRequestParser.maxHeadBytes - 200)
+        XCTAssertNotNil(parsed("GET / HTTP/1.1\r\nX-Fill: \(fits)\r\n\r\n"))
+    }
+
+    func testAwaitingBodyReportsTheHeadAndTotalSize() {
+        let head = "POST /api/v1/clipboard HTTP/1.1\r\nAuthorization: Bearer abc\r\nContent-Length: 10\r\n\r\n"
+        guard case .awaitingBody(let parsedHead, let total) = HTTPRequestParser.parse(Data((head + "12345").utf8)) else {
+            return XCTFail("expected awaitingBody")
+        }
+        XCTAssertEqual(total, head.utf8.count + 10)
+        XCTAssertEqual(parsedHead.path, "/api/v1/clipboard")
+        XCTAssertEqual(parsedHead.headers["authorization"], "Bearer abc")
+        XCTAssertTrue(parsedHead.body.isEmpty)
+    }
+
+    func testResumedHeadSearchFindsASeparatorSplitAcrossReads() {
+        let text = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let data = Data(text.utf8)
+        for cut in 1..<data.count {
+            let first = data.prefix(cut)
+            XCTAssertTrue(isIncomplete(first))
+            let resumeFrom = max(0, first.count - 3)
+            guard case .request(let request) = HTTPRequestParser.parse(data, headSearchFrom: resumeFrom) else {
+                XCTFail("resuming the search at \(resumeFrom) must still find the blank line")
+                continue
+            }
+            XCTAssertEqual(request.bytesConsumed, data.count)
+        }
     }
 
     func testParsingASliceThatDoesNotStartAtIndexZero() {
