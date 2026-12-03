@@ -22,13 +22,13 @@ Works directly with **Antigravity, Cursor, Claude Code, Codex, Windsurf, and Ope
   "mcpServers": {
     "bookcast": {
       "url": "http://127.0.0.1:18790/mcp",
-      "headers": { "Authorization": "Bearer <contents of ~/.config/bookcast/token>" }
+      "headers": { "Authorization": "Bearer <contents of ~/.config/bookcast/agent-token>" }
     }
   }
 }
 ```
 
-> **Authentication is always required.** Every `/mcp`, `/api/v1/*`, `/openapi.json`, and `/.well-known/agent.json` request must send `Authorization: Bearer <token>`, including requests made on the Mac itself. Requests without it get `401` (`bearer_token_required`). The token is `agent_remote_token` / `BOOKCAST_AGENT_TOKEN` if you set one, otherwise the contents of `~/.config/bookcast/token` (or `BOOKCAST_TOKEN`).
+> **Authentication is always required.** Every `/mcp`, `/api/v1/*`, `/openapi.json`, and `/.well-known/agent.json` request must send `Authorization: Bearer <agent token>`, including requests made on the Mac itself. Requests without it get `401` (`bearer_token_required`). The agent token is `BOOKCAST_AGENT_TOKEN` or `agent_remote_token` if you set one, otherwise the contents of `~/.config/bookcast/agent-token` (generated on first launch, mode `0600`). The PWA token (`~/.config/bookcast/token`, `BOOKCAST_TOKEN`) is not accepted here; configs that pasted it before this change get `401 invalid_bearer_token` and must be regenerated with `--mcp-config <client> --show-token`. Tokens must be at least 32 characters (`503 agent_token_too_weak` otherwise), and after 20 wrong tokens in a minute requests get `429 too_many_failed_attempts` for the rest of that minute. Replace the agent token with `BookCast --rotate-token agent` (or `python3 mcp/bookcast_mcp.py --rotate-token agent`); it takes effect at once.
 
 **VS Code (`.vscode/mcp.json`):**
 ```json
@@ -37,7 +37,7 @@ Works directly with **Antigravity, Cursor, Claude Code, Codex, Windsurf, and Ope
     "bookcast": {
       "type": "http",
       "url": "http://127.0.0.1:18790/mcp",
-      "headers": { "Authorization": "Bearer <contents of ~/.config/bookcast/token>" }
+      "headers": { "Authorization": "Bearer <contents of ~/.config/bookcast/agent-token>" }
     }
   }
 }
@@ -57,7 +57,7 @@ Cross-platform Python 3.9+ stdlib (zero pip installs):
 }
 ```
 
-When it talks to the local app, the stdio server reads `~/.config/bookcast/token` (or `agent_remote_token`) itself and attaches the Bearer header, so this snippet needs no token. The on-disk token is never sent to a host named by `BOOKCAST_URL`; set `BOOKCAST_AGENT_TOKEN` for that.
+When it talks to the local app, the stdio server reads `~/.config/bookcast/agent-token` (or `agent_remote_token`) itself and attaches the Bearer header, so this snippet needs no token. The on-disk token is never sent to a host named by `BOOKCAST_URL`; set `BOOKCAST_AGENT_TOKEN` for that.
 
 **When BookCast is not reachable.** The stdio server still answers `initialize`, `ping` and the tool/resource/prompt lists, so clients can connect before the app starts, but every other request gets a JSON-RPC error (`-32002`, `bookcast_unreachable`). HTTP errors from the app (`401`, `403`, `503`, ...) come back as JSON-RPC errors too (`-32001`, or `-32003` for `agent_mcp_disabled`), with `data.http_status`. A server that cannot prove it holds the token gets `-32004` (`bookcast_identity_unverified`) and is never sent the token. To run tools on *this* machine instead while the local app is down, opt in with `--local-fallback` (add it to `args`) or `BOOKCAST_LOCAL_FALLBACK=1`; `BOOKCAST_OFFLINE=1` skips the app entirely. Locally served results carry `_meta: {"dev.bookcast/served_by": "local_fallback"}` and a text notice. The fallback is never used with `BOOKCAST_URL`: the server refuses to start if both are set.
 
@@ -74,7 +74,7 @@ python3 mcp/bookcast_mcp.py --print-config vscode
 ```
 
 **Remote Tailscale / LAN Agent Connection:**
-1. Optionally set `"agent_remote_token"` to a strong random secret in `~/.config/bookcast/config.json` (or export `BOOKCAST_AGENT_TOKEN`) so agents use a credential separate from the PWA token. Once set, it is the only Bearer token the agent routes accept. If you reach the Mac by a name other than `*.ts.net` (a LAN name or your own reverse proxy), add that name to `"agent_allowed_hosts"` (or `BOOKCAST_AGENT_ALLOWED_HOSTS`), or agent requests get `403 host_not_allowed`.
+1. Optionally set `"agent_remote_token"` to a strong random secret in `~/.config/bookcast/config.json` (or export `BOOKCAST_AGENT_TOKEN`) instead of the generated `~/.config/bookcast/agent-token`. Once set, it is the only Bearer token the agent routes accept. If you reach the Mac by a name other than `*.ts.net` (a LAN name or your own reverse proxy), add that name to `"agent_allowed_hosts"` (or `BOOKCAST_AGENT_ALLOWED_HOSTS`), or agent requests get `403 host_not_allowed`.
 2. Point your stdio proxy at the remote host:
    ```bash
    BOOKCAST_URL="https://studio-mac.tailnet.ts.net:8444" \
@@ -133,7 +133,7 @@ All capabilities are also exposed over standard JSON HTTP on `http://127.0.0.1:1
 - **POST:** `/api/v1/tool/<tool_name>`, `/api/v1/stream`, `/api/v1/virtual-display`, `/api/v1/display-preset`, `/api/v1/privacy-curtain`, `/api/v1/awake`, `/api/v1/clipboard`, `/api/v1/input`, `/api/v1/config`
 
 ```bash
-AUTH="Authorization: Bearer $(cat ~/.config/bookcast/token)"
+AUTH="Authorization: Bearer $(cat ~/.config/bookcast/agent-token)"
 
 # Unified status snapshot
 curl -s -H "$AUTH" http://127.0.0.1:18790/api/v1/status
@@ -155,7 +155,7 @@ curl -N -H "$AUTH" http://127.0.0.1:18790/api/v1/events
 
 ## Safety & Security Guardrails
 
-- **Loopback-Only Listener, Bearer Always:** Binds strictly to `127.0.0.1:18790`. Every agent request requires a constant-time-checked `Authorization: Bearer <token>`, whether it arrives directly over loopback or through a reverse proxy; missing or wrong tokens get `401` (`bearer_token_required` / `invalid_bearer_token`). Only `GET /health` is public and it returns just `{"ok": true}`. `python3 mcp/bookcast_mcp.py --http` enforces the same rule (same token order: `BOOKCAST_AGENT_TOKEN`, `agent_remote_token`, `BOOKCAST_TOKEN`, `~/.config/bookcast/token`) and creates `~/.config/bookcast/token` on first start if no credential exists. It binds only loopback addresses: since it speaks plain HTTP, a `--host` such as `0.0.0.0` is refused unless you pass `--allow-remote-bind` *and* set a dedicated `BOOKCAST_AGENT_TOKEN` or `agent_remote_token` (prefer `tailscale serve` in front of `127.0.0.1`). Each connection has a 30-second socket timeout and at most 32 are served at once; malformed requests, arguments or config values get a JSON-RPC or tool error instead of stopping the server.
+- **Loopback-Only Listener, Bearer Always:** Binds strictly to `127.0.0.1:18790`. Every agent request requires a constant-time-checked `Authorization: Bearer <agent token>`, whether it arrives directly over loopback or through a reverse proxy; missing or wrong tokens get `401` (`bearer_token_required` / `invalid_bearer_token`). Only `GET /health` is public and it returns just `{"ok": true}`. `python3 mcp/bookcast_mcp.py --http` enforces the same rule (same token order: `BOOKCAST_AGENT_TOKEN`, `agent_remote_token`, `~/.config/bookcast/agent-token`; never the PWA token), the same 32-character minimum and the same failed-attempt throttle, and creates `~/.config/bookcast/agent-token` on first start if no credential exists. It binds only loopback addresses: since it speaks plain HTTP, a `--host` such as `0.0.0.0` is refused unless you pass `--allow-remote-bind` *and* set a dedicated `BOOKCAST_AGENT_TOKEN` or `agent_remote_token` (prefer `tailscale serve` in front of `127.0.0.1`). Each connection has a 30-second socket timeout and at most 32 are served at once; malformed requests, arguments or config values get a JSON-RPC or tool error instead of stopping the server.
 - **Browser CSRF / DNS-Rebinding Defense:** Any request carrying a browser `Origin:` header is immediately rejected with `403 Forbidden` (`browser_origin_forbidden`), as is any request a web page initiated (`Sec-Fetch-Site` other than `none`, `browser_fetch_forbidden`). The `Host` header must be `127.0.0.1`, `localhost`, `[::1]`, or match `agent_allowed_hosts` (default `["*.ts.net"]`, env `BOOKCAST_AGENT_ALLOWED_HOSTS`), otherwise `403` (`host_not_allowed`). All responses carry `Cache-Control: no-store`.
 - **Master Kill Switch (`agent_mcp_enabled`):** Set `"agent_mcp_enabled": false` in `~/.config/bookcast/config.json` (or `BOOKCAST_AGENT_MCP_ENABLED=false`) to immediately disable `/mcp`, `/api/v1/*`, `/openapi.json`, and `/.well-known/agent.json` (`503`). The switch cannot be changed through the API in either direction.
 - **Opt-In Synthetic Input (`agent_allow_input`):** Disabled by default (`false`). Only the Mac's owner can enable it, by editing `~/.config/bookcast/config.json` (or `BOOKCAST_AGENT_ALLOW_INPUT=true`); `bookcast_config(action="set")` and `POST /api/v1/config` reject the key. `bookcast_input` also needs macOS Accessibility permission and `"confirm": true` on every call. `confirm` is sent by the caller itself, so it guards against accidental calls only and is not a security control.

@@ -43,17 +43,21 @@ if cliArgs.contains("--help") || cliArgs.contains("-h") {
     Usage:
       BookCast                           Start HTTP/WebSocket + Embedded MCP server on 127.0.0.1:\(BookCastConfigStore.shared.resolvedPort())
       BookCast --mcp-config [client]     Print MCP client config JSON (http|stdio|claude|cursor|antigravity|codex|vscode)
-                                         Add --show-token to embed the real Bearer token instead of a placeholder
+                                         Add --show-token to embed the real agent Bearer token instead of a placeholder
+      BookCast --rotate-token [server|agent]
+                                         Replace ~/.config/bookcast/token (server, the PWA login; restart
+                                         BookCast and pair devices again) or ~/.config/bookcast/agent-token
+                                         (agent API; used at once). Add --show-token to print the new token
       BookCast --version                 Print version and exit
       BookCast --help                    Show this help message
 
     Environment Variables:
       BOOKCAST_PORT                      Listener port (default: 18790)
-      BOOKCAST_TOKEN                     PWA/WebSocket auth token, also the agent API Bearer token (fallback: ~/.config/bookcast/token)
+      BOOKCAST_TOKEN                     PWA/WebSocket auth token, at least 32 characters (fallback: ~/.config/bookcast/token)
       BOOKCAST_HOST_NAME                 Display hostname override (default: config host_name or macOS localizedName)
       BOOKCAST_CONFIG                    Path to config.json (default: ~/.config/bookcast/config.json)
       BOOKCAST_RESOURCES                 Path to PWA Resources directory
-      BOOKCAST_AGENT_TOKEN               Optional separate Bearer token for MCP and /api/v1/* (replaces BOOKCAST_TOKEN there)
+      BOOKCAST_AGENT_TOKEN               Bearer token for MCP and /api/v1/* (fallback: agent_remote_token, then ~/.config/bookcast/agent-token)
     """)
     exit(0)
 }
@@ -65,22 +69,60 @@ if let idx = cliArgs.firstIndex(of: "--mcp-config") {
     let p = BookCastConfigStore.shared.resolvedPort()
     // The agent API requires a Bearer token on every request. The credential is only written to
     // stdout when explicitly requested, so it does not end up in logs or shared terminals by accident.
+    // It is the agent token, never the PWA token.
     var bearer: String? = nil
     if cliArgs.contains("--show-token") {
-        let agentToken = BookCastConfigStore.shared.agentRemoteToken()
-        bearer = agentToken.isEmpty ? BookCastConfigStore.shared.loadOrCreateAuthToken().value : agentToken
+        bearer = BookCastConfigStore.shared.ensureAgentToken()?.value
+        if bearer == nil {
+            fputs("[BookCast] No agent token is available; printing a placeholder.\n", stderr)
+        }
     } else {
-        fputs("[BookCast] Replace the placeholder with your token (or re-run with --show-token). Token file: ~/.config/bookcast/token\n", stderr)
+        fputs("[BookCast] Replace the placeholder with your agent token (or re-run with --show-token). Token file: ~/.config/bookcast/agent-token\n", stderr)
     }
     print(BookCastAgentServer.formatMcpClientConfig(client: client, port: p, token: bearer))
     exit(0)
+}
+if let idx = cliArgs.firstIndex(of: "--rotate-token") {
+    var kindName = "server"
+    if idx + 1 < cliArgs.count, !cliArgs[idx + 1].hasPrefix("-") {
+        kindName = cliArgs[idx + 1].lowercased()
+    }
+    guard let kind = BookCastConfigStore.TokenKind(rawValue: kindName) else {
+        fputs("[BookCast] --rotate-token takes 'server' (the PWA login) or 'agent' (the agent API token)\n", stderr)
+        exit(2)
+    }
+    do {
+        let rotated = try BookCastConfigStore.shared.rotateToken(kind)
+        fputs("[BookCast] Wrote a new 256-bit \(kind.rawValue) token to \(rotated.source) (mode 0600). The old one no longer works", stderr)
+        if kind == .server {
+            fputs(" once BookCast restarts (launchctl kickstart -k gui/$(id -u)/\(BookCastConfigStore.defaultBundleID)). Then open the PWA on each device and enter the new token.\n", stderr)
+        } else {
+            fputs(". Update MCP clients that embed it (BookCast --mcp-config <client> --show-token); the stdio proxy reads the file itself.\n", stderr)
+        }
+        if cliArgs.contains("--show-token") {
+            print(rotated.value)
+        }
+        exit(0)
+    } catch {
+        fputs("[BookCast] Cannot rotate the \(kind.rawValue) token: \(error)\n", stderr)
+        exit(1)
+    }
 }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 
 let port = BookCastConfigStore.shared.resolvedPort()
-let resolvedToken = BookCastConfigStore.shared.loadOrCreateAuthToken()
+// Refuse to run with a PWA token that is too short or readable by other users
+let resolvedToken: BookCastConfigStore.ResolvedToken = {
+    do {
+        return try BookCastConfigStore.shared.loadOrCreateAuthToken()
+    } catch {
+        fputs("[BookCast] FATAL: \(error)\n", stderr)
+        exit(EXIT_FAILURE)
+    }
+}()
+let agentToken = BookCastConfigStore.shared.ensureAgentToken()
 let resDir = resolveResourcesDir()
 let capture = CaptureEngine()
 let input = InputAndSystem()
@@ -96,7 +138,7 @@ let server = BookCastServer(
 let srOk = CGPreflightScreenCaptureAccess()
 let axOk = AXIsProcessTrusted()
 let hostName = BookCastConfigStore.shared.resolvedHostName()
-fputs("[BookCast] Starting v\(BookCastConfigStore.version) (\(hostName)) on 127.0.0.1:\(port) | mcp=http://127.0.0.1:\(port)/mcp | token=\(resolvedToken.source) | resources=\(resDir.path) | ScreenRecording=\(srOk) Accessibility=\(axOk)\n", stderr)
+fputs("[BookCast] Starting v\(BookCastConfigStore.version) (\(hostName)) on 127.0.0.1:\(port) | mcp=http://127.0.0.1:\(port)/mcp | token=\(resolvedToken.source) | agent_token=\(agentToken?.source ?? "none") | resources=\(resDir.path) | ScreenRecording=\(srOk) Accessibility=\(axOk)\n", stderr)
 
 do {
     try server.start()

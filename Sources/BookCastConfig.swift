@@ -11,11 +11,14 @@ final class BookCastConfigStore: @unchecked Sendable {
     private var cached: [String: Any] = [:]
     private var loaded = false
     private let configURLOverride: URL?
+    private let credentialsDirectoryOverride: URL?
 
-    /// `configURL` pins the store to one file and bypasses `BOOKCAST_CONFIG` (used by tests).
-    /// The shared instance passes nil and resolves the path from the environment.
-    init(configURL: URL? = nil) {
+    /// `configURL` pins the store to one file and bypasses `BOOKCAST_CONFIG`, and
+    /// `credentialsDirectory` replaces `~/.config/bookcast` for the token files (both used by tests).
+    /// The shared instance passes nil and resolves the paths from the environment and home folder.
+    init(configURL: URL? = nil, credentialsDirectory: URL? = nil) {
         self.configURLOverride = configURL
+        self.credentialsDirectoryOverride = credentialsDirectory
     }
 
     var configURL: URL {
@@ -481,38 +484,152 @@ final class BookCastConfigStore: @unchecked Sendable {
         let source: String
     }
 
-    func loadOrCreateAuthToken() -> ResolvedToken {
-        if let env = ProcessInfo.processInfo.environment["BOOKCAST_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+    /// A credential BookCast must not run with (too short, or a file other users can read).
+    struct TokenError: Error, CustomStringConvertible {
+        let description: String
+        init(_ description: String) { self.description = description }
+    }
+
+    /// The two credentials BookCast keeps. `server` is the PWA / WebSocket login; `agent` is the
+    /// Bearer token of the agent API (MCP, REST v1, SSE). Neither is ever accepted for the other.
+    enum TokenKind: String {
+        case server
+        case agent
+    }
+
+    /// Directory holding the credential files (`token`, `agent-token`).
+    var credentialsDirectory: URL {
+        if let credentialsDirectoryOverride {
+            return credentialsDirectoryOverride
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/bookcast", isDirectory: true)
+    }
+
+    func tokenFileURL(_ kind: TokenKind) -> URL {
+        credentialsDirectory.appendingPathComponent(kind == .server ? "token" : "agent-token")
+    }
+
+    private static func environmentValue(_ name: String) -> String? {
+        guard let v = ProcessInfo.processInfo.environment[name]?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else {
+            return nil
+        }
+        return v
+    }
+
+    /// The PWA / WebSocket credential: `BOOKCAST_TOKEN`, else `~/.config/bookcast/token`, which is
+    /// created (256-bit, mode 0600) on first run. Throws instead of running with a token that is too
+    /// short or a file that other users can read and that could not be tightened.
+    func loadOrCreateAuthToken() throws -> ResolvedToken {
+        if let env = Self.environmentValue("BOOKCAST_TOKEN") {
+            if let problem = AuthTokenFile.validationProblem(env) {
+                throw TokenError("BOOKCAST_TOKEN \(problem). Unset it, or set a random value of at least \(AuthTokenFile.minimumLength) characters (for example the output of: openssl rand -hex 32).")
+            }
             return ResolvedToken(value: env, source: "env:BOOKCAST_TOKEN")
         }
 
-        let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser
-        let primaryURL = home.appendingPathComponent(".config/bookcast/token")
-        if let s = try? String(contentsOf: primaryURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-            return ResolvedToken(value: s, source: "~/.config/bookcast/token")
+        let url = tokenFileURL(.server)
+        let display = Self.displayPath(url)
+        switch AuthTokenFile.load(url) {
+        case .value(let value):
+            if let problem = AuthTokenFile.validationProblem(value) {
+                throw TokenError("\(display) \(problem). Run `BookCast --rotate-token` to replace it with a new random token, then pair your devices again.")
+            }
+            return ResolvedToken(value: value, source: display)
+        case .refused(let why):
+            throw TokenError("\(display) \(why). Fix it (chmod 600, owned by you) or replace it with `BookCast --rotate-token`.")
+        case .missing:
+            break
         }
 
-        // Backward-compatible fallback for existing installations sharing a mesh token
-        let fallbackURL = home.appendingPathComponent(".config/antigravity-mesh/token")
-        if let s = try? String(contentsOf: fallbackURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-            return ResolvedToken(value: s, source: "~/.config/antigravity-mesh/token")
+        // ~/.config/antigravity-mesh/token belongs to another program and is no longer read
+        let legacy = credentialsDirectory.deletingLastPathComponent().appendingPathComponent("antigravity-mesh/token")
+        if FileManager.default.fileExists(atPath: legacy.path) {
+            fputs("[BookCast] \(Self.displayPath(legacy)) is no longer used as the BookCast token. A new token is being generated; pair your devices again with it.\n", stderr)
         }
 
-        // First-run zero-friction secure token generation (32 random bytes -> 64 hex chars, 0600)
-        var bytes = [UInt8](repeating: 0, count: 32)
-        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        let generated: String
-        if status == errSecSuccess {
-            generated = bytes.map { String(format: "%02x", $0) }.joined()
-        } else {
-            generated = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+        let generated = AuthTokenFile.generate()
+        do {
+            try AuthTokenFile.store(generated, to: url)
+            fputs("[BookCast] Generated new 256-bit auth token at \(display) (mode 0600)\n", stderr)
+        } catch {
+            fputs("[BookCast] WARNING: could not save the new auth token to \(display) (\(error)); it is valid until BookCast quits\n", stderr)
         }
-        try? fm.createDirectory(at: primaryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? (generated + "\n").write(to: primaryURL, atomically: true, encoding: .utf8)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: primaryURL.path)
-        fputs("[BookCast] Generated new 256-bit auth token at ~/.config/bookcast/token (chmod 600)\n", stderr)
-        return ResolvedToken(value: generated, source: "~/.config/bookcast/token (auto-generated)")
+        return ResolvedToken(value: generated, source: "\(display) (auto-generated)")
+    }
+
+    /// The agent API credential, read on every agent request: `BOOKCAST_AGENT_TOKEN`, else
+    /// `agent_remote_token` in the config, else `~/.config/bookcast/agent-token`. Nil when none is
+    /// available (agent requests are then refused). The PWA token is never used here.
+    func agentCredential() -> ResolvedToken? {
+        if let env = Self.environmentValue("BOOKCAST_AGENT_TOKEN") {
+            return ResolvedToken(value: env, source: "env:BOOKCAST_AGENT_TOKEN")
+        }
+        let configured = agentRemoteToken()
+        if !configured.isEmpty {
+            return ResolvedToken(value: configured, source: "config:agent_remote_token")
+        }
+        let url = tokenFileURL(.agent)
+        if case .value(let value) = AuthTokenFile.load(url) {
+            return ResolvedToken(value: value, source: Self.displayPath(url))
+        }
+        return nil
+    }
+
+    /// Called at startup: creates `~/.config/bookcast/agent-token` (256-bit, mode 0600) when no
+    /// agent credential is configured, so agent clients have a token that is not the PWA login.
+    @discardableResult
+    func ensureAgentToken() -> ResolvedToken? {
+        if let existing = agentCredential() {
+            if let problem = AuthTokenFile.validationProblem(existing.value) {
+                fputs("[BookCast] WARNING: the agent token from \(existing.source) \(problem); agent requests are refused until it is replaced (BookCast --rotate-token agent)\n", stderr)
+            }
+            return existing
+        }
+        let url = tokenFileURL(.agent)
+        let display = Self.displayPath(url)
+        if case .refused(let why) = AuthTokenFile.load(url) {
+            fputs("[BookCast] WARNING: \(display) \(why); agent requests are refused until it is fixed (chmod 600) or replaced (BookCast --rotate-token agent)\n", stderr)
+            return nil
+        }
+        let generated = AuthTokenFile.generate()
+        do {
+            try AuthTokenFile.store(generated, to: url)
+        } catch {
+            fputs("[BookCast] WARNING: could not create \(display) (\(error)); set BOOKCAST_AGENT_TOKEN or agent_remote_token\n", stderr)
+            return nil
+        }
+        fputs("[BookCast] Generated new 256-bit agent token at \(display) (mode 0600)\n", stderr)
+        return ResolvedToken(value: generated, source: "\(display) (auto-generated)")
+    }
+
+    /// Replaces the credential file for `kind` with a new random token and returns it. Refuses when
+    /// an environment variable or config key overrides that file, since rotating it would change
+    /// nothing. A running BookCast reads the agent token on every request; the server token is read
+    /// at startup, so BookCast must be restarted after rotating it.
+    func rotateToken(_ kind: TokenKind) throws -> ResolvedToken {
+        let url = tokenFileURL(kind)
+        let display = Self.displayPath(url)
+        switch kind {
+        case .server:
+            if Self.environmentValue("BOOKCAST_TOKEN") != nil {
+                throw TokenError("BOOKCAST_TOKEN is set and overrides \(display); change or unset that variable instead")
+            }
+        case .agent:
+            if Self.environmentValue("BOOKCAST_AGENT_TOKEN") != nil {
+                throw TokenError("BOOKCAST_AGENT_TOKEN is set and overrides \(display); change or unset that variable instead")
+            }
+            if !agentRemoteToken().isEmpty {
+                throw TokenError("agent_remote_token in \(displayConfigPath) overrides \(display); replace or clear it there instead")
+            }
+        }
+        let value = AuthTokenFile.generate()
+        do {
+            try AuthTokenFile.store(value, to: url)
+        } catch {
+            throw TokenError("cannot write \(display): \(error)")
+        }
+        return ResolvedToken(value: value, source: display)
     }
 
     /// Bound applied to doubles before they become `Int`. `Int(Double)` traps when the value is
@@ -542,5 +659,159 @@ final class BookCastConfigStore: @unchecked Sendable {
         if let i = any as? Int { return Double(i) }
         if let s = any as? String, let d = Double(s.trimmingCharacters(in: .whitespaces)), d.isFinite { return d }
         return nil
+    }
+}
+
+/// One credential per file (`~/.config/bookcast/token`, `agent-token`), owner-only. Kept apart
+/// from the config store so per-device tokens can later add files or another backing store
+/// (such as the Keychain) behind the same load / store / validate calls.
+enum AuthTokenFile {
+    /// Shortest token accepted from a file, the environment or the config (32 characters; the
+    /// generated tokens are 64 hex characters, 256 bits).
+    static let minimumLength = 32
+
+    enum LoadResult: Equatable {
+        case missing
+        case value(String)
+        case refused(String)
+    }
+
+    /// Why `token` is not acceptable as a credential, or nil when it is.
+    static func validationProblem(_ token: String) -> String? {
+        if token.count < minimumLength {
+            return "is shorter than \(minimumLength) characters"
+        }
+        let disallowed = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+        if token.unicodeScalars.contains(where: { disallowed.contains($0) }) {
+            return "contains spaces or control characters"
+        }
+        return nil
+    }
+
+    /// 32 random bytes as 64 lower-case hex characters.
+    static func generate() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+            // SystemRandomNumberGenerator is a cryptographically secure generator on macOS too
+            var rng = SystemRandomNumberGenerator()
+            for i in bytes.indices {
+                bytes[i] = UInt8.random(in: UInt8.min...UInt8.max, using: &rng)
+            }
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Reads one credential file. A file that other users can read is changed to mode 0600 first
+    /// (and refused if that fails); a file owned by another user, or anything that is not a regular
+    /// file (symbolic links are not followed), is refused. An empty file counts as missing.
+    static func load(_ url: URL) -> LoadResult {
+        let fm = FileManager.default
+        let path = url.path
+        guard let attrs = try? fm.attributesOfItem(atPath: path) else {
+            return .missing
+        }
+        guard (attrs[.type] as? FileAttributeType) == .typeRegular else {
+            return .refused("is not a regular file (symbolic links are not followed)")
+        }
+        if let owner = (attrs[.ownerAccountID] as? NSNumber)?.uint32Value, owner != getuid() {
+            return .refused("is owned by another user")
+        }
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0o777
+        if perms & 0o077 != 0 {
+            do {
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+                fputs("[BookCast] Changed \(BookCastConfigStore.displayPath(url)) to mode 0600 (other users could read it)\n", stderr)
+            } catch {
+                return .refused("can be read by other users and could not be changed to mode 0600")
+            }
+        }
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return .refused("cannot be read as UTF-8 text")
+        }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? .missing : .value(value)
+    }
+
+    struct StoreError: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    /// Writes `value` to `url` so that the file is owner-only from the moment it exists: a
+    /// temporary file is created with mode 0600 in the same directory and renamed over the target.
+    static func store(_ value: String, to url: URL) throws {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let tmpPath = dir.appendingPathComponent(".\(url.lastPathComponent).\(getpid()).\(generate().prefix(8)).tmp").path
+        let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else {
+            throw StoreError(description: "cannot create a temporary file: \(String(cString: strerror(errno)))")
+        }
+        let bytes = Array((value + "\n").utf8)
+        let written = bytes.withUnsafeBytes { buffer in
+            Darwin.write(fd, buffer.baseAddress, buffer.count)
+        }
+        let synced = fsync(fd) == 0
+        close(fd)
+        guard written == bytes.count, synced else {
+            unlink(tmpPath)
+            throw StoreError(description: "cannot write the temporary file")
+        }
+        guard rename(tmpPath, url.path) == 0 else {
+            let reason = String(cString: strerror(errno))
+            unlink(tmpPath)
+            throw StoreError(description: "cannot replace the file: \(reason)")
+        }
+    }
+}
+
+/// Simple brute-force brake for one credential (PWA or agent). Failed checks are counted over a
+/// sliding window; once `maxFailures` fall inside it, further checks are refused (HTTP 429)
+/// without comparing the token, until the oldest failure leaves the window. This caps guessing at
+/// `maxFailures` per window. While someone keeps guessing, the real owner is refused too, for
+/// at most one window after the guessing stops.
+final class AuthFailureThrottle: @unchecked Sendable {
+    static let pwa = AuthFailureThrottle()
+    static let agent = AuthFailureThrottle()
+
+    let maxFailures: Int
+    let window: TimeInterval
+    private let now: () -> Date
+    private let lock = NSLock()
+    private var failures: [Date] = []
+
+    init(maxFailures: Int = 20, window: TimeInterval = 60, now: @escaping () -> Date = { Date() }) {
+        self.maxFailures = max(1, maxFailures)
+        self.window = window
+        self.now = now
+    }
+
+    /// True while checks must be refused without looking at the token.
+    func isLocked() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        prune()
+        return failures.count >= maxFailures
+    }
+
+    func recordFailure() {
+        lock.lock()
+        defer { lock.unlock() }
+        prune()
+        if failures.count < maxFailures {
+            failures.append(now())
+        }
+    }
+
+    /// Forgets every failure (tests).
+    func reset() {
+        lock.lock()
+        failures.removeAll()
+        lock.unlock()
+    }
+
+    private func prune() {
+        let cutoff = now().addingTimeInterval(-window)
+        failures.removeAll { $0 <= cutoff }
     }
 }

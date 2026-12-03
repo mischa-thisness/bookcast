@@ -106,14 +106,14 @@
   }
   probeCodecs();
 
-  // Extract token from URL fragment (#token=...) or query (?token=...) once, persist in localStorage, scrub URL bar
+  // Take a pairing token from the URL fragment (#token=...) only: the fragment never reaches the
+  // server or a proxy log. Persist it in localStorage and scrub the URL bar. A ?token= query is
+  // no longer accepted (it is sent to the server and kept in history); it is just scrubbed.
   const qs = new URLSearchParams(location.search);
   const hs = new URLSearchParams(location.hash.replace(/^#/, ""));
-  const urlToken = hs.get("token") || qs.get("token");
-  if (urlToken) {
-    localStorage.setItem("bookcast_token", urlToken.trim());
-    history.replaceState({}, "", location.pathname);
-  }
+  const urlToken = hs.get("token");
+  if (urlToken) localStorage.setItem("bookcast_token", urlToken.trim());
+  if (urlToken || qs.has("token")) history.replaceState({}, "", location.pathname);
   let token = localStorage.getItem("bookcast_token") || "";
 
   // Arrival lag: how much later than its best case a frame reached this device. Every video
@@ -328,21 +328,22 @@
         body: JSON.stringify({ token }),
       });
       if (r.status === 401) {
-        localStorage.removeItem("bookcast_token");
-        token = "";
-        authModal.classList.remove("hidden");
+        forgetToken();
+        return;
+      }
+      if (r.status === 429) {
+        retryAfterThrottle();
         return;
       }
     } catch {}
 
+    // The token is sent as the first WebSocket message, never in the URL
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`);
+    ws = new WebSocket(`${proto}//${location.host}/ws`);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
-      dot.className = "dot live";
-      statsEl.textContent = "Live";
-      resetLagBaseline();
-      sendJSON({ type: "request_keyframe" });
+      statsEl.textContent = "Signing in...";
+      ws.send(JSON.stringify({ type: "auth", token }));
     };
     ws.onmessage = (ev) => {
       if (ev.data instanceof ArrayBuffer) {
@@ -350,7 +351,12 @@
       } else {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === "status") applyStatus(msg);
+          if (msg.type === "auth_ok") {
+            dot.className = "dot live";
+            statsEl.textContent = "Live";
+            resetLagBaseline();
+            sendJSON({ type: "request_keyframe" });
+          } else if (msg.type === "status") applyStatus(msg);
           else if (msg.type === "pong") rttMs = Math.max(1, Math.round(performance.now() - msg.t));
           else if (msg.type === "toast") showToast(msg.message);
           else if (msg.type === "clipboard") {
@@ -361,11 +367,33 @@
         } catch {}
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       dot.className = "dot err";
+      if (ev.code === 4401) {
+        forgetToken();
+        return;
+      }
+      if (ev.code === 4429) {
+        retryAfterThrottle();
+        return;
+      }
       statsEl.textContent = "Reconnecting...";
       setTimeout(connect, 2000);
     };
+  }
+
+  // Wrong or replaced token (for example after --rotate-token): ask for the new one
+  function forgetToken() {
+    localStorage.removeItem("bookcast_token");
+    token = "";
+    authModal.classList.remove("hidden");
+  }
+
+  // Too many failed logins on the Mac: wait out the window instead of adding to it
+  function retryAfterThrottle() {
+    dot.className = "dot err";
+    statsEl.textContent = "Too many failed logins, retrying in 60s";
+    setTimeout(connect, 60000);
   }
 
   // Ping four times a second: measures round-trip time and carries congestion feedback

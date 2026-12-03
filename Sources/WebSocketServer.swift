@@ -597,6 +597,31 @@ enum BrowserOriginPolicy {
     }
 }
 
+/// In-band WebSocket login. The PWA opens `/ws` with no credential in the URL (URLs end up in
+/// browser history, proxy logs and referrers) and sends `{"type":"auth","token":"..."}` as its
+/// first message. The server answers `{"type":"auth_ok"}` and starts the stream, or sends
+/// `{"type":"auth_failed","error":...}` and closes the socket with one of the codes below.
+enum WebSocketAuth {
+    /// The first message was not an auth message: the client reconnects and tries again.
+    static let closeAuthRequired: UInt16 = 4400
+    /// Wrong token: the PWA forgets the stored token and asks for it again.
+    static let closeInvalidToken: UInt16 = 4401
+    /// Too many failed logins (`AuthFailureThrottle.pwa`): the PWA retries later.
+    static let closeThrottled: UInt16 = 4429
+
+    /// The token carried by an auth message, or nil when `text` is not one.
+    static func token(fromAuthMessage text: String) -> String? {
+        guard let data = text.data(using: .utf8),
+              let msg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (msg["type"] as? String) == "auth",
+              let raw = msg["token"] as? String else {
+            return nil
+        }
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.isEmpty ? nil : token
+    }
+}
+
 final class BookCastServer: @unchecked Sendable {
     private let port: UInt16
     private let token: String
@@ -642,7 +667,6 @@ final class BookCastServer: @unchecked Sendable {
 
         self.agentServer = BookCastAgentServer(
             port: port,
-            serverAuthToken: token,
             tokenSource: tokenSource,
             resourceDir: resourceDir,
             capture: capture,
@@ -750,15 +774,18 @@ final class BookCastServer: @unchecked Sendable {
 
     /// Clients can check that whatever answers on the port holds the BookCast token before they
     /// send it: `GET /api/identity?nonce=<32-128 hex chars>` returns HMAC-SHA256 proofs keyed by
-    /// the token, without the token ever crossing the connection. `proof` uses the server token
-    /// (label "server"); `agentProof` uses `agent_remote_token` when one is configured and the
-    /// server token otherwise (label "agent"), so the response shape does not reveal which is set.
+    /// the token, without the token ever crossing the connection. `proof` uses the server (PWA)
+    /// token (label "server"); `agentProof` uses the agent token (label "agent"), or a random
+    /// per-process key while none is available, so the response shape never changes.
     static func identityProof(token: String, label: String, nonce: String) -> String {
         let key = SymmetricKey(data: Data(token.utf8))
         let message = Data("bookcast-identity-v1:\(label):\(nonce)".utf8)
         let mac = HMAC<SHA256>.authenticationCode(for: message, using: key)
         return Data(mac).map { String(format: "%02x", $0) }.joined()
     }
+
+    /// Key for `agentProof` while no agent token exists: proves nothing, matches no client.
+    private static let unusedIdentityKey = AuthTokenFile.generate()
 
     static func isValidIdentityNonce(_ nonce: String) -> Bool {
         (32...128).contains(nonce.count) && nonce.unicodeScalars.allSatisfy { "0123456789abcdef".unicodeScalars.contains($0) }
@@ -775,10 +802,11 @@ final class BookCastServer: @unchecked Sendable {
             conn.cancel()
             return
         }
-        // A connection that has not delivered a complete request in time is closed. Upgraded
-        // (WebSocket / SSE) connections and ones that already got their response are left alone.
+        // A connection that has not delivered a complete request in time is closed, and so is a
+        // WebSocket that has not logged in by then. Authenticated WebSocket and SSE streams, and
+        // connections that already got their response, are left alone.
         queue.asyncAfter(deadline: .now() + Self.requestDeadlineSeconds) { [weak session] in
-            guard let session, !session.isWebSocket, !session.isSSE, !session.inputClosed else { return }
+            guard let session, !(session.isWebSocket && session.authenticated), !session.isSSE, !session.inputClosed else { return }
             session.inputClosed = true
             session.conn.cancel()
         }
@@ -863,15 +891,13 @@ final class BookCastServer: @unchecked Sendable {
         BookCastAgentServer.constantTimeEquals(a, b)
     }
 
-    /// Credential from `Authorization: Bearer`, the `token` query parameter, or (when `allowCookie`)
-    /// the `bookcast_token` cookie. The cookie is ambient (the browser attaches it to requests any
-    /// same-site page makes), so routes that grant control over the Mac do not accept it.
-    private func extractToken(headers: [String: String], query: [String: String], allowCookie: Bool = true) -> String {
+    /// Credential from `Authorization: Bearer` or (when `allowCookie`) the `bookcast_token` cookie.
+    /// Never from the URL: query strings end up in browser history, proxy logs and referrers.
+    /// The cookie is ambient (the browser attaches it to requests any same-site page makes), so
+    /// routes that grant control over the Mac do not accept it.
+    private func extractToken(headers: [String: String], allowCookie: Bool = true) -> String {
         if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
             return String(auth.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let q = query["token"], !q.isEmpty {
-            return q
         }
         if allowCookie, let cookie = headers["cookie"] {
             for part in cookie.split(separator: ";") {
@@ -882,6 +908,26 @@ final class BookCastServer: @unchecked Sendable {
             }
         }
         return ""
+    }
+
+    private enum TokenCheck {
+        case valid
+        case invalid
+        case throttled
+    }
+
+    /// Compares a PWA credential with the server token. Wrong (non-empty) tokens count towards
+    /// `AuthFailureThrottle.pwa`; past its limit every check is refused without comparing.
+    private func checkServerToken(_ supplied: String) -> TokenCheck {
+        let throttle = AuthFailureThrottle.pwa
+        if throttle.isLocked() { return .throttled }
+        if constantTimeEquals(supplied, token) { return .valid }
+        if !supplied.isEmpty { throttle.recordFailure() }
+        return .invalid
+    }
+
+    static func isAgentRoute(_ routeKey: String) -> Bool {
+        routeKey == "mcp" || routeKey == "openapi.json" || routeKey == ".well-known/agent.json" || routeKey.hasPrefix("api/v1/")
     }
 
     private static func httpStatusString(_ code: Int) -> String {
@@ -895,6 +941,7 @@ final class BookCastServer: @unchecked Sendable {
         case 404: return "404 Not Found"
         case 405: return "405 Method Not Allowed"
         case 413: return "413 Content Too Large"
+        case 429: return "429 Too Many Requests"
         case 431: return "431 Request Header Fields Too Large"
         case 500: return "500 Internal Server Error"
         case 501: return "501 Not Implemented"
@@ -909,20 +956,32 @@ final class BookCastServer: @unchecked Sendable {
         sendHTTP(session, status: Self.httpStatusString(code), contentType: "application/json", body: body, extraHeaders: ["Cache-Control": "no-store"])
     }
 
-    /// A declared request body is only buffered for a caller that already presented a credential
-    /// in the head (Bearer header, or the PWA cookie / query token), so an unauthenticated peer
-    /// cannot make BookCast hold megabytes per connection. POST /api/auth, which carries its
-    /// credential in the body, is limited to `maxAuthBodyBytes`. Returns (status, error) to refuse.
+    /// A declared request body is only buffered for a caller that already presented the route's
+    /// credential in the head (the agent token on agent routes, the PWA token elsewhere), so an
+    /// unauthenticated peer cannot make BookCast hold megabytes per connection. POST /api/auth,
+    /// which carries its credential in the body, is limited to `maxAuthBodyBytes`. Wrong tokens
+    /// count towards the matching throttle. Returns (status, error) to refuse.
     private func bodyAdmissionError(_ head: ParsedHTTPRequest) -> (Int, String)? {
         let declared = Int(head.headers["content-length"] ?? "0") ?? 0
         if head.path == "/api/auth" {
             return declared > Self.maxAuthBodyBytes ? (413, "payload_too_large") : nil
         }
-        let supplied = extractToken(headers: head.headers, query: head.query)
-        if constantTimeEquals(supplied, token) { return nil }
-        let agentToken = BookCastConfigStore.shared.agentRemoteToken()
-        if !agentToken.isEmpty, constantTimeEquals(supplied, agentToken) { return nil }
-        return (401, "unauthorized")
+        let supplied = extractToken(headers: head.headers)
+        let routeKey = head.path.hasPrefix("/") ? String(head.path.dropFirst()) : head.path
+        if Self.isAgentRoute(routeKey) {
+            let throttle = AuthFailureThrottle.agent
+            if throttle.isLocked() { return (429, "too_many_failed_attempts") }
+            if let agentToken = BookCastConfigStore.shared.agentCredential()?.value, constantTimeEquals(supplied, agentToken) {
+                return nil
+            }
+            if !supplied.isEmpty { throttle.recordFailure() }
+            return (401, "unauthorized")
+        }
+        switch checkServerToken(supplied) {
+        case .valid: return nil
+        case .invalid: return (401, "unauthorized")
+        case .throttled: return (429, "too_many_failed_attempts")
+        }
     }
 
     private func tryHandleHTTP(_ session: ClientSession) {
@@ -1032,44 +1091,36 @@ final class BookCastServer: @unchecked Sendable {
                 sendHTTPError(session, code: 403, error: refusal)
                 return
             }
-            // No cookie here: a same-site page could otherwise open a fully privileged socket
-            let supplied = extractToken(headers: headers, query: query, allowCookie: false)
-            guard constantTimeEquals(supplied, token) else {
-                sendHTTP(session, status: "401 Unauthorized", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
-                return
-            }
             guard let wsKey = headers["sec-websocket-key"] else {
                 sendHTTP(session, status: "400 Bad Request", contentType: "text/plain", body: Data("Missing Sec-WebSocket-Key".utf8))
                 return
             }
+            // Scripts may log in with a Bearer header; the PWA logs in with its first message
+            // (WebSocketAuth). Never from the URL (query strings end up in history and logs) and
+            // never from the cookie (a same-site page could otherwise open a privileged socket).
+            var preAuthenticated = false
+            let bearer = extractToken(headers: headers, allowCookie: false)
+            if !bearer.isEmpty {
+                switch checkServerToken(bearer) {
+                case .valid:
+                    preAuthenticated = true
+                case .invalid:
+                    sendHTTP(session, status: "401 Unauthorized", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
+                    return
+                case .throttled:
+                    sendHTTPError(session, code: 429, error: "too_many_failed_attempts")
+                    return
+                }
+            }
             let accept = WebSocketFraming.acceptKey(for: wsKey)
             let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
+            // Until it logs in, the socket stays a pending connection: it gets no video, audio or
+            // status, its commands are not run, and it is closed at the request deadline.
             session.isWebSocket = true
-            session.authenticated = true
-            session.viewOnly = BookCastConfigStore.shared.isRemoteViewOnly()
-            session.onVideoBacklogDrained = { [weak self] needsKeyframe in
-                guard let self else { return }
-                if needsKeyframe { self.requestRecoveryKeyframe() }
-                self.capture.videoBacklogDrained()
-            }
             session.sendRawHTTP(Data(upgrade.utf8), closeAfter: false)
-
-            clientsLock.lock()
-            pendingClients.removeValue(forKey: session.id)
-            let wasEmpty = wsClients.isEmpty
-            wsClients[session.id] = session
-            let count = wsClients.count
-            clientsLock.unlock()
-
-            fputs("[BookCast] WS client connected (active=\(count))\n", stderr)
-            if wasEmpty {
-                input.wakeDisplay()
-                capture.start()
-            } else {
-                capture.requestKeyframe()
+            if preAuthenticated {
+                admitWebSocket(session)
             }
-            sendStatusMessage(to: session)
-            broadcastStatus()
             if buf.count > request.bytesConsumed {
                 session.appendRecv(Data(buf.dropFirst(request.bytesConsumed)))
                 drainWebSocketFrames(session)
@@ -1124,13 +1175,13 @@ final class BookCastServer: @unchecked Sendable {
                 sendHTTPError(session, code: 400, error: "invalid_nonce")
                 return
             }
-            let agentToken = BookCastConfigStore.shared.agentRemoteToken()
+            let agentToken = BookCastConfigStore.shared.agentCredential()?.value ?? ""
             let payload: [String: Any] = [
                 "ok": true,
                 "service": "BookCast",
                 "alg": "HMAC-SHA256",
                 "proof": Self.identityProof(token: token, label: "server", nonce: nonce),
-                "agentProof": Self.identityProof(token: agentToken.isEmpty ? token : agentToken, label: "agent", nonce: nonce),
+                "agentProof": Self.identityProof(token: agentToken.isEmpty ? Self.unusedIdentityKey : agentToken, label: "agent", nonce: nonce),
             ]
             sendHTTP(session, status: "200 OK", contentType: "application/json", body: BookCastAgentServer.encodeJSON(payload, pretty: false), extraHeaders: ["Cache-Control": "no-store"])
             return
@@ -1141,10 +1192,16 @@ final class BookCastServer: @unchecked Sendable {
             if let obj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any], let t = obj["token"] as? String {
                 supplied = t.trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
-                supplied = extractToken(headers: headers, query: query, allowCookie: false)
+                supplied = extractToken(headers: headers, allowCookie: false)
             }
-            guard constantTimeEquals(supplied, token) else {
+            switch checkServerToken(supplied) {
+            case .valid:
+                break
+            case .invalid:
                 sendHTTP(session, status: "401 Unauthorized", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"invalid token\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
+                return
+            case .throttled:
+                sendHTTPError(session, code: 429, error: "too_many_failed_attempts")
                 return
             }
             let cookie = "bookcast_token=\(token); Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=2592000"
@@ -1153,9 +1210,14 @@ final class BookCastServer: @unchecked Sendable {
         }
 
         // Legacy authenticated REST endpoints (preserved for PWA & direct script compatibility)
-        let supplied = extractToken(headers: headers, query: query)
-        guard constantTimeEquals(supplied, token) else {
+        switch checkServerToken(extractToken(headers: headers)) {
+        case .valid:
+            break
+        case .invalid:
             sendHTTP(session, status: "401 Unauthorized", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
+            return
+        case .throttled:
+            sendHTTPError(session, code: 429, error: "too_many_failed_attempts")
             return
         }
 
@@ -1296,9 +1358,13 @@ final class BookCastServer: @unchecked Sendable {
             }
             buf.removeFirst(frame.bytesConsumed)
             switch frame.opcode {
-            case 0x01: // Text JSON command
+            case 0x01: // Text JSON command (the first one must log in, see WebSocketAuth)
                 if let text = String(data: frame.payload, encoding: .utf8) {
-                    handleWSCommand(text, from: session)
+                    if !session.authenticated {
+                        guard authenticateWebSocket(session, message: text) else { return }
+                    } else {
+                        handleWSCommand(text, from: session)
+                    }
                 }
             case 0x08: // Close
                 session.inputClosed = true
@@ -1314,6 +1380,66 @@ final class BookCastServer: @unchecked Sendable {
         if !buf.isEmpty {
             session.putBackRecv(buf)
         }
+    }
+
+    /// Handles the first text message of a socket that has not logged in. Returns true when the
+    /// session is now authenticated; otherwise an `auth_failed` message and a close frame
+    /// (4400 not an auth message, 4401 wrong token, 4429 throttled) are on their way and the
+    /// socket is closing.
+    private func authenticateWebSocket(_ session: ClientSession, message: String) -> Bool {
+        guard let supplied = WebSocketAuth.token(fromAuthMessage: message) else {
+            rejectWebSocket(session, code: WebSocketAuth.closeAuthRequired, error: "auth_required")
+            return false
+        }
+        switch checkServerToken(supplied) {
+        case .valid:
+            admitWebSocket(session)
+            return true
+        case .invalid:
+            rejectWebSocket(session, code: WebSocketAuth.closeInvalidToken, error: "invalid_token")
+        case .throttled:
+            rejectWebSocket(session, code: WebSocketAuth.closeThrottled, error: "too_many_failed_attempts")
+        }
+        return false
+    }
+
+    private func rejectWebSocket(_ session: ClientSession, code: UInt16, error: String) {
+        if let d = try? JSONSerialization.data(withJSONObject: ["type": "auth_failed", "error": error]),
+           let s = String(data: d, encoding: .utf8) {
+            session.sendText(s)
+        }
+        session.inputClosed = true
+        removeClient(session)
+        session.sendCloseAndCancel(code: code)
+    }
+
+    /// Turns a logged-in socket into a viewer: it joins the broadcast list and gets the stream.
+    private func admitWebSocket(_ session: ClientSession) {
+        session.authenticated = true
+        session.viewOnly = BookCastConfigStore.shared.isRemoteViewOnly()
+        session.onVideoBacklogDrained = { [weak self] needsKeyframe in
+            guard let self else { return }
+            if needsKeyframe { self.requestRecoveryKeyframe() }
+            self.capture.videoBacklogDrained()
+        }
+
+        clientsLock.lock()
+        pendingClients.removeValue(forKey: session.id)
+        let wasEmpty = wsClients.isEmpty
+        wsClients[session.id] = session
+        let count = wsClients.count
+        clientsLock.unlock()
+
+        fputs("[BookCast] WS client connected (active=\(count))\n", stderr)
+        session.sendText("{\"type\":\"auth_ok\"}")
+        if wasEmpty {
+            input.wakeDisplay()
+            capture.start()
+        } else {
+            capture.requestKeyframe()
+        }
+        sendStatusMessage(to: session)
+        broadcastStatus()
     }
 
     private func handleWSCommand(_ text: String, from session: ClientSession) {
