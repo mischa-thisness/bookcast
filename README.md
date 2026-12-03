@@ -251,9 +251,11 @@ On first launch, BookCast generates two 256-bit tokens (mode `0600`) if they do 
 
 To replace a token (for example after losing a phone), run `/Applications/BookCast.app/Contents/MacOS/BookCast --rotate-token` for the PWA token, then restart BookCast (`launchctl kickstart -k gui/$(id -u)/dev.bookcast.app`) and enter the new token on each device; or `--rotate-token agent` for the agent token, which takes effect at once. Add `--show-token` to print the new value.
 
-Grant macOS permissions in **System Settings → Privacy & Security**:
+Grant macOS permissions in **System Settings → Privacy & Security**. On first launch BookCast asks for both, which also adds it to these lists (if it is missing, add `/Applications/BookCast.app` with **+**):
 1. **Screen & System Audio Recording** → enable **BookCast**
 2. **Accessibility** → enable **BookCast** *(required for cursor & keyboard control)*
+
+macOS applies a new Screen Recording grant only when BookCast starts again: choose **Restart BookCast** in its menu-bar menu (it also lists any permission still missing), then reconnect.
 
 ### 3. Expose Privately Over Tailscale Serve (Recommended)
 
