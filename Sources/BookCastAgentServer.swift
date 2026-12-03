@@ -743,16 +743,20 @@ final class BookCastAgentServer: @unchecked Sendable {
         case "enable", "on":
             input.setPrivacyCurtain(true)
             stateBroadcastHandler()
-            return (true, ["ok": true, "action": "enable", "privacy_curtain": true])
+            // Reported from the windows actually on screen, not from the request.
+            let covered = input.privacyCurtainActive
+            return (covered, covered
+                ? ["ok": true, "action": "enable", "privacy_curtain": true]
+                : ["ok": false, "action": "enable", "privacy_curtain": false, "error": "curtain_not_covering_all_screens"])
         case "disable", "off":
             input.setPrivacyCurtain(false)
             stateBroadcastHandler()
-            return (true, ["ok": true, "action": "disable", "privacy_curtain": false])
+            return (true, ["ok": true, "action": "disable", "privacy_curtain": input.privacyCurtainActive])
         case "toggle":
             let next = !input.privacyCurtainActive
             input.setPrivacyCurtain(next)
             stateBroadcastHandler()
-            return (true, ["ok": true, "action": "toggle", "privacy_curtain": next])
+            return (true, ["ok": true, "action": "toggle", "privacy_curtain": input.privacyCurtainActive])
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["enable", "disable", "toggle", "status"]])
         }

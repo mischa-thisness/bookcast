@@ -50,7 +50,7 @@ Licensed under the [MIT License](LICENSE).
 
 - **Headless / Clamshell Virtual Displays & System Controls (`Sources/VirtualDisplayManager.swift`, `Sources/InputAndSystem.swift`):**
   - Zero-dependency native `CGVirtualDisplay` creating 120Hz HiDPI virtual screens on demand: **20:9 Mobile OLED** (`1496×672 @2x = 2992×1344 @120Hz`) and **16:9 Desktop** (`1920×1080 @2x = 3840×2160 @120Hz`).
-  - **Native Privacy Curtain:** Borderless black `NSWindow` overlays with `sharingType = .none` across physical monitors so local screens go completely dark while remote viewers still see the live desktop.
+  - **Native Privacy Curtain:** Borderless black `NSWindow` overlays with `sharingType = .none` across physical monitors so local screens go completely dark while remote viewers still see the live desktop. Displays attached later are covered too, and if the last viewer disconnects the curtain stays up and the Mac locks after 30 seconds without a reconnect (see `SECURITY.md`).
   - Config-driven `displayplacer` presets (`phone`, `desk`, or custom layouts) that automatically adapt across docked, undocked, and clamshell topologies.
   - `caffeinate` display wake pulses & persistent keep-awake, plus bidirectional `NSPasteboard` clipboard sync.
 

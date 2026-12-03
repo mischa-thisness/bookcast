@@ -646,6 +646,9 @@ final class BookCastServer: @unchecked Sendable {
     /// Largest body accepted on POST /api/auth, the only route that reads a body before a credential.
     static let maxAuthBodyBytes = 8 * 1024
     private let clientsLock = NSLock()
+    /// Bumped (under clientsLock) when a viewer connects or a curtain hold starts; a pending
+    /// session lock only fires if the value is unchanged when its grace period ends.
+    private var curtainHoldGeneration: UInt64 = 0
     private let startedAt = Date()
     private var sseTimer: DispatchSourceTimer?
     /// Uptime (ns) of the last keyframe requested to resynchronise a back-pressured viewer.
@@ -836,7 +839,11 @@ final class BookCastServer: @unchecked Sendable {
             fputs("[BookCast] WS client disconnected (active=\(remainingWS))\n", stderr)
             if remainingWS == 0 {
                 capture.stop()
-                input.setPrivacyCurtain(false)
+                // Never drop the curtain just because the phone lost signal: keep it up, and lock
+                // the session if no viewer is back within the grace period.
+                if PrivacyCurtainDisconnectPolicy.shouldHoldCurtain(curtainActive: input.privacyCurtainActive, remainingViewers: 0) {
+                    holdCurtainThenLock()
+                }
             } else {
                 // The viewer that left may have been the one holding frames back.
                 capture.videoBacklogDrained()
@@ -844,6 +851,42 @@ final class BookCastServer: @unchecked Sendable {
             broadcastStatus()
         } else if sseExisted {
             fputs("[BookCast] SSE client disconnected\n", stderr)
+        }
+    }
+
+    /// Starts the Privacy Curtain disconnect grace period (see PrivacyCurtainDisconnectPolicy).
+    private func holdCurtainThenLock() {
+        clientsLock.lock()
+        curtainHoldGeneration &+= 1
+        let armed = curtainHoldGeneration
+        clientsLock.unlock()
+        fputs("[BookCast] Last viewer left with the Privacy Curtain up; locking the session in \(Int(PrivacyCurtainDisconnectPolicy.graceSeconds))s unless a viewer reconnects\n", stderr)
+
+        queue.asyncAfter(deadline: .now() + PrivacyCurtainDisconnectPolicy.graceSeconds) { [weak self] in
+            guard let self else { return }
+            self.clientsLock.lock()
+            let viewers = self.wsClients.count
+            let current = self.curtainHoldGeneration
+            self.clientsLock.unlock()
+            guard PrivacyCurtainDisconnectPolicy.shouldLockWhenGraceEnds(
+                curtainActive: self.input.privacyCurtainActive,
+                remainingViewers: viewers,
+                armedGeneration: armed,
+                currentGeneration: current
+            ) else { return }
+
+            DispatchQueue.main.async {
+                let requested = self.input.requestSessionLock()
+                DispatchQueue.main.asyncAfter(deadline: .now() + PrivacyCurtainDisconnectPolicy.lockConfirmSeconds) {
+                    let locked = self.input.isSessionLocked()
+                    if PrivacyCurtainDisconnectPolicy.shouldLowerCurtainAfterLock(sessionLocked: locked) {
+                        fputs("[BookCast] Session locked; lowering the Privacy Curtain\n", stderr)
+                        self.input.setPrivacyCurtain(false)
+                    } else {
+                        fputs("[BookCast] Could not confirm a session lock (requested=\(requested)); keeping the Privacy Curtain up\n", stderr)
+                    }
+                }
+            }
         }
     }
 
@@ -1430,6 +1473,7 @@ final class BookCastServer: @unchecked Sendable {
         pendingClients.removeValue(forKey: session.id)
         let wasEmpty = wsClients.isEmpty
         wsClients[session.id] = session
+        curtainHoldGeneration &+= 1
         let count = wsClients.count
         clientsLock.unlock()
 
