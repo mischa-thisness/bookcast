@@ -16,7 +16,7 @@ struct DisplayInfo: Codable {
     let isMain: Bool
 }
 
-struct StreamConfig: Codable {
+struct StreamConfig: Codable, Equatable {
     var displayIndex: Int = 0
     var width: Int = 1600
     var height: Int = 900
@@ -162,7 +162,13 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private let audioQueue = DispatchQueue(label: "\(BookCastConfigStore.defaultBundleID).audio", qos: .userInteractive)
     private let stateLock = NSLock()
 
+    /// The running stream (stateLock). Written only by reconfiguration steps and by the
+    /// delegate when ScreenCaptureKit stops it; callbacks from any other stream are ignored.
     private var stream: SCStream?
+    /// Whether capture should be running: set by start/restart/applyConfig, cleared by stop()
+    /// (stateLock). Unlike `isRunning` it changes the moment a caller asks, so a stop() that
+    /// arrives while a start is still in flight makes that start tear down what it built.
+    private var desiredRunning = false
     private var compressionSession: VTCompressionSession?
     private var activeCodec: String = "h264"
     private var currentConfig = StreamConfig()
@@ -183,7 +189,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// Mirror of the encoder's current bitrate for status output (stateLock).
     private var liveBitrateBps = 0
     private var adaptiveBitrateActive = false
-    /// Tail of the serial chain of reconfiguration steps (capture queue only).
+    /// Tail of the serial chain of start / stop / reconfiguration steps (capture queue only).
     private var reconfigureTail: Task<Void, Never>?
     private var encodedWidth: Int = 0
     private var encodedHeight: Int = 0
@@ -366,11 +372,13 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         mutate(&currentConfig)
         currentConfig = currentConfig.normalized()
         let updated = currentConfig
-        let running = isRunning
+        // A start still in flight counts as running: the step queued here runs after it and
+        // applies whatever that start did not pick up.
+        let wanted = desiredRunning
         stateLock.unlock()
 
-        if running && restartIfRunning {
-            scheduleReconcile(forceRestart: false, startIfStopped: false)
+        if wanted && restartIfRunning {
+            scheduleReconcile(forceRestart: false)
         } else {
             onStateChanged?()
         }
@@ -387,8 +395,9 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             preferredDisplayID = nil
         }
         currentConfig = cfg
+        desiredRunning = true
         stateLock.unlock()
-        scheduleReconcile(forceRestart: false, startIfStopped: true)
+        scheduleReconcile(forceRestart: false)
     }
 
     func selectDisplay(byID displayID: CGDirectDisplayID?) {
@@ -408,7 +417,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.stateLock.unlock()
             if running {
                 // The display topology just changed: always rebuild the content filter.
-                self.scheduleReconcile(forceRestart: true, startIfStopped: false)
+                self.scheduleReconcile(forceRestart: true)
             } else {
                 self.onStateChanged?()
             }
@@ -416,39 +425,57 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     func start() {
-        scheduleReconcile(forceRestart: true, startIfStopped: true)
+        stateLock.withLock { desiredRunning = true }
+        scheduleReconcile(forceRestart: true)
     }
 
     func restart() {
-        scheduleReconcile(forceRestart: true, startIfStopped: true)
+        start()
     }
 
+    /// Whether capture is running or has been asked to run (a start may still be in flight).
+    func isCaptureWanted() -> Bool {
+        stateLock.withLock { desiredRunning || isRunning }
+    }
+
+    /// Stops capture. Frames stop flowing at once; the stream and encoder are torn down as a
+    /// step in the same serial chain as starts, after any start already queued or in flight.
     func stop() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.stateLock.lock()
+        stateLock.withLock {
+            desiredRunning = false
+            isRunning = false
+        }
+        scheduleStep { [weak self] in
+            await self?.teardownAsync()
+        }
+    }
+
+    /// Tears down the stream and encoder (one step of the serial chain).
+    private func teardownAsync() async {
+        let old: SCStream? = stateLock.withLock {
+            let st = self.stream
+            self.stream = nil
             self.isRunning = false
             self.encodedWidth = 0
             self.encodedHeight = 0
             self.appliedConfig = nil
             self.appliedPreferredDisplayID = nil
             self.liveBitrateBps = 0
-            self.stateLock.unlock()
+            return st
+        }
+        try? await old?.stopCapture()
+        await onCaptureQueue { [weak self] in
+            guard let self else { return }
             self.heldFrame = nil
             // The next session starts from the configured bitrate again.
             self.bitrateController = nil
-
-            let st = self.stream
-            self.stream = nil
-            Task {
-                try? await st?.stopCapture()
-            }
             if let sess = self.compressionSession {
                 VTCompressionSessionInvalidate(sess)
                 self.compressionSession = nil
             }
-            self.onStateChanged?()
         }
+        audioOutputAttached = false
+        onStateChanged?()
     }
 
     static func probeVideoToolboxSupport() -> (h264: Bool, hevc: Bool) {
@@ -477,42 +504,47 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         return (canCreate(kCMVideoCodecType_H264), canCreate(kCMVideoCodecType_HEVC))
     }
 
-    /// Queues one reconfiguration step. Steps run strictly one after another, so a burst of
-    /// setting changes cannot interleave two stream rebuilds or compare against stale state.
-    private func scheduleReconcile(forceRestart: Bool, startIfStopped: Bool) {
+    /// Queues one step of the serial chain. Starts, stops and reconfigurations run strictly
+    /// one after another, so a burst of calls cannot interleave two stream rebuilds, leak a
+    /// stream started after a stop, or compare against stale state.
+    private func scheduleStep(_ body: @escaping @Sendable () async -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
             let previous = self.reconfigureTail
-            self.reconfigureTail = Task { [weak self] in
+            self.reconfigureTail = Task {
                 _ = await previous?.value
-                await self?.reconcile(forceRestart: forceRestart, startIfStopped: startIfStopped)
+                await body()
             }
+        }
+    }
+
+    private func scheduleReconcile(forceRestart: Bool) {
+        scheduleStep { [weak self] in
+            await self?.reconcile(forceRestart: forceRestart)
         }
     }
 
     /// Brings the running pipeline in line with `currentConfig` using the cheapest step:
     /// nothing when nothing changed, live property updates for bitrate / fps / audio, a new
     /// compression session for size or codec, and a full stream rebuild only for a display
-    /// or Sharp Text change (or when a live step fails).
-    private func reconcile(forceRestart: Bool, startIfStopped: Bool) async {
-        if forceRestart {
-            let running = stateLock.withLock { self.isRunning }
-            if running || startIfStopped {
-                await restartStreamAsync()
-            }
-            return
-        }
+    /// or Sharp Text change (or when a live step fails). Does nothing once capture has been
+    /// stopped: the stop's own step tears down whatever is left.
+    private func reconcile(forceRestart: Bool) async {
         let state = stateLock.withLock {
             (desired: self.currentConfig, preferred: self.preferredDisplayID, applied: self.appliedConfig,
-             appliedPreferred: self.appliedPreferredDisplayID, running: self.isRunning)
+             appliedPreferred: self.appliedPreferredDisplayID, running: self.isRunning,
+             wanted: self.desiredRunning, stream: self.stream)
+        }
+        guard state.wanted else { return }
+        if forceRestart {
+            await restartStreamAsync()
+            return
         }
         let desired = state.desired
         let running = state.running
 
-        guard running, let applied = state.applied, let liveStream = self.stream else {
-            if running || startIfStopped {
-                await restartStreamAsync()
-            }
+        guard running, let applied = state.applied, let liveStream = state.stream else {
+            await restartStreamAsync()
             return
         }
 
@@ -595,7 +627,10 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
 
         let resolvedCodec: String = stateLock.withLock {
-            self.appliedConfig = cfg
+            // If ScreenCaptureKit stopped the stream meanwhile, leave appliedConfig cleared.
+            if self.stream === liveStream {
+                self.appliedConfig = cfg
+            }
             return self.activeCodec
         }
         fputs("[BookCast] Capture updated live: \(plan.width)x\(plan.height)@\(plan.fps)fps codec=\(resolvedCodec) \(plan.bitrateMbps)Mbps audio=\(cfg.audioEnabled)\n", stderr)
@@ -665,9 +700,13 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     private func restartStreamAsync() async {
-        if let old = self.stream {
-            try? await old.stopCapture()
+        let old: SCStream? = stateLock.withLock {
+            let st = self.stream
             self.stream = nil
+            return st
+        }
+        if let old {
+            try? await old.stopCapture()
         }
         await onCaptureQueue { [weak self] in
             guard let self else { return }
@@ -744,6 +783,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 // Keep a bitrate the controller already backed off to across a rebuild.
                 CaptureEngine.applyBitrate(to: encoder.session, bitrateBps: self.resolveTargetBitrate(ceilingMbps: effectiveBitrate))
                 self.forceNextKeyframe = true
+                self.startMonotonic = DispatchTime.now().uptimeNanoseconds
                 self.stateLock.lock()
                 self.activeCodec = encoder.codec
                 self.stateLock.unlock()
@@ -755,13 +795,22 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.audioQueue)
             }
             try await newStream.startCapture()
-            self.stream = newStream
-            self.audioOutputAttached = cfg.audioEnabled
-            self.activeDisplayWidth = scDisplay.width
-            self.activeDisplayHeight = scDisplay.height
 
-            let resolvedCodec: String = self.stateLock.withLock {
-                self.currentConfig = cfg
+            // Install the stream only if capture is still wanted: a stop() that arrived while
+            // this start was in flight has already cleared `desiredRunning`.
+            let install: (installed: Bool, configChanged: Bool, codec: String) = self.stateLock.withLock {
+                guard self.desiredRunning else { return (false, false, self.activeCodec) }
+                self.stream = newStream
+                // A setting changed while this start was in flight is kept, not overwritten
+                // with the snapshot taken above; a follow-up step applies it.
+                let changed = self.currentConfig != loadedConfig
+                if changed {
+                    if self.currentConfig.displayIndex == loadedConfig.displayIndex {
+                        self.currentConfig.displayIndex = cfg.displayIndex
+                    }
+                } else {
+                    self.currentConfig = cfg
+                }
                 self.appliedConfig = cfg
                 self.appliedPreferredDisplayID = preferred
                 self.activeDisplayID = scDisplay.displayID
@@ -769,17 +818,34 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 self.encodedWidth = outW
                 self.encodedHeight = outH
                 self.isRunning = true
-                return self.activeCodec
+                return (true, changed, self.activeCodec)
             }
+            guard install.installed else {
+                fputs("[BookCast] Capture was stopped while starting; discarding the new stream\n", stderr)
+                try? await newStream.stopCapture()
+                await teardownAsync()
+                return
+            }
+            self.audioOutputAttached = cfg.audioEnabled
+            self.activeDisplayWidth = scDisplay.width
+            self.activeDisplayHeight = scDisplay.height
 
-            self.startMonotonic = DispatchTime.now().uptimeNanoseconds
-            fputs("[BookCast] Capture started: display=\(cfg.displayIndex) id=\(scDisplay.displayID) (\(scDisplay.width)x\(scDisplay.height)) -> \(outW)x\(outH)@\(clampedFps)fps codec=\(resolvedCodec) \(effectiveBitrate)Mbps sharp=\(cfg.sharpText) audio=\(cfg.audioEnabled)\n", stderr)
+            fputs("[BookCast] Capture started: display=\(cfg.displayIndex) id=\(scDisplay.displayID) (\(scDisplay.width)x\(scDisplay.height)) -> \(outW)x\(outH)@\(clampedFps)fps codec=\(install.codec) \(effectiveBitrate)Mbps sharp=\(cfg.sharpText) audio=\(cfg.audioEnabled)\n", stderr)
             self.onStateChanged?()
+            if install.configChanged {
+                scheduleReconcile(forceRestart: false)
+            }
         } catch {
             self.stateLock.withLock {
                 self.isRunning = false
                 self.appliedConfig = nil
                 self.appliedPreferredDisplayID = nil
+            }
+            // Do not leave an encoder installed for a stream that never started.
+            await onCaptureQueue { [weak self] in
+                guard let self, let sess = self.compressionSession else { return }
+                VTCompressionSessionInvalidate(sess)
+                self.compressionSession = nil
             }
             fputs("[BookCast] Failed to start capture: \(error)\n", stderr)
             self.onStateChanged?()
@@ -863,15 +929,46 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        stateLock.lock()
-        isRunning = false
-        stateLock.unlock()
+        // Only the current stream counts: one that was replaced or stopped on purpose may
+        // still report its end after the new one is running.
+        let isCurrent: Bool = stateLock.withLock {
+            guard let current = self.stream, current === stream else { return false }
+            self.stream = nil
+            self.isRunning = false
+            self.appliedConfig = nil
+            self.appliedPreferredDisplayID = nil
+            self.encodedWidth = 0
+            self.encodedHeight = 0
+            return true
+        }
+        guard isCurrent else {
+            fputs("[BookCast] Ignoring stop of a replaced stream: \(error)\n", stderr)
+            return
+        }
         fputs("[BookCast] Stream stopped with error: \(error)\n", stderr)
+        // Release the encoder in order with any other start/stop step.
+        scheduleStep { [weak self] in
+            guard let self else { return }
+            // A restart queued before this step may already have installed a new pipeline.
+            guard self.stateLock.withLock({ self.stream == nil }) else { return }
+            await self.onCaptureQueue { [weak self] in
+                guard let self else { return }
+                self.heldFrame = nil
+                if let sess = self.compressionSession {
+                    VTCompressionSessionInvalidate(sess)
+                    self.compressionSession = nil
+                }
+            }
+            self.audioOutputAttached = false
+        }
         onStateChanged?()
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard isCaptureRunning() else { return }
+        // Drop samples from a stream that is not (or no longer) the installed one, so a frame
+        // is never encoded by an encoder built for another stream.
+        let accept: Bool = stateLock.withLock { self.isRunning && self.stream === stream }
+        guard accept else { return }
         if type == .screen {
             handleVideoSample(sampleBuffer)
         } else if type == .audio {
