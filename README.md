@@ -317,7 +317,7 @@ BookCast also refuses to run a `displayplacer` whose file or any parent director
 | `BOOKCAST_ADAPTIVE_BITRATE` | `adaptive_bitrate` in config (`true`) | Set to `false` to keep the encoder at the configured bitrate instead of following viewer congestion feedback |
 | `BOOKCAST_AGENT_TOKEN` | `agent_remote_token` in config | Optional separate Bearer token for MCP & `/api/v1/*` callers; when set it replaces `BOOKCAST_TOKEN` on those routes |
 | `BOOKCAST_AGENT_ALLOWED_HOSTS` | `agent_allowed_hosts` in config (`*.ts.net`) | Comma-separated `Host` names (besides loopback) that MCP & `/api/v1/*` answer to; `*.suffix` matches sub-domains. Add the name you use if you reach the Mac by anything other than a `*.ts.net` name |
-| `BOOKCAST_AGENT_MCP_ENABLED` | `true` | Override master kill switch for `/mcp` and `/api/v1/*` |
+| `BOOKCAST_AGENT_MCP_ENABLED` | `true` | Override master kill switch for `/mcp`, `/api/v1/*`, `/openapi.json`, and `/.well-known/agent.json` |
 | `BOOKCAST_AGENT_ALLOW_INPUT` | `false` | Override opt-in gate for `bookcast_input` (set on the Mac; not changeable through the API) |
 
 ---
@@ -327,7 +327,7 @@ BookCast also refuses to run a `displayplacer` whose file or any parent director
 - **Zero Cloud, Loopback-First:** `BookCastServer` binds strictly to `127.0.0.1:18790`. Remote access is intended solely over encrypted private tunnels such as `tailscale serve`.
 - **Constant-Time Auth & HttpOnly Cookies:** WebSocket upgrades and `/api/*` compare tokens in constant time; `/api/auth` sets `HttpOnly; SameSite=Strict; Secure` session cookies.
 - **Browser CSRF & DNS-Rebinding Defense:** All `/mcp`, `/openapi.json`, `/.well-known/agent.json`, `/api/v1/*`, and `/api/v1/events` routes reject any browser `Origin:` header or web-page fetch metadata (`Sec-Fetch-Site` other than `none`) with `403 Forbidden`, answer only to a `Host` of `127.0.0.1`, `localhost`, `[::1]` or a name matching `agent_allowed_hosts` (default `*.ts.net`), and emit `Cache-Control: no-store`.
-- **Bearer Token on Every Agent Request:** `/mcp`, `/openapi.json`, `/.well-known/agent.json`, `/api/v1/*`, and `/api/v1/events` require a constant-time-checked `Authorization: Bearer <token>` from every caller, whether it connects directly over loopback or through `tailscale serve` or another reverse proxy. Loopback is shared by all local users and processes, so it is not treated as trusted. Only `GET /health` is public, and it does not reveal the host name.
+- **Bearer Token on Every Agent Request:** `/mcp`, `/openapi.json`, `/.well-known/agent.json`, `/api/v1/*`, and `/api/v1/events` require a constant-time-checked `Authorization: Bearer <token>` from every caller, whether it connects directly over loopback or through `tailscale serve` or another reverse proxy. Loopback is shared by all local users and processes, so it is not treated as trusted. Only `GET /health` is public, and it returns just `{"ok": true}`.
 - **Opt-In Input & Kill Switch, Owner-Controlled:** `bookcast_input` is disabled by default (`agent_allow_input: false`); `agent_mcp_enabled: false` immediately disables all agent endpoints (`503`). Both settings, and `agent_remote_token`, are read-only through MCP and REST (`read_only_config_key`, HTTP `403`): change them by editing `~/.config/bookcast/config.json` on the Mac or with the `BOOKCAST_AGENT_*` environment variables. The `confirm: true` argument on `bookcast_input` is supplied by the caller, so treat it as an acknowledgement, not as a human approval.
 
 See [SECURITY.md](SECURITY.md) for the complete security architecture.

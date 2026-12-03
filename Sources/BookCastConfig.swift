@@ -135,9 +135,52 @@ final class BookCastConfigStore: @unchecked Sendable {
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
+    /// Top-level config keys whose values the agent API may return. Everything else (including
+    /// `agent_remote_token` and any key BookCast does not know) is masked, so a secret saved under
+    /// an unexpected name is never handed to an agent. Values of listed keys still go through the
+    /// name-based `redactSecrets` pass. Keep in step with PUBLIC_CONFIG_KEYS in bookcast_mcp.py.
+    static let publicConfigKeys: Set<String> = [
+        "host_name", "bundle_id", "port",
+        "default_codec", "default_width", "default_height", "default_fps", "default_bitrate_mbps",
+        "default_sharp_text", "default_audio_enabled", "adaptive_bitrate", "default_virtual_display_profile",
+        "displayplacer_path", "displayplacer_allow_user_writable", "display_presets",
+        "agent_mcp_enabled", "agent_allow_input", "agent_allowed_hosts",
+    ]
+
+    static let redactedPlaceholder = "***REDACTED***"
+
     func sanitizedConfig() -> [String: Any] {
-        let raw = loadRaw(forceReload: true)
-        return Self.redactSecrets(raw)
+        Self.sanitize(loadRaw(forceReload: true))
+    }
+
+    /// Allow-list redaction used for every config value returned through the agent API.
+    static func sanitize(_ raw: [String: Any]) -> [String: Any] {
+        var out: [String: Any] = [:]
+        for (k, v) in raw {
+            if publicConfigKeys.contains(k) {
+                out[k] = redactNested(v)
+            } else if v is NSNull || ((v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? false) {
+                out[k] = ""
+            } else {
+                out[k] = redactedPlaceholder
+            }
+        }
+        return out
+    }
+
+    /// `config_path` as shown to agents: under the home directory it is written as `~/...`, so the
+    /// macOS account name is not disclosed.
+    static func displayPath(_ url: URL) -> String {
+        let path = url.standardizedFileURL.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        if !home.isEmpty, home != "/", path == home || path.hasPrefix(home + "/") {
+            return "~" + String(path.dropFirst(home.count))
+        }
+        return path
+    }
+
+    var displayConfigPath: String {
+        Self.displayPath(configURL)
     }
 
     static func redactSecrets(_ obj: [String: Any]) -> [String: Any] {

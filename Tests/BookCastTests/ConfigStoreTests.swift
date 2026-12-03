@@ -228,7 +228,35 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertFalse(text.contains("s3cret-nested-value"))
         XCTAssertTrue(text.contains("Visible Name"))
         XCTAssertEqual(sanitized["agent_remote_token"] as? String, "***REDACTED***")
-        XCTAssertEqual((sanitized["service"] as? [String: Any])?["name"] as? String, "visible")
+        XCTAssertEqual(sanitized["service"] as? String, "***REDACTED***", "keys BookCast does not know are masked whole")
+    }
+
+    func testSanitizeIsAnAllowList() throws {
+        let out = BookCastConfigStore.sanitize([
+            "host_name": "Visible",
+            "default_fps": 60,
+            "agent_allowed_hosts": ["*.ts.net"],
+            "display_presets": ["desk": ["args": [] as [String], "api_key": "s3cret-in-preset"] as [String: Any]],
+            "webhook_url": "https://hooks.example.invalid/s3cret-url",
+            "extra_list": [["auth": "s3cret-list"]] as [Any],
+            "empty_unknown": "",
+            "null_unknown": NSNull(),
+        ])
+        XCTAssertEqual(out["host_name"] as? String, "Visible")
+        XCTAssertEqual(out["default_fps"] as? Int, 60)
+        XCTAssertEqual(out["agent_allowed_hosts"] as? [String], ["*.ts.net"])
+        XCTAssertEqual(out["webhook_url"] as? String, "***REDACTED***")
+        XCTAssertEqual(out["extra_list"] as? String, "***REDACTED***")
+        XCTAssertEqual(out["empty_unknown"] as? String, "")
+        XCTAssertEqual(out["null_unknown"] as? String, "")
+        let text = try XCTUnwrap(String(data: JSONSerialization.data(withJSONObject: out), encoding: .utf8))
+        XCTAssertFalse(text.contains("s3cret"))
+    }
+
+    func testDisplayPathHidesTheHomeDirectory() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        XCTAssertEqual(BookCastConfigStore.displayPath(home.appendingPathComponent(".config/bookcast/config.json")), "~/.config/bookcast/config.json")
+        XCTAssertEqual(BookCastConfigStore.displayPath(URL(fileURLWithPath: "/etc/bookcast/config.json")), "/etc/bookcast/config.json")
     }
 
     // MARK: - Typed accessors

@@ -136,6 +136,41 @@ def redact_secrets(obj: Any) -> Any:
     return obj
 
 
+# Top-level config keys whose values the agent API may return; everything else (agent_remote_token and
+# any unknown key) is masked so a secret under an unexpected name never reaches an agent. Values of
+# listed keys still pass through redact_secrets. Mirrors publicConfigKeys in BookCastConfig.swift.
+PUBLIC_CONFIG_KEYS = frozenset({
+    "host_name", "bundle_id", "port",
+    "default_codec", "default_width", "default_height", "default_fps", "default_bitrate_mbps",
+    "default_sharp_text", "default_audio_enabled", "adaptive_bitrate", "default_virtual_display_profile",
+    "displayplacer_path", "displayplacer_allow_user_writable", "display_presets",
+    "agent_mcp_enabled", "agent_allow_input", "agent_allowed_hosts",
+})
+
+
+def sanitized_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Allow-list redaction used for every config value returned through the agent API."""
+    out: Dict[str, Any] = {}
+    for k, v in cfg.items():
+        if k in PUBLIC_CONFIG_KEYS:
+            out[k] = redact_secrets(v)
+        elif v is None or (isinstance(v, str) and not v.strip()):
+            out[k] = ""
+        else:
+            out[k] = "***REDACTED***"
+    return out
+
+
+def display_config_path() -> str:
+    """config_path as shown to agents: ~/... under the home directory, so the account name is not
+    disclosed. Mirrors BookCastConfigStore.displayPath in Swift."""
+    path = os.path.abspath(str(config_path()))
+    home = os.path.abspath(str(Path.home()))
+    if home and home != os.sep and (path == home or path.startswith(home + os.sep)):
+        return "~" + path[len(home):].replace(os.sep, "/")
+    return path
+
+
 def resolved_host_name(cfg: Optional[Dict[str, Any]] = None) -> str:
     env = os.environ.get("BOOKCAST_HOST_NAME", "").strip()
     if env:
@@ -988,7 +1023,7 @@ def build_standalone_diagnostics() -> Dict[str, Any]:
         "displayplacer": dp,
         "tailscale": ts,
         "token_source": detect_token_source(),
-        "config_path": str(config_path()),
+        "config_path": display_config_path(),
         "actionable_issues": issues,
     }
 
@@ -1132,9 +1167,9 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
         if action == "get":
             return True, {
                 "ok": True,
-                "config_path": str(config_path()),
+                "config_path": display_config_path(),
                 "resolved_host_name": resolved_host_name(cfg),
-                "config": redact_secrets(cfg),
+                "config": sanitized_config(cfg),
             }
         if action != "set":
             return False, {"ok": False, "error": "invalid_action", "action": action, "supported": ["get", "set"]}
@@ -1180,7 +1215,7 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             updated.append("default_virtual_display_profile")
 
         save_config(cfg)
-        return True, {"ok": True, "action": "set", "updated": updated, "config": redact_secrets(cfg)}
+        return True, {"ok": True, "action": "set", "updated": updated, "config": sanitized_config(cfg)}
 
     if name == "bookcast_input":
         if not is_agent_input_allowed(cfg):
@@ -1319,7 +1354,7 @@ def read_standalone_resource(uri: str) -> Optional[str]:
     if uri == "bookcast://encoder":
         return json.dumps(build_standalone_encoder(), indent=2)
     if uri == "bookcast://config":
-        return json.dumps(redact_secrets(load_config()), indent=2)
+        return json.dumps(sanitized_config(load_config()), indent=2)
     return None
 
 
@@ -1482,6 +1517,9 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
             if err:
                 self._send_auth_error(err)
                 return
+            if not is_agent_mcp_enabled():
+                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled"})
+                return
             path = urllib.parse.urlsplit(self.path).path
             if path == "/mcp":
                 self._send_json(204, None, extra={"Mcp-Session-Id": session_id})
@@ -1491,8 +1529,8 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
         def do_GET(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
             if path == "/health":
-                # Only unauthenticated route: liveness, no host name
-                self._send_json(200, {"ok": True, "service": "BookCast", "version": SERVER_VERSION})
+                # Only unauthenticated route: bare liveness, no host name, service version or other fingerprint
+                self._send_json(200, {"ok": True})
                 return
 
             err = self._authorize()
@@ -1500,15 +1538,16 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                 self._send_auth_error(err)
                 return
 
+            # The kill switch covers every agent route, discovery documents included
+            if not is_agent_mcp_enabled():
+                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled"})
+                return
+
             if path == "/.well-known/agent.json":
                 self._send_json(200, build_agent_manifest(bind_port))
                 return
             if path == "/openapi.json":
                 self._send_json(200, build_openapi_schema(bind_port))
-                return
-
-            if not is_agent_mcp_enabled():
-                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled"})
                 return
 
             if path == "/mcp":
@@ -1538,7 +1577,7 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                 self._send_json(200, build_standalone_encoder())
                 return
             if path == "/api/v1/config":
-                self._send_json(200, {"ok": True, "config_path": str(config_path()), "config": redact_secrets(load_config())})
+                self._send_json(200, {"ok": True, "config_path": display_config_path(), "config": sanitized_config(load_config())})
                 return
             if path == "/api/v1/diagnostics":
                 self._send_json(200, build_standalone_diagnostics())
@@ -1777,6 +1816,19 @@ def run_self_test() -> int:
             cfg_set = handle_standalone_rpc({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "bookcast_config", "arguments": {"action": "set", "default_codec": "hevc", "default_fps": 120}}})
             _assert(not cfg_set["result"]["isError"] and cfg_set["result"]["structuredContent"]["config"]["default_codec"] == "hevc", "bookcast_config set default_codec/fps")
             _assert(cfg_set["result"]["structuredContent"]["config"]["agent_remote_token"] == "***REDACTED***", "bookcast_config redacts secret on set response")
+            masked = sanitized_config({
+                "host_name": "visible", "agent_remote_token": "s3cret", "webhook_url": "https://hooks.example/s3cret",
+                "extra_list": [{"auth": "s3cret"}], "empty_unknown": "", "display_presets": {"p": {"args": [], "api_key": "s3cret"}},
+            })
+            _assert(
+                masked["host_name"] == "visible" and masked["agent_remote_token"] == "***REDACTED***"
+                and masked["webhook_url"] == "***REDACTED***" and masked["extra_list"] == "***REDACTED***"
+                and masked["empty_unknown"] == "" and "s3cret" not in json.dumps(masked),
+                "config output masks unknown keys and nested secrets (allow-list redaction)",
+            )
+            cfg_get = handle_standalone_rpc({"jsonrpc": "2.0", "id": 81, "method": "tools/call", "params": {"name": "bookcast_config", "arguments": {"action": "get"}}})
+            shown_path = cfg_get["result"]["structuredContent"]["config_path"]
+            _assert(not shown_path.startswith(str(Path.home())) or str(Path.home()) in ("", os.sep), "config_path never exposes the absolute home directory")
 
             inp_blocked = handle_standalone_rpc({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "bookcast_input", "arguments": {"action": "click", "confirm": True}}})
             _assert(inp_blocked["result"]["isError"] and inp_blocked["result"]["structuredContent"]["error"] == "agent_input_disabled", "bookcast_input blocked when agent_allow_input=false")
@@ -1955,7 +2007,7 @@ def run_self_test() -> int:
                 # /health stays public but exposes no host name
                 code, _hdrs, raw_body = _get("/health")
                 health = json.loads(raw_body.decode("utf-8"))
-                _assert(code == 200 and health.get("ok") is True and "hostname" not in health, "HTTP GET /health is public and omits hostname")
+                _assert(health == {"ok": True}, "HTTP GET /health is public and returns only {ok: true}")
 
                 # Check /openapi.json + Cache-Control: no-store
                 code, hdrs, raw_body = _get("/openapi.json", good_auth)
@@ -2074,6 +2126,9 @@ def run_self_test() -> int:
                 save_config(disabled_cfg)
                 code, _hdrs, _raw = _get("/api/v1/status", good_auth)
                 _assert(code == 503, "HTTP kill switch agent_mcp_enabled=false returns 503")
+                for path in ("/openapi.json", "/.well-known/agent.json", "/mcp"):
+                    code, _hdrs, _raw = _get(path, good_auth)
+                    _assert(code == 503, f"HTTP kill switch also covers GET {path}")
             finally:
                 httpd.shutdown()
                 httpd.server_close()

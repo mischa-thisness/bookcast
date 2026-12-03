@@ -250,6 +250,15 @@ final class BookCastAgentServer: @unchecked Sendable {
             return jsonResp(auth.status, ["ok": false, "error": auth.error, "hint": auth.hint], extra: challenge)
         }
 
+        // The kill switch covers every agent route, discovery documents included
+        guard BookCastConfigStore.shared.isAgentMcpEnabled() else {
+            return jsonResp(503, [
+                "ok": false,
+                "error": "agent_mcp_disabled",
+                "hint": "Set agent_mcp_enabled=true in ~/.config/bookcast/config.json to re-enable AI agent MCP/REST endpoints.",
+            ])
+        }
+
         if routeKey == ".well-known/agent.json" {
             guard method == "GET" || method == "HEAD" else {
                 return jsonResp(405, ["ok": false, "error": "method_not_allowed"])
@@ -262,14 +271,6 @@ final class BookCastAgentServer: @unchecked Sendable {
                 return jsonResp(405, ["ok": false, "error": "method_not_allowed"])
             }
             return jsonResp(200, buildOpenApiSchema())
-        }
-
-        guard BookCastConfigStore.shared.isAgentMcpEnabled() else {
-            return jsonResp(503, [
-                "ok": false,
-                "error": "agent_mcp_disabled",
-                "hint": "Set agent_mcp_enabled=true in ~/.config/bookcast/config.json to re-enable AI agent MCP/REST endpoints.",
-            ])
         }
 
         if routeKey == "mcp" {
@@ -306,7 +307,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             case "api/v1/encoder":
                 return jsonResp(200, buildEncoderSnapshot())
             case "api/v1/config":
-                return jsonResp(200, ["ok": true, "config_path": BookCastConfigStore.shared.configURL.path, "config": BookCastConfigStore.shared.sanitizedConfig()])
+                return jsonResp(200, ["ok": true, "config_path": BookCastConfigStore.shared.displayConfigPath, "config": BookCastConfigStore.shared.sanitizedConfig()])
             case "api/v1/diagnostics":
                 return jsonResp(200, buildDiagnostics())
             default:
@@ -848,7 +849,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         if action == "get" {
             return (true, [
                 "ok": true,
-                "config_path": BookCastConfigStore.shared.configURL.path,
+                "config_path": BookCastConfigStore.shared.displayConfigPath,
                 "resolved_host_name": BookCastConfigStore.shared.resolvedHostName(),
                 "config": BookCastConfigStore.shared.sanitizedConfig(),
             ])

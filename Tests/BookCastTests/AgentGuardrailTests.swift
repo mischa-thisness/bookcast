@@ -132,7 +132,8 @@ final class AgentGuardrailTests: XCTestCase {
 
     func testKillSwitchInConfigFileReturns503() throws {
         try writeJSON(["agent_mcp_enabled": false], to: configURL)
-        for target in [("POST", "mcp"), ("GET", "mcp"), ("GET", "api/v1/status"), ("POST", "api/v1/input")] {
+        for target in [("POST", "mcp"), ("GET", "mcp"), ("GET", "api/v1/status"), ("POST", "api/v1/input"),
+                       ("GET", "openapi.json"), ("GET", ".well-known/agent.json")] {
             let response = try call(target.0, target.1, body: ["confirm": true])
             XCTAssertEqual(response.status, 503, "\(target.0) /\(target.1)")
             XCTAssertEqual(response.json["error"] as? String, "agent_mcp_disabled")
@@ -298,6 +299,10 @@ final class AgentGuardrailTests: XCTestCase {
         let config = try XCTUnwrap(response.json["config"] as? [String: Any])
         XCTAssertEqual(config["agent_remote_token"] as? String, "***REDACTED***")
         XCTAssertEqual(config["host_name"] as? String, "Studio Mac")
+        let shownPath = try XCTUnwrap(response.json["config_path"] as? String)
+        XCTAssertEqual(shownPath, BookCastConfigStore.displayPath(configURL))
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        XCTAssertFalse(shownPath.hasPrefix(home + "/"), "config_path never shows the absolute home directory")
     }
 
     // MARK: - Dispatcher edges
