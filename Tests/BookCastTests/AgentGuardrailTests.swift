@@ -459,5 +459,16 @@ final class AgentGuardrailTests: XCTestCase {
 
         let wrongMethod = try call("PUT", "mcp")
         XCTAssertEqual(wrongMethod.status, 405)
+        XCTAssertEqual(wrongMethod.headers["Allow"], "POST, DELETE")
+
+        // Streamable HTTP: GET offers no SSE stream, so it is 405 rather than 200 JSON
+        let get = try call("GET", "mcp")
+        XCTAssertEqual(get.status, 405)
+        XCTAssertEqual(get.headers["Allow"], "POST, DELETE")
+        XCTAssertEqual(get.json["error"] as? String, "method_not_allowed")
+
+        let batch = try call("POST", "mcp", rawBody: Data(#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#.utf8))
+        XCTAssertEqual(batch.status, 400)
+        XCTAssertEqual((batch.json["error"] as? [String: Any])?["code"] as? Int, -32600)
     }
 }
