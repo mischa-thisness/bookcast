@@ -92,7 +92,9 @@ enum HelperProcess {
 
 final class InputAndSystem: @unchecked Sendable {
     private let stateLock = NSLock()
-    private var cursorPos: CGPoint = NSEvent.mouseLocation
+    /// Last known pointer position in CoreGraphics (top-left origin) coordinates, used when the
+    /// live position cannot be read. NSEvent.mouseLocation would be bottom-left origin.
+    private var cursorPos: CGPoint = CGEvent(source: nil)?.location ?? .zero
     private var curtainWindows: [NSWindow] = []
     private var keepAwakeProc: Process?
     let virtualDisplay = VirtualDisplayManager()
@@ -192,10 +194,22 @@ final class InputAndSystem: @unchecked Sendable {
         }
     }
 
+    /// Maps normalised 0...1 coordinates to a point on `bounds`. The result is clamped to the
+    /// last point row and column (as relative moves are), so 1.0 lands on the display's right
+    /// or bottom edge instead of one point past it, which can be the neighbouring display.
+    static func absolutePoint(nx: Double, ny: Double, bounds: CGRect) -> CGPoint {
+        func axis(_ n: Double, origin: CGFloat, size: CGFloat) -> CGFloat {
+            let fraction = n.isFinite ? CGFloat(max(0.0, min(1.0, n))) : 0
+            return origin + min(fraction * size, max(0, size - 1))
+        }
+        return CGPoint(
+            x: axis(nx, origin: bounds.origin.x, size: bounds.size.width),
+            y: axis(ny, origin: bounds.origin.y, size: bounds.size.height)
+        )
+    }
+
     func moveAbsolute(nx: Double, ny: Double, bounds: CGRect, draggingButton: String? = nil) {
-        let x = bounds.origin.x + max(0.0, min(1.0, nx)) * bounds.size.width
-        let y = bounds.origin.y + max(0.0, min(1.0, ny)) * bounds.size.height
-        let pt = CGPoint(x: x, y: y)
+        let pt = Self.absolutePoint(nx: nx, ny: ny, bounds: bounds)
         stateLock.lock()
         cursorPos = pt
         stateLock.unlock()
@@ -233,10 +247,7 @@ final class InputAndSystem: @unchecked Sendable {
     func mouseButton(button: String, down: Bool, clickCount: Int = 1, nx: Double?, ny: Double?, bounds: CGRect) {
         let pt: CGPoint
         if let nx, let ny {
-            pt = CGPoint(
-                x: bounds.origin.x + max(0.0, min(1.0, nx)) * bounds.size.width,
-                y: bounds.origin.y + max(0.0, min(1.0, ny)) * bounds.size.height
-            )
+            pt = Self.absolutePoint(nx: nx, ny: ny, bounds: bounds)
             stateLock.lock()
             cursorPos = pt
             stateLock.unlock()

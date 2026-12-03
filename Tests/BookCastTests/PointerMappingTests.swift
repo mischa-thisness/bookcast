@@ -36,3 +36,20 @@ final class HeldInputReleaseTests: XCTestCase {
         XCTAssertFalse(InputAndSystem.modifierKeyCodes.contains(0)) // KeyA
     }
 }
+
+/// Absolute pointer positions (Direct Touch, desktop mouse, agent moves) must stay on the
+/// captured display, including at its right and bottom edges.
+final class AbsolutePointTests: XCTestCase {
+    private let display = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+
+    func testEdgesLandOnTheLastPointInsideTheDisplay() {
+        XCTAssertEqual(InputAndSystem.absolutePoint(nx: 1, ny: 1, bounds: display), CGPoint(x: 1440 + 1919, y: 1079))
+        XCTAssertEqual(InputAndSystem.absolutePoint(nx: 0, ny: 0, bounds: display), CGPoint(x: 1440, y: 0))
+    }
+
+    func testInteriorPointsScaleAndOutOfRangeValuesClamp() {
+        XCTAssertEqual(InputAndSystem.absolutePoint(nx: 0.5, ny: 0.5, bounds: display), CGPoint(x: 1440 + 960, y: 540))
+        XCTAssertEqual(InputAndSystem.absolutePoint(nx: 7, ny: -3, bounds: display), CGPoint(x: 1440 + 1919, y: 0))
+        XCTAssertEqual(InputAndSystem.absolutePoint(nx: .nan, ny: .infinity, bounds: display), CGPoint(x: 1440, y: 0))
+    }
+}
