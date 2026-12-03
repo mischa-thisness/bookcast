@@ -24,6 +24,7 @@
     }
   },
   "remote_view_only": false,
+  "capture_excluded_bundle_ids": [],
   "agent_mcp_enabled": true,
   "agent_allow_input": false,
   "agent_allow_clipboard_read": false,

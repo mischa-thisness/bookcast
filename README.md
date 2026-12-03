@@ -179,6 +179,9 @@ bookcast/
 │   ├── CaptureEngine.swift          # ScreenCaptureKit + VideoToolbox H.264/HEVC encoder + PCM16 audio
 │   ├── VirtualDisplayManager.swift  # Native CoreGraphics CGVirtualDisplay (20:9 mobile & 16:9 @120Hz)
 │   ├── InputAndSystem.swift         # CGEvent input, NSPasteboard, Privacy Curtain, caffeinate, displayplacer
+│   ├── PrivacyCurtainPolicy.swift   # What the curtain does when the last viewer disconnects
+│   ├── AuditLog.swift               # Session audit log (unified log, category session-audit)
+│   ├── StatusMenu.swift             # Menu-bar item: viewer list, disconnect, refuse viewers, quit
 │   ├── WebSocketServer.swift        # Pure Network.framework HTTP/1.1 + RFC 6455 WebSocket + SSE listener
 │   └── main.swift                   # Entry point, resource lookup & CLI flags (--mcp-config, --version)
 ├── Tests/
@@ -259,6 +262,8 @@ cp macos/launchagents/dev.bookcast.app.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.bookcast.app.plist
 ```
 
+launchd restarts BookCast after a crash but not after **Quit BookCast** in the menu bar. An older copy of the template (`KeepAlive` set to `true`) restarts it even after Quit; copy the template again to change that.
+
 ---
 
 ## Configuration (`~/.config/bookcast/config.json`)
@@ -292,12 +297,15 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/book
     }
   },
   "remote_view_only": false,
+  "capture_excluded_bundle_ids": [],
   "agent_mcp_enabled": true,
   "agent_allow_input": false,
   "agent_remote_token": "",
   "agent_allowed_hosts": ["*.ts.net"]
 }
 ```
+
+`capture_excluded_bundle_ids` lists bundle IDs of apps (for example `["com.apple.mail"]`) whose windows and audio are left out of the stream; it applies the next time capture starts and can only be changed in the config file.
 
 ### Setting Up Custom `displayplacer` Presets
 
@@ -333,6 +341,7 @@ BookCast also refuses to run a `displayplacer` whose file or any parent director
 - **Constant-Time Auth, No Token Cookie:** WebSocket logins and `/api/*` compare tokens in constant time. `/api/auth` only checks the token: it sets no cookie (cookies are scoped by host name, not port, so every other service on the Mac's name would receive it) and deletes the `bookcast_token` cookie earlier builds set, and no route reads a cookie. Tokens are never accepted in a URL query string: the PWA takes a pairing token only from the URL fragment and sends it to `/ws` as its first message (`{"type":"auth","token":...}`), and scripts use `Authorization: Bearer`. `/ws`, `/api/auth` and the legacy `/api/*` routes reject browser requests from any other origin (`Origin` must match `Host`). After 20 wrong tokens within a minute, PWA logins (and, separately, agent requests) get `429` until the minute has passed.
 - **Browser CSRF & DNS-Rebinding Defense:** All `/mcp`, `/openapi.json`, `/.well-known/agent.json`, `/api/v1/*`, and `/api/v1/events` routes reject any browser `Origin:` header or web-page fetch metadata (`Sec-Fetch-Site` other than `none`) with `403 Forbidden`, answer only to a `Host` of `127.0.0.1`, `localhost`, `[::1]` or a name matching `agent_allowed_hosts` (default `*.ts.net`), and emit `Cache-Control: no-store`.
 - **Bearer Token on Every Agent Request:** `/mcp`, `/openapi.json`, `/.well-known/agent.json`, `/api/v1/*`, and `/api/v1/events` require a constant-time-checked `Authorization: Bearer <agent token>` from every caller, whether it connects directly over loopback or through `tailscale serve` or another reverse proxy. The PWA token is not accepted there. Loopback is shared by all local users and processes, so it is not treated as trusted. Only `GET /health` is public, and it returns just `{"ok": true}`.
+- **Visible Sessions and an Audit Trail on the Mac:** A menu-bar item shows whether viewers are connected and from which address, and offers **Disconnect All Clients**, **Refuse New Viewers** (also blocks the legacy `/api/*` routes until switched off) and **Quit BookCast**. Viewer logins, refused logins, disconnects, state-changing PWA commands, legacy `/api/*` calls, agent tool calls and these owner actions are written to the macOS unified log (subsystem `dev.bookcast.app`, categories `session-audit` and `agent-audit`); typed, pasted or copied text is never logged. Review with `log show --predicate 'subsystem == "dev.bookcast.app"' --info --last 1d`.
 - **Opt-In Input & Kill Switch, Owner-Controlled:** `bookcast_input` is disabled by default (`agent_allow_input: false`); `agent_mcp_enabled: false` immediately disables all agent endpoints (`503`). Both settings, and `agent_remote_token`, are read-only through MCP and REST (`read_only_config_key`, HTTP `403`): change them by editing `~/.config/bookcast/config.json` on the Mac or with the `BOOKCAST_AGENT_*` environment variables. The `confirm: true` argument on `bookcast_input` is supplied by the caller, so treat it as an acknowledgement, not as a human approval.
 
 See [SECURITY.md](SECURITY.md) for the complete security architecture.

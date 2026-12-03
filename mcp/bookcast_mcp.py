@@ -87,6 +87,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         },
     },
     "remote_view_only": False,
+    "capture_excluded_bundle_ids": [],
     "agent_mcp_enabled": True,
     "agent_allow_input": False,
     "agent_allow_clipboard_read": False,
@@ -176,6 +177,7 @@ PUBLIC_CONFIG_KEYS = frozenset({
     "default_codec", "default_width", "default_height", "default_fps", "default_bitrate_mbps",
     "default_sharp_text", "default_audio_enabled", "adaptive_bitrate", "default_virtual_display_profile",
     "displayplacer_path", "displayplacer_allow_user_writable", "display_presets", "remote_view_only",
+    "capture_excluded_bundle_ids",
     "agent_mcp_enabled", "agent_allow_input", "agent_allow_clipboard_read", "agent_allowed_hosts",
 })
 
