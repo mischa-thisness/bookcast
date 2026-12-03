@@ -855,7 +855,7 @@ final class BookCastServer: @unchecked Sendable {
                 capture.stop()
                 // Never drop the curtain just because the phone lost signal: keep it up, and lock
                 // the session if no viewer is back within the grace period.
-                if PrivacyCurtainDisconnectPolicy.shouldHoldCurtain(curtainActive: input.privacyCurtainActive, remainingViewers: 0) {
+                if PrivacyCurtainDisconnectPolicy.shouldHoldCurtain(curtainActive: input.privacyCurtainRequested, remainingViewers: 0) {
                     holdCurtainThenLock()
                 }
             } else {
@@ -942,6 +942,7 @@ final class BookCastServer: @unchecked Sendable {
         let armed = curtainHoldGeneration
         clientsLock.unlock()
         fputs("[BookCast] Last viewer left with the Privacy Curtain up; locking the session in \(Int(PrivacyCurtainDisconnectPolicy.graceSeconds))s unless a viewer reconnects\n", stderr)
+        BookCastAudit.session.notice("privacy curtain held after last viewer left grace_s=\(Int(PrivacyCurtainDisconnectPolicy.graceSeconds), privacy: .public)")
 
         queue.asyncAfter(deadline: .now() + PrivacyCurtainDisconnectPolicy.graceSeconds) { [weak self] in
             guard let self else { return }
@@ -949,24 +950,40 @@ final class BookCastServer: @unchecked Sendable {
             let viewers = self.wsClients.count
             let current = self.curtainHoldGeneration
             self.clientsLock.unlock()
+            // Requested, not covered: a screen the curtain failed to cover must not skip the lock.
             guard PrivacyCurtainDisconnectPolicy.shouldLockWhenGraceEnds(
-                curtainActive: self.input.privacyCurtainActive,
+                curtainActive: self.input.privacyCurtainRequested,
                 remainingViewers: viewers,
                 armedGeneration: armed,
                 currentGeneration: current
             ) else { return }
 
             DispatchQueue.main.async {
-                let requested = self.input.requestSessionLock()
-                DispatchQueue.main.asyncAfter(deadline: .now() + PrivacyCurtainDisconnectPolicy.lockConfirmSeconds) {
-                    let locked = self.input.isSessionLocked()
-                    if PrivacyCurtainDisconnectPolicy.shouldLowerCurtainAfterLock(sessionLocked: locked) {
-                        fputs("[BookCast] Session locked; lowering the Privacy Curtain\n", stderr)
-                        self.input.setPrivacyCurtain(false)
-                    } else {
-                        fputs("[BookCast] Could not confirm a session lock (requested=\(requested)); keeping the Privacy Curtain up\n", stderr)
-                    }
-                }
+                self.lockSessionThenLowerCurtain(attempt: 1)
+            }
+        }
+    }
+
+    /// Main thread. Requests a session lock and lowers the curtain once macOS confirms it and no
+    /// viewer is back; an unconfirmed lock is requested again (see PrivacyCurtainDisconnectPolicy).
+    private func lockSessionThenLowerCurtain(attempt: Int) {
+        let requested = input.requestSessionLock()
+        BookCastAudit.session.notice("privacy curtain hold ended, session lock requested attempt=\(attempt, privacy: .public) available=\(requested, privacy: .public)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + PrivacyCurtainDisconnectPolicy.lockConfirmSeconds) { [weak self] in
+            guard let self else { return }
+            let locked = self.input.isSessionLocked()
+            self.clientsLock.lock()
+            let viewers = self.wsClients.count
+            self.clientsLock.unlock()
+            if PrivacyCurtainDisconnectPolicy.shouldLowerCurtainAfterLock(sessionLocked: locked, remainingViewers: viewers) {
+                fputs("[BookCast] Session locked; lowering the Privacy Curtain\n", stderr)
+                BookCastAudit.session.notice("session locked, privacy curtain lowered")
+                self.input.setPrivacyCurtain(false)
+            } else if PrivacyCurtainDisconnectPolicy.shouldRetryLock(sessionLocked: locked, attempt: attempt, curtainRequested: self.input.privacyCurtainRequested) {
+                self.lockSessionThenLowerCurtain(attempt: attempt + 1)
+            } else if !locked {
+                fputs("[BookCast] Could not confirm a session lock (requested=\(requested)); keeping the Privacy Curtain up\n", stderr)
+                BookCastAudit.session.error("session lock not confirmed, privacy curtain kept up")
             }
         }
     }

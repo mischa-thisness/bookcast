@@ -102,6 +102,7 @@ final class InputAndSystem: @unchecked Sendable {
     private var _curtainCoveredScreens = 0
     private var _curtainScreenCount = 0
     private var screenObserver: NSObjectProtocol?
+    private var terminateObserver: NSObjectProtocol?
     private var _keepAwakeActive = false
     private var _activePreset = "desk"
 
@@ -114,6 +115,15 @@ final class InputAndSystem: @unchecked Sendable {
         return _privacyCurtainActive && _curtainCoveredScreens >= _curtainScreenCount
     }
 
+    /// True while a curtain is wanted, even if its windows do not cover every screen. Decisions
+    /// that must fail closed (hold and lock when the last viewer leaves) use this, so a screen
+    /// the curtain failed to cover never skips the session lock.
+    var privacyCurtainRequested: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _privacyCurtainActive
+    }
+
     init() {
         // Displays attached, removed or reconfigured while the curtain is up get covered too.
         screenObserver = NotificationCenter.default.addObserver(
@@ -123,11 +133,24 @@ final class InputAndSystem: @unchecked Sendable {
         ) { [weak self] _ in
             self?.rebuildCurtainWindowsOnMain()
         }
+        // Quitting takes the curtain windows down with the process: lock the session first so
+        // Quit never leaves an unlocked desktop where the curtain was.
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.privacyCurtainRequested else { return }
+            self.requestSessionLock()
+        }
     }
 
     deinit {
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
+        }
+        if let terminateObserver {
+            NotificationCenter.default.removeObserver(terminateObserver)
         }
     }
 

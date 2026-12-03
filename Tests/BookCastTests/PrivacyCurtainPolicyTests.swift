@@ -24,6 +24,19 @@ final class PrivacyCurtainPolicyTests: XCTestCase {
     func testCurtainStaysUpUnlessTheLockIsConfirmed() {
         XCTAssertTrue(PrivacyCurtainDisconnectPolicy.shouldLowerCurtainAfterLock(sessionLocked: true))
         XCTAssertFalse(PrivacyCurtainDisconnectPolicy.shouldLowerCurtainAfterLock(sessionLocked: false))
+        // A viewer reconnected while the lock was being confirmed: unlocking from the phone must
+        // not reveal the desktop on the Mac, so the curtain stays up.
+        XCTAssertFalse(PrivacyCurtainDisconnectPolicy.shouldLowerCurtainAfterLock(sessionLocked: true, remainingViewers: 1))
+    }
+
+    func testUnconfirmedLockIsRetriedABoundedNumberOfTimes() {
+        let maxAttempts = PrivacyCurtainDisconnectPolicy.maxLockAttempts
+        XCTAssertGreaterThanOrEqual(maxAttempts, 2)
+        XCTAssertTrue(PrivacyCurtainDisconnectPolicy.shouldRetryLock(sessionLocked: false, attempt: 1, curtainRequested: true))
+        XCTAssertFalse(PrivacyCurtainDisconnectPolicy.shouldRetryLock(sessionLocked: false, attempt: maxAttempts, curtainRequested: true))
+        XCTAssertFalse(PrivacyCurtainDisconnectPolicy.shouldRetryLock(sessionLocked: true, attempt: 1, curtainRequested: true))
+        // Curtain switched off meanwhile: nothing left to protect.
+        XCTAssertFalse(PrivacyCurtainDisconnectPolicy.shouldRetryLock(sessionLocked: false, attempt: 1, curtainRequested: false))
     }
 
     func testGracePeriodIsShortButAllowsAReconnect() {
