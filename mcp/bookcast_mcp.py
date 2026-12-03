@@ -2832,14 +2832,22 @@ def serve_stdio(local_fallback: bool = False) -> int:
     return 0
 
 
+SELF_TEST_PROXY_VARIABLES = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
+
+
 def run_self_test() -> int:
     """Isolated end-to-end verification using a temporary config directory (zero mutation to user config)."""
     # Some checks swap these module functions for the duration of one block (and put them back)
     global agent_token_file, configured_agent_token, LIVE_MCP_TIMEOUT_SECONDS, LIVE_IDENTITY_TIMEOUT_SECONDS
     global _LIVE_OPENER, _LOOPBACK_OPENER
-    orig_cfg_env = os.environ.get("BOOKCAST_CONFIG")
-    orig_offline = os.environ.get("BOOKCAST_OFFLINE")
-    orig_token = os.environ.get("BOOKCAST_AGENT_TOKEN")
+    # Run isolated from the caller's environment: every BOOKCAST_* variable (host name, guardrails,
+    # kill switch, tokens, URL, port) and proxy setting is cleared here and restored at the end.
+    isolated_env = {
+        k: v for k, v in os.environ.items()
+        if k.upper().startswith("BOOKCAST_") or k.lower() in SELF_TEST_PROXY_VARIABLES
+    }
+    for k in isolated_env:
+        os.environ.pop(k, None)
 
     def _assert(cond: bool, label: str, detail: str = "") -> None:
         if not cond:
@@ -3873,18 +3881,9 @@ def run_self_test() -> int:
     except AssertionError:
         return 1
     finally:
-        if orig_cfg_env is None:
-            os.environ.pop("BOOKCAST_CONFIG", None)
-        else:
-            os.environ["BOOKCAST_CONFIG"] = orig_cfg_env
-        if orig_offline is None:
-            os.environ.pop("BOOKCAST_OFFLINE", None)
-        else:
-            os.environ["BOOKCAST_OFFLINE"] = orig_offline
-        if orig_token is None:
-            os.environ.pop("BOOKCAST_AGENT_TOKEN", None)
-        else:
-            os.environ["BOOKCAST_AGENT_TOKEN"] = orig_token
+        for k in [k for k in os.environ if k.upper().startswith("BOOKCAST_") or k.lower() in SELF_TEST_PROXY_VARIABLES]:
+            os.environ.pop(k, None)
+        os.environ.update(isolated_env)
 
 
 def main() -> None:

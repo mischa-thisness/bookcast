@@ -175,3 +175,5 @@ Verify the full MCP JSON-RPC 2.0 handshake, all 10 tools, 4 resources, 3 prompts
 ```bash
 python3 mcp/bookcast_mcp.py --self-test
 ```
+
+The self-test clears every `BOOKCAST_*` variable and the `http(s)_proxy`/`all_proxy`/`no_proxy` settings while it runs (and restores them afterwards), so an exported `BOOKCAST_URL`, token or guardrail override cannot change its result. It exercises the Python server only; BookCast.app's Swift server is covered by `swift test` on macOS.
