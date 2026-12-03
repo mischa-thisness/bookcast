@@ -450,7 +450,16 @@
   let movedDist = 0;
   let maxTouches = 0;
   let lastTapTime = 0;
+  let tapCount = 0; // clicks of the last tap (1 single, 2 double, 3 triple)
   let dragging = false;
+  // Trackpad mode: a tap that starts soon after a tap is either the next click of a double or
+  // triple click (it ends without moving) or a drag (the finger moves first). Nothing is
+  // pressed on the Mac until that is known; this holds the pending click count and the
+  // pointer motion buffered meanwhile.
+  let pressPending = 0;
+  let pendingDX = 0, pendingDY = 0;
+  const TAP_SLOP_PX = 14;
+  const DOUBLE_TAP_MS = 260;
   let lastPinchDist = 0;
   let lastMidX = 0, lastMidY = 0;
   let threeStartX = 0, threeStartY = 0, threeTriggered = false;
@@ -484,11 +493,12 @@
       gestureStart = performance.now();
       movedDist = 0;
       threeTriggered = false;
-      if (inputMode === "trackpad" && performance.now() - lastTapTime < 260) {
-        dragging = true;
-        sendJSON({ type: "mouse_down", button: "left" });
+      if (inputMode === "trackpad" && performance.now() - lastTapTime < DOUBLE_TAP_MS) {
+        pressPending = Core.nextClickCount(tapCount, performance.now() - lastTapTime, DOUBLE_TAP_MS);
+        pendingDX = 0; pendingDY = 0;
       }
     } else if (touches.size === 2) {
+      pressPending = 0; // a second finger makes it a scroll, pinch or right-click instead
       const pts = Array.from(touches.values());
       lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       lastMidX = (pts[0].x + pts[1].x) * 0.5;
@@ -513,7 +523,19 @@
       if (inputMode === "trackpad") {
         // Non-linear macOS-like acceleration curve scaled by user sensitivity
         const accel = Core.pointerAcceleration(dx, dy, trackpadSens);
-        sendJSON({ type: "mouse_move", dx: dx * accel, dy: dy * accel, drag: dragging ? "left" : null });
+        if (pressPending) {
+          pendingDX += dx * accel;
+          pendingDY += dy * accel;
+          if (movedDist >= TAP_SLOP_PX) {
+            // The second tap moved: it is a drag. Press where it started, then catch up.
+            pressPending = 0;
+            dragging = true;
+            sendJSON({ type: "mouse_down", button: "left" });
+            sendJSON({ type: "mouse_move", dx: pendingDX, dy: pendingDY, drag: "left" });
+          }
+        } else {
+          sendJSON({ type: "mouse_move", dx: dx * accel, dy: dy * accel, drag: dragging ? "left" : null });
+        }
       } else {
         const { nx, ny } = normCoords(e.clientX, e.clientY);
         sendJSON({ type: "mouse_move", nx, ny });
@@ -582,17 +604,34 @@
       dragging = false;
       sendJSON({ type: "mouse_up", button: "left" });
       maxTouches = 0;
+      lastTapTime = 0; // a drag ends the click sequence
+      tapCount = 0;
+      return;
+    }
+
+    if (pressPending && touches.size === 0) {
+      // The second (or third) tap ended without moving: a double (or triple) click.
+      const clicks = pressPending;
+      pressPending = 0;
+      if (maxTouches === 1) {
+        sendJSON({ type: "mouse_click", button: "left", clicks });
+        lastTapTime = performance.now();
+        tapCount = clicks;
+      }
+      maxTouches = 0;
       return;
     }
 
     if (touches.size === 0) {
-      if (movedDist < 14 && dur < 280) {
+      if (movedDist < TAP_SLOP_PX && dur < 280) {
         if (maxTouches === 2) {
           sendJSON({ type: "mouse_click", button: "right" });
         } else if (maxTouches === 1 && countBefore === 1 && t) {
           const now = performance.now();
-          const clicks = (now - lastTapTime < 280) ? 2 : 1;
+          // Trackpad multi-clicks go through pressPending above; a tap here starts a sequence.
+          const clicks = inputMode === "touch" ? Core.nextClickCount(tapCount, now - lastTapTime, 280) : 1;
           lastTapTime = now;
+          tapCount = clicks;
           if (inputMode === "touch") {
             const { nx, ny } = normCoords(e.clientX, e.clientY);
             sendJSON({ type: "mouse_click", button: "left", clicks, nx, ny });
@@ -610,6 +649,7 @@
   stage.addEventListener("pointercancel", (e) => {
     touches.delete(e.pointerId);
     if (touches.size === 0) {
+      pressPending = 0;
       if (dragging) { dragging = false; sendJSON({ type: "mouse_up", button: "left" }); }
       maxTouches = 0;
     }

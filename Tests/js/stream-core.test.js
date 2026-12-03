@@ -195,3 +195,12 @@ test("compositionEdit erases and retypes what autocorrect rewrote", () => {
 test("compositionEdit counts an emoji as one character", () => {
   assert.deepEqual(core.compositionEdit("a\u{1F600}", "a\u{1F601}"), { backspaces: 1, text: "\u{1F601}" });
 });
+
+test("nextClickCount continues a tap sequence inside the window and caps at a triple click", () => {
+  assert.equal(core.nextClickCount(0, 10, 260), 1);
+  assert.equal(core.nextClickCount(1, 100, 260), 2);
+  assert.equal(core.nextClickCount(2, 100, 260), 3);
+  assert.equal(core.nextClickCount(3, 100, 260), 3);
+  assert.equal(core.nextClickCount(2, 260, 260), 1);
+  assert.equal(core.nextClickCount(1, -5, 260), 1);
+});

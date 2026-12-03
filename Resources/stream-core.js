@@ -118,6 +118,16 @@
     return { backspaces: a.length - common, text: b.slice(common).join("") };
   }
 
+  // Click count for a tap or press that starts `sinceLastMs` after the previous one ended:
+  // within `windowMs` it continues the sequence (double, then triple click), otherwise it
+  // starts a new one. macOS does not count clicks for synthetic events, so the PWA must.
+  function nextClickCount(prevCount, sinceLastMs, windowMs) {
+    if (prevCount >= 1 && sinceLastMs >= 0 && sinceLastMs < windowMs) {
+      return Math.min(3, prevCount + 1);
+    }
+    return 1;
+  }
+
   return Object.freeze({
     PACKET_H264,
     PACKET_PCM16,
@@ -130,5 +140,6 @@
     pointerAcceleration,
     keyMessage,
     compositionEdit,
+    nextClickCount,
   });
 });
