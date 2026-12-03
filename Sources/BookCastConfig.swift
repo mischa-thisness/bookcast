@@ -71,6 +71,7 @@ final class BookCastConfigStore: @unchecked Sendable {
             ],
             "agent_mcp_enabled": true,
             "agent_allow_input": false,
+            "agent_allow_clipboard_read": false,
             "agent_remote_token": "",
             "agent_allowed_hosts": defaultAgentAllowedHosts,
         ]
@@ -144,7 +145,7 @@ final class BookCastConfigStore: @unchecked Sendable {
         "default_codec", "default_width", "default_height", "default_fps", "default_bitrate_mbps",
         "default_sharp_text", "default_audio_enabled", "adaptive_bitrate", "default_virtual_display_profile",
         "displayplacer_path", "displayplacer_allow_user_writable", "display_presets",
-        "agent_mcp_enabled", "agent_allow_input", "agent_allowed_hosts",
+        "agent_mcp_enabled", "agent_allow_input", "agent_allow_clipboard_read", "agent_allowed_hosts",
     ]
 
     static let redactedPlaceholder = "***REDACTED***"
@@ -257,6 +258,17 @@ final class BookCastConfigStore: @unchecked Sendable {
         }
         let cfg = loadRaw(forceReload: true)
         return (cfg["agent_allow_input"] as? Bool) ?? false
+    }
+
+    /// Owner opt-in for `bookcast_clipboard(action="get")` (default off): whatever was last copied on
+    /// the Mac (passwords, keys) would otherwise go to the agent's model provider. Read-only through
+    /// the agent API, like `agent_allow_input`.
+    func isAgentClipboardReadAllowed() -> Bool {
+        if let env = ProcessInfo.processInfo.environment["BOOKCAST_AGENT_ALLOW_CLIPBOARD_READ"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !env.isEmpty {
+            return env == "1" || env == "true" || env == "yes" || env == "on"
+        }
+        let cfg = loadRaw(forceReload: true)
+        return (cfg["agent_allow_clipboard_read"] as? Bool) ?? false
     }
 
     /// Whether the encoder bitrate follows viewer congestion feedback (default on). When off

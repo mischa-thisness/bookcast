@@ -470,7 +470,8 @@ final class InputAndSystem: @unchecked Sendable {
                 onStateChanged?()
                 return (true, "Applied preset '\(presetKey)' (\(args.count) display\(args.count == 1 ? "" : "s"))")
             }
-            return (false, "displayplacer exit \(p.terminationStatus): \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
+            // Helper output reaches the agent; keep it short
+            return (false, "displayplacer exit \(p.terminationStatus): \(String(msg.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000)))")
         } catch {
             return (false, error.localizedDescription)
         }

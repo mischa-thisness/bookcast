@@ -15,6 +15,7 @@ final class EnvironmentGuard {
         "BOOKCAST_AGENT_TOKEN",
         "BOOKCAST_AGENT_MCP_ENABLED",
         "BOOKCAST_AGENT_ALLOW_INPUT",
+        "BOOKCAST_AGENT_ALLOW_CLIPBOARD_READ",
         "DISPLAYPLACER_BIN",
     ]
 
