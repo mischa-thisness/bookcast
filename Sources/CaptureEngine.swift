@@ -143,6 +143,37 @@ struct AdaptiveBitrateController {
     }
 }
 
+/// Converts VideoToolbox's length-prefixed NAL units (AVCC / HVCC) to Annex-B start codes.
+/// Pure, so it can be unit-tested without an encoder.
+enum AnnexB {
+    static let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+
+    /// Appends every NAL unit in `source` to `packet`, each behind a 4-byte start code.
+    /// `lengthSize` is the size of each big-endian length prefix (1, 2 or 4 bytes, from the
+    /// format description). Stops at the first truncated or empty unit and returns how many
+    /// units were appended.
+    @discardableResult
+    static func appendNALUnits(from source: UnsafeRawBufferPointer, lengthSize: Int, to packet: inout Data) -> Int {
+        guard lengthSize == 1 || lengthSize == 2 || lengthSize == 4, let base = source.baseAddress else { return 0 }
+        let total = source.count
+        var offset = 0
+        var units = 0
+        while offset + lengthSize <= total {
+            var len = 0
+            for i in 0..<lengthSize {
+                len = (len << 8) | Int(source[offset + i])
+            }
+            offset += lengthSize
+            if len <= 0 || len > total - offset { break }
+            packet.append(contentsOf: startCode)
+            packet.append(base.advanced(by: offset).assumingMemoryBound(to: UInt8.self), count: len)
+            offset += len
+            units += 1
+        }
+        return units
+    }
+}
+
 struct CaptureSnapshot {
     let isRunning: Bool
     let activeCodec: String
@@ -1345,7 +1376,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         withUnsafeBytes(of: &wBE) { packet.append(contentsOf: $0) }
         withUnsafeBytes(of: &hBE) { packet.append(contentsOf: $0) }
 
-        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+        let startCode = AnnexB.startCode
 
         // Prepend parameter sets (SPS/PPS for H.264; VPS/SPS/PPS for HEVC) on every keyframe
         if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
@@ -1375,26 +1406,50 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             }
         }
 
-        // Convert AVCC/HVCC length-prefixed NALUs -> Annex-B
-        var totalLength: Int = 0
-        var dataPtr: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &dataPtr) == noErr,
-              let rawPtr = dataPtr, totalLength > 4 else { return }
-
-        var offset = 0
-        while offset + 4 <= totalLength {
-            var naluLen: UInt32 = 0
-            memcpy(&naluLen, rawPtr.advanced(by: offset), 4)
-            naluLen = CFSwapInt32BigToHost(naluLen)
-            offset += 4
-            let len = Int(naluLen)
-            if len <= 0 || offset + len > totalLength { break }
-            packet.append(contentsOf: startCode)
-            rawPtr.advanced(by: offset).withMemoryRebound(to: UInt8.self, capacity: len) { u8 in
-                packet.append(u8, count: len)
+        // Convert AVCC/HVCC length-prefixed NALUs -> Annex-B. The length prefix size comes from
+        // the format description (VideoToolbox uses 4 bytes today).
+        var nalLengthSize: Int32 = 4
+        if let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            var headerLength: Int32 = 0
+            let status: OSStatus
+            if isHEVC {
+                status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: nil, nalUnitHeaderLengthOut: &headerLength)
+            } else {
+                status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: nil, nalUnitHeaderLengthOut: &headerLength)
             }
-            offset += len
+            if status == noErr, headerLength == 1 || headerLength == 2 || headerLength == 4 {
+                nalLengthSize = headerLength
+            }
         }
+
+        // The data pointer is only valid for the first contiguous segment of a block buffer:
+        // flatten a segmented buffer before reading it as one range.
+        let totalLength = CMBlockBufferGetDataLength(dataBuffer)
+        guard totalLength > Int(nalLengthSize) else { return }
+        var flatBuffer = dataBuffer
+        if !CMBlockBufferIsRangeContiguous(dataBuffer, atOffset: 0, length: totalLength) {
+            var contiguousOut: CMBlockBuffer?
+            guard CMBlockBufferCreateContiguous(
+                allocator: kCFAllocatorDefault,
+                sourceBuffer: dataBuffer,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: totalLength,
+                flags: 0,
+                blockBufferOut: &contiguousOut
+            ) == noErr, let contiguous = contiguousOut else { return }
+            flatBuffer = contiguous
+        }
+        var lengthAtOffset: Int = 0
+        var dataPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(flatBuffer, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: nil, dataPointerOut: &dataPtr) == noErr,
+              let rawPtr = dataPtr, lengthAtOffset >= totalLength else { return }
+        AnnexB.appendNALUnits(
+            from: UnsafeRawBufferPointer(start: UnsafeRawPointer(rawPtr), count: totalLength),
+            lengthSize: Int(nalLengthSize),
+            to: &packet
+        )
 
         stateLock.lock()
         frameCount &+= 1
