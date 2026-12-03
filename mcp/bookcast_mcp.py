@@ -2759,16 +2759,17 @@ def stdio_handle_line(line: str, local_fallback: bool) -> Optional[Dict[str, Any
     status, body = proxy_to_live_mcp(line)
     target = live_base_url() + "/mcp"
     if status == LIVE_NO_REPLY:
-        # A connection was made, so BookCast (or whatever listens) may be handling the request:
-        # running it again locally could apply a preset or write the config twice.
-        note_stdio_backend(f"none: {target} accepted the connection but did not reply")
+        # The request may have reached BookCast (urllib cannot tell a connect timeout from a stalled
+        # reply), so it may be handling it: running it again locally could apply a preset or write
+        # the config twice. A timeout or TLS failure also lands here, so do not claim more than that.
+        note_stdio_backend(f"none: no complete reply from {target}")
         if method in STATIC_LOCAL_METHODS or "id" not in req or method.startswith("notifications/"):
             return handle_standalone_rpc(req)
         return _rpc_error(
             req.get("id"),
             RPC_ERROR_LIVE_NO_REPLY,
-            f"bookcast_no_reply: {target} accepted the connection but did not reply in time. The call was not "
-            "run locally; if it reached BookCast it may still take effect, so check bookcast_status before retrying.",
+            f"bookcast_no_reply: no complete reply from {target} ({body[:200]}). The call was not run locally; "
+            "if it reached BookCast it may still take effect, so check bookcast_status before retrying.",
             {"url": target, "reason": body[:300]},
         )
     if status == LIVE_IDENTITY_FAILED:
