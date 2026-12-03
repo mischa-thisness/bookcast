@@ -1,0 +1,108 @@
+:root {
+  --bg: #070a0f;
+  --panel: rgba(15, 23, 42, 0.90);
+  --border: rgba(148, 163, 184, 0.24);
+  --accent: #38bdf8;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --text: #f8fafc;
+  --muted: #94a3b8;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%;
+  overflow: hidden; background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  touch-action: none;
+}
+#stage {
+  position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+  overflow: hidden; background: #000;
+}
+#screen {
+  max-width: 100%; max-height: 100%; width: auto; height: auto;
+  transform-origin: center center; image-rendering: auto;
+  will-change: transform;
+}
+#screen.sharp {
+  image-rendering: -webkit-optimize-contrast;
+}
+#hudPill {
+  position: fixed; top: max(8px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 7px; padding: 6px 12px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 999px;
+  backdrop-filter: blur(14px); font-size: 12px; z-index: 20; white-space: nowrap;
+}
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); flex: 0 0 auto; }
+.dot.live { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.dot.err { background: var(--danger); }
+.pill-btn {
+  background: rgba(255,255,255,0.08); color: var(--text); border: 1px solid var(--border);
+  border-radius: 999px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+}
+.pill-btn.active { background: var(--accent); color: #020617; border-color: var(--accent); font-weight: 600; }
+#zoomBadge {
+  background: rgba(56,189,248,0.22); color: #bae6fd; border: 1px solid var(--accent);
+  border-radius: 999px; padding: 3px 8px; font-size: 11px; font-weight: 700; cursor: pointer;
+}
+#zoomBadge.hidden, #keybar.hidden, #drawer.hidden, #authModal.hidden, #tccBanner.hidden { display: none; }
+#keybar {
+  position: fixed; bottom: max(10px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px; max-width: 96vw; overflow-x: auto;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+  backdrop-filter: blur(14px); z-index: 20;
+}
+.kbtn {
+  flex: 0 0 auto; min-width: 38px; height: 34px; padding: 0 10px;
+  background: rgba(255,255,255,0.08); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer;
+}
+.kbtn.sticky { background: var(--accent); color: #020617; border-color: var(--accent); }
+#drawer {
+  position: fixed; top: 54px; right: 12px; width: min(350px, 94vw); max-height: 78vh; overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+  backdrop-filter: blur(16px); padding: 14px; z-index: 30; font-size: 13px;
+}
+.row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.row label { color: var(--muted); }
+.subtag { font-size: 11px; color: var(--ok); font-weight: 600; }
+select, input[type=password], textarea {
+  background: rgba(2,6,23,0.85); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px 8px; font-size: 13px;
+}
+input[type=range] { accent-color: var(--accent); width: 130px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0; }
+.act {
+  background: rgba(255,255,255,0.09); color: var(--text); border: 1px solid var(--border);
+  border-radius: 10px; padding: 9px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.act.on { background: rgba(56, 189, 248, 0.25); border-color: var(--accent); color: #e0f2fe; }
+.hint { font-size: 11px; color: var(--muted); line-height: 1.4; margin-top: 6px; }
+#tccBanner {
+  position: fixed; top: 54px; left: 50%; transform: translateX(-50%); width: min(500px, 94vw);
+  background: rgba(120, 53, 15, 0.94); border: 1px solid var(--warn); border-radius: 12px;
+  padding: 10px 14px; font-size: 12px; z-index: 25; line-height: 1.45;
+}
+#toast {
+  position: fixed; bottom: 64px; left: 50%; transform: translateX(-50%);
+  background: rgba(15,23,42,0.95); border: 1px solid var(--accent); border-radius: 10px;
+  padding: 8px 14px; font-size: 12px; opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 40;
+}
+#toast.show { opacity: 1; }
+#authModal {
+  position: fixed; inset: 0; background: rgba(2,6,23,0.92); display: flex;
+  align-items: center; justify-content: center; z-index: 50; padding: 20px;
+}
+.card {
+  width: min(380px, 100%); background: #0f172a; border: 1px solid var(--border);
+  border-radius: 16px; padding: 20px;
+}
+.card h2 { margin: 0 0 8px; font-size: 18px; }
+.card p { margin: 0 0 14px; font-size: 13px; color: var(--muted); }
+.card input { width: 100%; margin-bottom: 12px; padding: 10px; }
+.card button { width: 100%; padding: 10px; background: var(--accent); color: #020617; border: 0; border-radius: 10px; font-weight: 700; font-size: 14px; }
+#hiddenInput { position: fixed; top: -100px; left: -100px; opacity: 0; width: 1px; height: 1px; }
+.pair { display: flex; gap: 6px; }
+.clip-wrap { margin-top: 6px; }
+#clipBox { width: 100%; user-select: text; }

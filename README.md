@@ -187,6 +187,7 @@ bookcast/
 ├── Package.swift                    # Dependency-free SwiftPM package (build, test, IDE indexing)
 ├── Resources/
 │   ├── index.html                   # Installable dark mobile WebCodecs PWA UI
+│   ├── app.css                      # PWA styles (kept out of index.html for the CSP)
 │   ├── app.js                       # WebCodecs H.264/HEVC decoder, Web Audio, multi-touch trackpad engine
 │   ├── stream-core.js               # Pure packet parsing and pointer/zoom maths (unit-tested)
 │   ├── manifest.webmanifest         # PWA manifest

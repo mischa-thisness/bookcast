@@ -1025,23 +1025,27 @@ final class BookCastServer: @unchecked Sendable {
         }
 
         if method == "GET" && (path == "/" || path == "/index.html") {
-            serveResource(session, filename: "index.html", contentType: "text/html; charset=utf-8")
+            serveResource(session, filename: "index.html", contentType: "text/html; charset=utf-8", host: headers["host"])
             return
         }
         if method == "GET" && path == "/app.js" {
-            serveResource(session, filename: "app.js", contentType: "application/javascript; charset=utf-8")
+            serveResource(session, filename: "app.js", contentType: "application/javascript; charset=utf-8", host: headers["host"])
+            return
+        }
+        if method == "GET" && path == "/app.css" {
+            serveResource(session, filename: "app.css", contentType: "text/css; charset=utf-8", host: headers["host"])
             return
         }
         if method == "GET" && path == "/stream-core.js" {
-            serveResource(session, filename: "stream-core.js", contentType: "application/javascript; charset=utf-8")
+            serveResource(session, filename: "stream-core.js", contentType: "application/javascript; charset=utf-8", host: headers["host"])
             return
         }
         if method == "GET" && path == "/manifest.webmanifest" {
-            serveResource(session, filename: "manifest.webmanifest", contentType: "application/manifest+json; charset=utf-8")
+            serveResource(session, filename: "manifest.webmanifest", contentType: "application/manifest+json; charset=utf-8", host: headers["host"])
             return
         }
         if method == "GET" && path == "/icon.svg" {
-            serveResource(session, filename: "icon.svg", contentType: "image/svg+xml")
+            serveResource(session, filename: "icon.svg", contentType: "image/svg+xml", host: headers["host"])
             return
         }
 
@@ -1123,13 +1127,56 @@ final class BookCastServer: @unchecked Sendable {
         sendHTTP(session, status: "404 Not Found", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"not found\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
     }
 
-    private func serveResource(_ session: ClientSession, filename: String, contentType: String) {
+    /// Browser hardening headers for the PWA's static files. `host` is the request's Host header,
+    /// used to name the page's own WebSocket origin in `connect-src` explicitly (older browsers do
+    /// not let `'self'` cover ws:/wss:); an unparsable Host leaves just `'self'`.
+    static func staticSecurityHeaders(host: String?) -> [String: String] {
+        var connect = "'self'"
+        if let host, let name = BookCastAgentServer.hostName(fromHostHeader: host),
+           name.unicodeScalars.allSatisfy({ "abcdefghijklmnopqrstuvwxyz0123456789.-:".unicodeScalars.contains($0) }) {
+            let raw = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var port = ""
+            if let close = raw.lastIndex(of: "]") {
+                let rest = raw[raw.index(after: close)...]
+                if rest.hasPrefix(":") { port = String(rest) }
+            } else if !raw.hasPrefix("["), let colon = raw.firstIndex(of: ":") {
+                port = String(raw[colon...])
+            }
+            // The name is limited to host-name / address characters above, and hostName() has
+            // already refused a port that is not numeric, so nothing can break out of the directive
+            let authority = (name.contains(":") ? "[\(name)]" : name) + port
+            connect += " ws://\(authority) wss://\(authority)"
+        }
+        let csp = [
+            "default-src 'self'",
+            "script-src 'self'",
+            "style-src 'self'",
+            "img-src 'self' data:",
+            "connect-src \(connect)",
+            "worker-src 'self'",
+            "manifest-src 'self'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+        ].joined(separator: "; ")
+        return [
+            "Content-Security-Policy": csp,
+            "X-Frame-Options": "DENY",
+            "Cross-Origin-Opener-Policy": "same-origin",
+            "Cross-Origin-Resource-Policy": "same-origin",
+        ]
+    }
+
+    private func serveResource(_ session: ClientSession, filename: String, contentType: String, host: String?) {
         let url = resourceDir.appendingPathComponent(filename)
         guard let data = try? Data(contentsOf: url) else {
             sendHTTP(session, status: "404 Not Found", contentType: "text/plain", body: Data("Missing asset: \(filename)".utf8))
             return
         }
-        sendHTTP(session, status: "200 OK", contentType: contentType, body: data, extraHeaders: ["Cache-Control": "no-cache"])
+        var headers = Self.staticSecurityHeaders(host: host)
+        headers["Cache-Control"] = "no-cache"
+        sendHTTP(session, status: "200 OK", contentType: contentType, body: data, extraHeaders: headers)
     }
 
     private func sendHTTP(_ session: ClientSession, status: String, contentType: String, body: Data, extraHeaders: [String: String] = [:]) {
@@ -1138,6 +1185,9 @@ final class BookCastServer: @unchecked Sendable {
             hdr += "Content-Type: \(contentType)\r\n"
         }
         hdr += "Content-Length: \(body.count)\r\nConnection: close\r\n"
+        // Every response: never sniff a different type, never leak the URL (which may hold a token)
+        if extraHeaders["X-Content-Type-Options"] == nil { hdr += "X-Content-Type-Options: nosniff\r\n" }
+        if extraHeaders["Referrer-Policy"] == nil { hdr += "Referrer-Policy: no-referrer\r\n" }
         for (k, v) in extraHeaders {
             hdr += "\(k): \(v)\r\n"
         }
