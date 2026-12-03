@@ -1136,6 +1136,8 @@ final class BookCastAgentServer: @unchecked Sendable {
         }
         return [
             "ok": true,
+            // "native" here, "standalone_fallback" from bookcast_mcp.py's local engine
+            "mode": "native",
             "service": "BookCast",
             "platform": "macos",
             "version": Self.serverVersion,
@@ -1159,6 +1161,8 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "requested_codec": capSnap.config.codec,
                 "fps": capSnap.config.fps,
                 "bitrate_mbps": capSnap.config.bitrateMbps,
+                "live_bitrate_mbps": capSnap.liveBitrateMbps,
+                "adaptive_bitrate": capSnap.adaptiveBitrate,
                 "sharp_text_2x": capSnap.config.sharpText,
                 "audio_enabled": capSnap.config.audioEnabled,
                 "display_index": capSnap.config.displayIndex,
@@ -1218,6 +1222,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         }
         return [
             "ok": true,
+            "mode": "native",
             "active_display_id": capture.snapshot().activeDisplayID,
             "active_preset": input.activePreset,
             "virtual_display": [
@@ -1228,6 +1233,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             ],
             "displays": displays,
             "displayplacer": input.inspectDisplayplacer(),
+            "presets": BookCastConfigStore.shared.displayPresets(),
         ]
     }
 
@@ -1235,6 +1241,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         let snap = capture.snapshot()
         return [
             "ok": true,
+            "mode": "native",
             "capture_active": snap.isRunning,
             "active_codec": snap.activeCodec,
             "requested_codec": snap.config.codec,
@@ -1726,7 +1733,8 @@ final class BookCastAgentServer: @unchecked Sendable {
     private static func boolArg(_ args: [String: Any], _ key: String) -> Bool? {
         if let b = args[key] as? Bool { return b }
         if let s = args[key] as? String {
-            let l = s.lowercased()
+            // Trimmed like _bool_arg in bookcast_mcp.py; numbers other than 0/1 are not booleans in either
+            let l = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if l == "true" || l == "1" || l == "on" || l == "yes" { return true }
             if l == "false" || l == "0" || l == "off" || l == "no" { return false }
         }

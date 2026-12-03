@@ -412,6 +412,18 @@ final class AgentGuardrailTests: XCTestCase {
         XCTAssertEqual(encoder["fps"] as? Int, 30)
     }
 
+    func testEncoderSnapshotHasTheKeysThePythonServerReturns() throws {
+        // Same keys as build_standalone_encoder in bookcast_mcp.py; `mode` tells them apart
+        let response = try call("GET", "api/v1/encoder")
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(response.json["mode"] as? String, "native")
+        for key in ["capture_active", "active_codec", "requested_codec", "fps", "bitrate_mbps", "live_bitrate_mbps",
+                    "adaptive_bitrate", "sharp_text_2x", "audio_enabled", "display_index", "active_display_id",
+                    "configured_width", "configured_height", "encoded_width", "encoded_height", "frames_encoded"] {
+            XCTAssertNotNil(response.json[key], key)
+        }
+    }
+
     // MARK: - Dispatcher edges
 
     func testUnknownToolRouteAndBadJSON() throws {
