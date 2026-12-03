@@ -203,7 +203,6 @@ final class BookCastAgentServer: @unchecked Sendable {
         return (true, 200, "", "")
     }
 
-    /// Prints a ready-to-paste MCP client snippet. `token` nil emits a placeholder instead of the credential.
     /// Absolute path of the stdio proxy script: the copy build.sh puts in the app bundle, else the
     /// working copy next to a development binary (.build/BookCast) or in the current directory.
     /// The repository-relative path is the last resort.
@@ -223,6 +222,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         return "mcp/bookcast_mcp.py"
     }
 
+    /// Prints a ready-to-paste MCP client snippet. `token` nil emits a placeholder instead of the credential.
     static func formatMcpClientConfig(client: String = "http", port: UInt16 = 18790, token: String? = nil) -> String {
         let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let url = "http://127.0.0.1:\(port)/mcp"
