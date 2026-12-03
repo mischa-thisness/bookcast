@@ -1445,6 +1445,7 @@ def build_agent_manifest(port: int) -> Dict[str, Any]:
         "license": "MIT",
         "mcp": {
             "streamable_http": f"http://127.0.0.1:{port}/mcp",
+            "transport": "streamable-http",
             "stdio_command": ["python3", "mcp/bookcast_mcp.py"],
             "enabled": is_agent_mcp_enabled(cfg),
             "protocols": sorted(SUPPORTED_PROTOCOLS),
@@ -1480,8 +1481,7 @@ def build_openapi_schema(port: int) -> Dict[str, Any]:
         "security": [{"bearerAuth": []}],
         "paths": {
             "/mcp": {
-                "post": {"summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint"},
-                "get": {"summary": "MCP endpoint metadata"},
+                "post": {"summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint (one request object per POST; GET answers 405)"},
                 "delete": {"summary": "Terminate MCP session"},
             },
             "/.well-known/agent.json": {"get": {"summary": "Agent discovery manifest"}},
@@ -2041,6 +2041,16 @@ class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
             self._connection_slots.release()
 
 
+MCP_ALLOWED_METHODS = "POST, DELETE"
+RPC_BATCH_UNSUPPORTED = "Invalid Request: JSON-RPC batches are not supported; send one request object per POST"
+
+
+def normalize_route_path(path: str) -> str:
+    """Drop one trailing slash, so /mcp/ and /api/v1/status/ reach the same handler as /mcp and
+    /api/v1/status. Mirrors WebSocketServer.routeKey(forPath:) in Swift."""
+    return path[:-1] if len(path) > 1 and path.endswith("/") else path
+
+
 def make_http_handler(bind_port: int, session_id: str) -> type:
     class BookCastHTTPHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2151,14 +2161,14 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
             if not is_agent_mcp_enabled():
                 self._send_json(503, {"ok": False, "error": "agent_mcp_disabled"})
                 return
-            path = urllib.parse.urlsplit(self.path).path
+            path = normalize_route_path(urllib.parse.urlsplit(self.path).path)
             if path == "/mcp":
                 self._send_json(204, None, extra={"Mcp-Session-Id": session_id})
                 return
             self._send_json(404, {"ok": False, "error": "not_found"})
 
         def do_GET(self) -> None:
-            path = urllib.parse.urlsplit(self.path).path
+            path = normalize_route_path(urllib.parse.urlsplit(self.path).path)
             if path == "/health":
                 # Unauthenticated: bare liveness, no host name, service version or other fingerprint
                 self._send_json(200, {"ok": True})
@@ -2200,19 +2210,17 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                 return
 
             if path == "/mcp":
+                # Streamable HTTP: GET opens an optional server-to-client SSE stream. BookCast sends
+                # no server-initiated messages, so it answers 405 as the transport specifies.
+                # Endpoint metadata lives in /.well-known/agent.json.
                 self._send_json(
-                    200,
+                    405,
                     {
-                        "name": "bookcast-mcp",
-                        "version": SERVER_VERSION,
-                        "hostname": resolved_host_name(),
-                        "transport": "streamable-http",
-                        "endpoint": f"http://127.0.0.1:{bind_port}/mcp",
-                        "events_sse": f"http://127.0.0.1:{bind_port}/api/v1/events",
-                        "openapi": f"http://127.0.0.1:{bind_port}/openapi.json",
-                        "agent_allow_input": is_agent_input_allowed(),
+                        "ok": False,
+                        "error": "method_not_allowed",
+                        "hint": "POST JSON-RPC requests to /mcp. Endpoint metadata is at /.well-known/agent.json; live status events at /api/v1/events.",
                     },
-                    extra={"Mcp-Session-Id": session_id},
+                    extra={"Allow": MCP_ALLOWED_METHODS, "Mcp-Session-Id": session_id},
                 )
                 return
 
@@ -2259,7 +2267,7 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                 self._send_json(503, {"ok": False, "error": "agent_mcp_disabled"})
                 return
 
-            path = urllib.parse.urlsplit(self.path).path
+            path = normalize_route_path(urllib.parse.urlsplit(self.path).path)
             body_err = self._body_error()
             if body_err:
                 self._send_json(body_err[0], body_err[1])
@@ -2271,6 +2279,9 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                     req = json.loads(raw.decode("utf-8"))
                 except Exception:
                     self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, extra={"Mcp-Session-Id": session_id})
+                    return
+                if isinstance(req, list):
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": RPC_BATCH_UNSUPPORTED}}, extra={"Mcp-Session-Id": session_id})
                     return
                 resp = handle_standalone_rpc(req)
                 if resp is None:
@@ -2471,6 +2482,8 @@ def stdio_handle_line(line: str, local_fallback: bool) -> Optional[Dict[str, Any
         req = json.loads(line)
     except ValueError as e:
         return _rpc_error(None, -32700, f"Parse error: {e}")
+    if isinstance(req, list):
+        return _rpc_error(None, -32600, RPC_BATCH_UNSUPPORTED)
     if not isinstance(req, dict):
         return _rpc_error(None, -32600, "Invalid Request: expected a single JSON-RPC object")
     method = str(req.get("method", ""))
@@ -2945,6 +2958,40 @@ def run_self_test() -> int:
                 )
                 with urllib.request.urlopen(req, timeout=3) as r:
                     _assert(r.status == 200 and bool(r.headers.get("Mcp-Session-Id")), "HTTP POST /mcp initialize + Mcp-Session-Id")
+
+                # Streamable HTTP: GET /mcp is 405 with Allow (no SSE stream offered), batches get
+                # -32600, and a trailing slash reaches the same route
+                code, hdrs, raw_body = _get("/mcp", good_auth)
+                _assert(
+                    code == 405 and hdrs.get("Allow") == MCP_ALLOWED_METHODS
+                    and json.loads(raw_body.decode("utf-8")).get("error") == "method_not_allowed",
+                    "HTTP GET /mcp answered 405 with Allow: POST, DELETE",
+                )
+                batch_req = urllib.request.Request(
+                    f"{base}/mcp",
+                    data=json.dumps([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **good_auth},
+                    method="POST",
+                )
+                batch_code, batch_body = 0, b""
+                try:
+                    urllib.request.urlopen(batch_req, timeout=3)
+                except urllib.error.HTTPError as e:
+                    batch_code, batch_body = e.code, e.read()
+                _assert(
+                    batch_code == 400 and json.loads(batch_body.decode("utf-8"))["error"]["code"] == -32600,
+                    "HTTP POST /mcp with a JSON array answered 400 with -32600 (batches unsupported)",
+                )
+                slash_req = urllib.request.Request(
+                    f"{base}/mcp/",
+                    data=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **good_auth},
+                    method="POST",
+                )
+                with urllib.request.urlopen(slash_req, timeout=3) as r:
+                    _assert(r.status == 200 and json.loads(r.read().decode("utf-8")).get("result") == {}, "HTTP POST /mcp/ (trailing slash) reaches the MCP endpoint")
+                code, _hdrs, _raw = _get("/api/v1/status/", good_auth)
+                _assert(code == 200, "HTTP GET /api/v1/status/ (trailing slash) reaches the status route")
 
                 # Body framing matches the Swift server: chunked -> 411, over 4 MiB -> 413 (raw socket,
                 # body never sent; the client half-closes and must still get the answer)

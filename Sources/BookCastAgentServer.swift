@@ -6,7 +6,7 @@ import os
 // MARK: - Embedded AI Agent & Model Context Protocol (MCP) Server for BookCast (:18790)
 // Exposes:
 //   - POST /mcp             (Streamable HTTP MCP JSON-RPC 2.0: 10 tools, 4 resources, 3 prompts)
-//   - GET  /mcp             (Endpoint metadata)
+//   - GET  /mcp             (405 + Allow: POST, DELETE: no server-to-client SSE stream is offered)
 //   - DELETE /mcp           (Close MCP session -> 204)
 //   - GET  /openapi.json    (OpenAPI 3.1.0 schema)
 //   - GET  /.well-known/agent.json (Machine-readable agent discovery manifest)
@@ -286,21 +286,17 @@ final class BookCastAgentServer: @unchecked Sendable {
             if method == "DELETE" {
                 return (204, "", Data(), extra)
             }
-            if method == "GET" {
-                let info: [String: Any] = [
-                    "name": "bookcast",
-                    "version": Self.serverVersion,
-                    "hostname": BookCastConfigStore.shared.resolvedHostName(),
-                    "transport": "streamable-http",
-                    "endpoint": "http://127.0.0.1:\(port)/mcp",
-                    "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
-                    "openapi": "http://127.0.0.1:\(port)/openapi.json",
-                    "agent_allow_input": BookCastConfigStore.shared.isAgentInputAllowed(),
-                ]
-                return (200, "application/json", Self.encodeJSON(info, pretty: false), extra)
-            }
             guard method == "POST" else {
-                return (405, "application/json", Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8), extra)
+                // Streamable HTTP: GET opens an optional server-to-client SSE stream. BookCast sends
+                // no server-initiated messages, so GET (like any other method) gets 405 as the
+                // transport specifies. Endpoint metadata lives in /.well-known/agent.json.
+                var headers = extra
+                headers["Allow"] = Self.mcpAllowedMethods
+                return jsonResp(405, [
+                    "ok": false,
+                    "error": "method_not_allowed",
+                    "hint": "POST JSON-RPC requests to /mcp. Endpoint metadata is at /.well-known/agent.json; live status events at /api/v1/events.",
+                ], extra: headers)
             }
             return handleMcpRpcHTTP(body: body, extraHeaders: extra)
         }
@@ -370,10 +366,31 @@ final class BookCastAgentServer: @unchecked Sendable {
 
     // MARK: - MCP JSON-RPC 2.0
 
+    /// Methods `/mcp` answers, sent in `Allow` with a 405.
+    static let mcpAllowedMethods = "POST, DELETE"
+
+    static let rpcBatchUnsupportedMessage = "Invalid Request: JSON-RPC batches are not supported; send one request object per POST"
+
+    /// Classifies a POST /mcp body: one JSON-RPC request object, or the JSON-RPC error code to
+    /// answer with HTTP 400 (-32700 for a body that is not JSON, -32600 for a batch array or any
+    /// other non-object value). Mirrors the checks in bookcast_mcp.py.
+    static func parseRpcRequestBody(_ body: Data) -> (request: [String: Any]?, errorCode: Int, message: String) {
+        guard !body.isEmpty, let parsed = try? JSONSerialization.jsonObject(with: body, options: [.fragmentsAllowed]) else {
+            return (nil, -32700, "Parse error")
+        }
+        if parsed is [Any] {
+            return (nil, -32600, rpcBatchUnsupportedMessage)
+        }
+        guard let req = parsed as? [String: Any] else {
+            return (nil, -32600, "Invalid Request: expected a single JSON-RPC object")
+        }
+        return (req, 0, "")
+    }
+
     private func handleMcpRpcHTTP(body: Data, extraHeaders: [String: String]) -> (Int, String, Data, [String: String]) {
-        guard !body.isEmpty,
-              let req = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
-            return (400, "application/json", rpcErrorData(id: nil, code: -32700, message: "Parse error"), extraHeaders)
+        let parsed = Self.parseRpcRequestBody(body)
+        guard let req = parsed.request else {
+            return (400, "application/json", rpcErrorData(id: nil, code: parsed.errorCode, message: parsed.message), extraHeaders)
         }
 
         let method = req["method"] as? String ?? ""
@@ -1334,6 +1351,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             "license": "MIT",
             "mcp": [
                 "streamable_http": "http://127.0.0.1:\(port)/mcp",
+                "transport": "streamable-http",
                 "stdio_command": ["python3", "mcp/bookcast_mcp.py"],
                 "enabled": BookCastConfigStore.shared.isAgentMcpEnabled(),
                 "protocols": Array(Self.supportedProtocols).sorted(),
@@ -1373,8 +1391,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             "security": [["bearerAuth": [] as [String]]],
             "paths": [
                 "/mcp": [
-                    "post": ["summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint"],
-                    "get": ["summary": "MCP endpoint metadata"],
+                    "post": ["summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint (one request object per POST; GET answers 405)"],
                     "delete": ["summary": "Terminate MCP session"],
                 ],
                 "/.well-known/agent.json": ["get": ["summary": "Agent discovery manifest"]],

@@ -10,6 +10,8 @@
 
 Protocol versions supported: `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-01-26`.
 
+Transport details (both servers): send one JSON-RPC object per `POST /mcp`; a batch array gets HTTP `400` with JSON-RPC error `-32600`. BookCast sends no server-initiated messages, so `GET /mcp` answers `405` with `Allow: POST, DELETE` instead of opening an SSE stream; endpoint metadata is in `/.well-known/agent.json` and live status events are on `/api/v1/events`. `DELETE /mcp` returns `204`. A trailing slash (`/mcp/`, `/api/v1/status/`) reaches the same route.
+
 ---
 
 ## 1-Step Client Setup
