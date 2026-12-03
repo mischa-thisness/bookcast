@@ -721,6 +721,18 @@ final class BookCastServer: @unchecked Sendable {
         self.capture.onStateChanged = { [weak self] in
             self?.broadcastStatus()
         }
+        // Tell viewers why the picture froze instead of leaving them on a stale frame.
+        self.capture.onCaptureInterrupted = { [weak self] message in
+            guard let self else { return }
+            self.queue.async {
+                guard let data = try? JSONSerialization.data(withJSONObject: ["type": "toast", "message": message]),
+                      let text = String(data: data, encoding: .utf8) else { return }
+                self.clientsLock.lock()
+                let wsList = Array(self.wsClients.values)
+                self.clientsLock.unlock()
+                for c in wsList { c.sendText(text) }
+            }
+        }
         self.input.onStateChanged = { [weak self] in
             self?.broadcastStatus()
         }
@@ -1634,6 +1646,10 @@ final class BookCastServer: @unchecked Sendable {
         session.sendText("{\"type\":\"auth_ok\"}")
         if wasEmpty {
             input.wakeDisplay()
+            capture.start()
+        } else if !capture.isCaptureWanted() {
+            // Others are watching but capture is off (for example after "Stop Sharing" on
+            // the Mac): a viewer joining asks for video, so start it again.
             capture.start()
         } else {
             capture.requestKeyframe()

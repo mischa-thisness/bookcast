@@ -214,6 +214,18 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     var shouldEncodeVideoFrame: (() -> Bool)?
     var onAudioPacket: ((Data) -> Void)?
     var onStateChanged: (() -> Void)?
+    /// Called when ScreenCaptureKit ended capture by itself, with a short message for viewers.
+    var onCaptureInterrupted: ((String) -> Void)?
+
+    /// Recovery restarts in the current round (stateLock). A round ends with a viewer or
+    /// owner action, a display change, wake, or a stream that ran for a while.
+    private var restartAttempts = 0
+    /// Monotonic time the current stream started (stateLock).
+    private var streamStartedAt: Double = 0
+    /// Pending recovery restart and display-change check (capture queue only).
+    private var retryWorkItem: DispatchWorkItem?
+    private var displayChangeWorkItem: DispatchWorkItem?
+    private var wakeObserver: NSObjectProtocol?
 
     override init() {
         super.init()
@@ -222,6 +234,132 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         currentConfig = initial
         activeCodec = initial.codec
         stateLock.unlock()
+
+        // Display hot-plug, resolution / arrangement changes and virtual displays coming and
+        // going all arrive here (on the main run loop).
+        CGDisplayRegisterReconfigurationCallback(CaptureEngine.displayReconfigured, Unmanaged.passUnretained(self).toOpaque())
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.systemDidWake()
+        }
+    }
+
+    deinit {
+        CGDisplayRemoveReconfigurationCallback(CaptureEngine.displayReconfigured, Unmanaged.passUnretained(self).toOpaque())
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+    }
+
+    private static let displayReconfigured: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
+        guard let userInfo, !flags.contains(.beginConfigurationFlag) else { return }
+        Unmanaged<CaptureEngine>.fromOpaque(userInfo).takeUnretainedValue().displayConfigurationChanged()
+    }
+
+    /// Debounces a burst of reconfiguration callbacks into one check.
+    private func displayConfigurationChanged() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.displayChangeWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.displayChangeWorkItem = nil
+                self?.handleDisplayChange()
+            }
+            self.displayChangeWorkItem = item
+            self.queue.asyncAfter(deadline: .now() + CaptureRecoveryPolicy.displayChangeDebounceSeconds, execute: item)
+        }
+    }
+
+    /// Capture queue only. Restarts capture when the captured display went away or changed
+    /// size, or the pinned display (re)appeared; refreshes the input bounds when it only moved.
+    private func handleDisplayChange() {
+        let state = stateLock.withLock {
+            (wanted: self.desiredRunning, running: self.isRunning, activeID: self.activeDisplayID,
+             bounds: self.activeDisplayBounds, preferred: self.preferredDisplayID)
+        }
+        let online = Set(CaptureEngine.activeDisplayIDs())
+        let present = online.contains(state.activeID)
+        let newBounds = present ? CGDisplayBounds(state.activeID) : state.bounds
+        let pinnedAppeared = state.preferred.map { $0 != state.activeID && online.contains($0) } ?? false
+        let action = CaptureRecoveryPolicy.displayChangeAction(
+            captureWanted: state.wanted,
+            running: state.running,
+            activeDisplayPresent: present,
+            oldBounds: state.bounds,
+            newBounds: newBounds,
+            pinnedDisplayAppeared: pinnedAppeared
+        )
+        switch action {
+        case .ignore:
+            return
+        case .refreshBounds:
+            stateLock.withLock { self.activeDisplayBounds = newBounds }
+            fputs("[BookCast] Captured display moved; input bounds refreshed\n", stderr)
+            onStateChanged?()
+        case .restart:
+            fputs("[BookCast] Display configuration changed; restarting capture\n", stderr)
+            beginRecoveryRound()
+            scheduleReconcile(forceRestart: true)
+        }
+    }
+
+    private static func monotonicSeconds() -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+    }
+
+    private static func activeDisplayIDs() -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        guard count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &ids, &count)
+        return Array(ids.prefix(Int(count)))
+    }
+
+    /// After sleep the stream may be stale or dead: rebuild it if capture is wanted.
+    private func systemDidWake() {
+        queue.async { [weak self] in
+            guard let self, self.stateLock.withLock({ self.desiredRunning }) else { return }
+            fputs("[BookCast] System woke; restarting capture\n", stderr)
+            self.beginRecoveryRound()
+            self.scheduleReconcile(forceRestart: true)
+        }
+    }
+
+    /// Capture queue only. Cancels a pending recovery restart and resets the backoff, for an
+    /// event (display change, wake, stop) that supersedes it.
+    private func beginRecoveryRound() {
+        retryWorkItem?.cancel()
+        retryWorkItem = nil
+        stateLock.withLock { self.restartAttempts = 0 }
+    }
+
+    /// Schedules a recovery restart with exponential backoff while capture is still wanted.
+    private func scheduleRecoveryRestart() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let attempt: Int? = self.stateLock.withLock {
+                guard self.desiredRunning else { return nil }
+                self.restartAttempts += 1
+                return self.restartAttempts
+            }
+            guard let attempt else { return }
+            guard let delay = CaptureRecoveryPolicy.retryDelaySeconds(attempt: attempt) else {
+                fputs("[BookCast] Capture could not be restarted after \(CaptureRecoveryPolicy.maxRestartAttempts) attempts; waiting for a display change, wake or viewer action\n", stderr)
+                return
+            }
+            fputs("[BookCast] Restarting capture in \(delay)s (attempt \(attempt))\n", stderr)
+            self.retryWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.retryWorkItem = nil
+                let needed = self.stateLock.withLock { self.desiredRunning && !self.isRunning }
+                if needed { self.scheduleReconcile(forceRestart: true) }
+            }
+            self.retryWorkItem = item
+            self.queue.asyncAfter(deadline: .now() + delay, execute: item)
+        }
     }
 
     func listDisplays() -> [DisplayInfo] {
@@ -413,9 +551,12 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             } else {
                 self.currentConfig.displayIndex = 0
             }
-            let running = self.isRunning
+            // Capture that is wanted but not running (ScreenCaptureKit stopped it when the old
+            // display went away, or a start is in flight) is (re)started on the new display too.
+            let wanted = self.desiredRunning
             self.stateLock.unlock()
-            if running {
+            if wanted {
+                self.beginRecoveryRound()
                 // The display topology just changed: always rebuild the content filter.
                 self.scheduleReconcile(forceRestart: true)
             } else {
@@ -425,7 +566,10 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     func start() {
-        stateLock.withLock { desiredRunning = true }
+        stateLock.withLock {
+            desiredRunning = true
+            restartAttempts = 0
+        }
         scheduleReconcile(forceRestart: true)
     }
 
@@ -444,6 +588,9 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         stateLock.withLock {
             desiredRunning = false
             isRunning = false
+        }
+        queue.async { [weak self] in
+            self?.beginRecoveryRound()
         }
         scheduleStep { [weak self] in
             await self?.teardownAsync()
@@ -719,7 +866,20 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         audioOutputAttached = false
 
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let (loadedConfig, preferred) = self.stateLock.withLock { (self.currentConfig, self.preferredDisplayID) }
+            // A display created a moment ago (virtual display) may not be listed yet: look
+            // again a few times before falling back to the display index.
+            if let pref = preferred {
+                var lookups = 1
+                while lookups < CaptureRecoveryPolicy.displayLookupAttempts,
+                      !content.displays.contains(where: { $0.displayID == pref }),
+                      self.stateLock.withLock({ self.desiredRunning }) {
+                    try await Task.sleep(nanoseconds: UInt64(CaptureRecoveryPolicy.displayLookupDelaySeconds * 1_000_000_000))
+                    content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    lookups += 1
+                }
+            }
             guard !content.displays.isEmpty else {
                 fputs("[BookCast] No shareable displays available.\n", stderr)
                 self.stateLock.withLock {
@@ -728,10 +888,10 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                     self.appliedPreferredDisplayID = nil
                 }
                 self.onStateChanged?()
+                scheduleRecoveryRestart()
                 return
             }
 
-            let (loadedConfig, preferred) = self.stateLock.withLock { (self.currentConfig, self.preferredDisplayID) }
             var cfg = loadedConfig
 
             let scDisplay: SCDisplay
@@ -818,6 +978,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 self.encodedWidth = outW
                 self.encodedHeight = outH
                 self.isRunning = true
+                self.streamStartedAt = CaptureEngine.monotonicSeconds()
                 return (true, changed, self.activeCodec)
             }
             guard install.installed else {
@@ -849,6 +1010,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             }
             fputs("[BookCast] Failed to start capture: \(error)\n", stderr)
             self.onStateChanged?()
+            scheduleRecoveryRestart()
         }
     }
 
@@ -939,6 +1101,11 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.appliedPreferredDisplayID = nil
             self.encodedWidth = 0
             self.encodedHeight = 0
+            // A stream that ran for a while ends the previous round of recovery attempts; one
+            // that keeps dying right after starting uses them up instead of looping forever.
+            if CaptureEngine.monotonicSeconds() - self.streamStartedAt >= CaptureRecoveryPolicy.healthyRunSeconds {
+                self.restartAttempts = 0
+            }
             return true
         }
         guard isCurrent else {
@@ -946,6 +1113,14 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             return
         }
         fputs("[BookCast] Stream stopped with error: \(error)\n", stderr)
+        if CaptureEngine.isUserStop(error) {
+            // The owner ended sharing from the macOS menu bar: honour it instead of restarting.
+            stateLock.withLock { self.desiredRunning = false }
+            onCaptureInterrupted?("Screen sharing was stopped on the Mac. Change a stream setting or reconnect to resume.")
+        } else {
+            onCaptureInterrupted?("Screen capture was interrupted on the Mac; restarting.")
+            scheduleRecoveryRestart()
+        }
         // Release the encoder in order with any other start/stop step.
         scheduleStep { [weak self] in
             guard let self else { return }
@@ -962,6 +1137,12 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.audioOutputAttached = false
         }
         onStateChanged?()
+    }
+
+    /// Whether ScreenCaptureKit stopped the stream because the user chose "Stop Sharing".
+    private static func isUserStop(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == SCStreamErrorDomain && ns.code == SCStreamError.Code.userStopped.rawValue
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {

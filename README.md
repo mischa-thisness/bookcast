@@ -167,6 +167,8 @@ See [mcp/README.md](mcp/README.md) for full schemas, Bearer auth details, and se
 </p>
 <!-- sovereign-studio:arch:end -->
 
+**Capture lifecycle.** Capture starts when the first viewer connects and stops when the last one leaves; capture an agent or the REST API started with no viewer connected stops by itself after 60 seconds. Starts, stops and setting changes run one at a time, so a quick connect-and-disconnect cannot leave the screen recording. If ScreenCaptureKit ends the stream (a display was unplugged or the Mac slept), BookCast restarts it with backoff while capture is wanted, and it also restarts when the captured display is removed, changes size, or a pinned virtual display appears. Choosing **Stop Sharing** in the macOS menu bar is honoured: capture stays off and viewers get a message until a viewer changes a stream setting or reconnects.
+
 ---
 
 ## Repository Layout
