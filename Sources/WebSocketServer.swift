@@ -123,7 +123,6 @@ final class ClientSession: @unchecked Sendable {
     /// that is no longer the agent token (for example after `--rotate-token agent`).
     var sseCredential = ""
     var authenticated = false
-    var wantsAudio = false
     /// `remote_view_only` as it was when this WebSocket connected: control commands are refused.
     var viewOnly = false
     var viewOnlyNoticeSent = false
@@ -247,8 +246,10 @@ final class ClientSession: @unchecked Sendable {
         onVideoBacklogDrained?(drain.needsKeyframe)
     }
 
+    /// Audio goes to every logged-in viewer while capture produces it (`audioEnabled` in the
+    /// shared capture config), however audio was turned on: by this viewer, another one, an
+    /// agent or the REST API. A viewer whose button is off discards the frames.
     func sendAudioFrame(_ payload: Data) {
-        guard wantsAudio else { return }
         let frame = WebSocketFraming.encodeFrame(opcode: 0x02, payload: payload)
         let size = frame.count
         lock.lock()
@@ -2095,10 +2096,8 @@ final class BookCastServer: @unchecked Sendable {
             if let b = msg["bitrateMbps"] as? Double { cfg.bitrateMbps = b }
             if let c = msg["codec"] as? String { cfg.codec = c.lowercased() }
             if let st = msg["sharpText"] as? Bool { cfg.sharpText = st }
-            if let a = msg["audioEnabled"] as? Bool {
-                cfg.audioEnabled = a
-                session.wantsAudio = a
-            }
+            // Audio capture is shared: every viewer receives it while it is on (see sendAudioFrame)
+            if let a = msg["audioEnabled"] as? Bool { cfg.audioEnabled = a }
             // Applies only what changed: bitrate, fps and audio update the live stream.
             capture.applyConfig(cfg)
             broadcastStatus()

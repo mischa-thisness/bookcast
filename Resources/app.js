@@ -317,6 +317,8 @@
       });
     }
     if (st.config) {
+      // Audio capture is shared by every viewer and agent: show what the Mac is doing
+      if (typeof st.config.audioEnabled === "boolean") setAudioButton(st.config.audioEnabled);
       sharpTextOn = !!st.config.sharpText;
       document.getElementById("btnSharp").classList.toggle("on", sharpTextOn);
       canvas.classList.toggle("sharp", sharpTextOn);
@@ -393,6 +395,8 @@
             statsEl.textContent = "Live";
             resetLagBaseline();
             requestKeyframe();
+            // After a reconnect (or a Mac restart) put audio back on if it was on here
+            if (audioOn) sendJSON({ type: "config", audioEnabled: true });
           } else if (msg.type === "status") applyStatus(msg);
           else if (msg.type === "pong") rttMs = Math.max(1, Math.round(performance.now() - msg.t));
           else if (msg.type === "toast") showToast(msg.message);
@@ -966,13 +970,22 @@
     showToast(sharpTextOn ? "Retina Sharp Text 2x ON" : "Sharp Text OFF");
   };
 
-  document.getElementById("btnAudio").onclick = (e) => {
-    audioOn = !audioOn;
-    e.target.textContent = audioOn ? "🔊 Audio On" : "🔇 Audio Off";
-    e.target.classList.toggle("on", audioOn);
+  function setAudioButton(on) {
+    audioOn = on;
+    const btn = document.getElementById("btnAudio");
+    btn.textContent = audioOn ? "🔊 Audio On" : "🔇 Audio Off";
+    btn.classList.toggle("on", audioOn);
+  }
+
+  document.getElementById("btnAudio").onclick = () => {
+    setAudioButton(!audioOn);
     if (audioOn && !audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
     pushConfig();
   };
+  // Audio turned on from the Mac or by an agent starts suspended until the page gets a gesture
+  document.addEventListener("pointerdown", () => {
+    if (audioOn && audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+  }, { passive: true, capture: true });
 
   document.getElementById("btnVDispPixel").onclick = () => {
     sendJSON({ type: "virtual_display", action: (vdispProfile === "phone" || vdispProfile === "pixel") ? "off" : "phone" });
