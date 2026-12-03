@@ -608,7 +608,9 @@ final class BookCastAgentServer: @unchecked Sendable {
             let applied = applyEncoderFields(restartIfRunning: false)
             capture.start()
             stateBroadcastHandler()
-            return (true, ["ok": true, "action": "start", "applied": applied, "encoder": buildEncoderSnapshot()])
+            var result: [String: Any] = ["ok": true, "action": "start", "applied": applied, "encoder": buildEncoderSnapshot()]
+            result.merge(viewerlessCaptureNotice()) { _, new in new }
+            return (true, result)
         case "stop":
             capture.stop()
             stateBroadcastHandler()
@@ -617,7 +619,9 @@ final class BookCastAgentServer: @unchecked Sendable {
             let applied = applyEncoderFields(restartIfRunning: false)
             capture.restart()
             stateBroadcastHandler()
-            return (true, ["ok": true, "action": "restart", "applied": applied, "encoder": buildEncoderSnapshot()])
+            var result: [String: Any] = ["ok": true, "action": "restart", "applied": applied, "encoder": buildEncoderSnapshot()]
+            result.merge(viewerlessCaptureNotice()) { _, new in new }
+            return (true, result)
         case "set_encoder":
             let applied = applyEncoderFields(restartIfRunning: true)
             stateBroadcastHandler()
@@ -628,6 +632,18 @@ final class BookCastAgentServer: @unchecked Sendable {
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["status", "start", "stop", "restart", "set_encoder", "request_keyframe"]])
         }
+    }
+
+    /// Fields added to a start/restart result: how many viewers are connected and, when there
+    /// are none, that capture stops by itself after CaptureIdlePolicy.idleStopSeconds.
+    private func viewerlessCaptureNotice() -> [String: Any] {
+        let viewers = activeClientCountsProvider().ws
+        guard viewers == 0 else { return ["viewers": viewers] }
+        return [
+            "viewers": 0,
+            "auto_stop_without_viewers_s": Int(CaptureIdlePolicy.idleStopSeconds),
+            "note": "No viewer is connected. Capture stops by itself after \(Int(CaptureIdlePolicy.idleStopSeconds)) seconds without a viewer.",
+        ]
     }
 
     private func executeVirtualDisplay(_ args: [String: Any]) -> (Bool, [String: Any]) {

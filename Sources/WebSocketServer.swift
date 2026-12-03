@@ -663,6 +663,9 @@ final class BookCastServer: @unchecked Sendable {
     var onClientsChanged: (() -> Void)?
     private let startedAt = Date()
     private var sseTimer: DispatchSourceTimer?
+    private var idleCaptureTimer: DispatchSourceTimer?
+    /// Monotonic seconds since capture has run with no WebSocket viewer (server queue only).
+    private var captureIdleSince: Double?
     /// Uptime (ns) of the last keyframe requested to resynchronise a back-pressured viewer.
     private var lastRecoveryKeyframeNanos: UInt64 = 0
     private static let recoveryKeyframeIntervalNanos: UInt64 = 500_000_000
@@ -733,6 +736,36 @@ final class BookCastServer: @unchecked Sendable {
         }
         timer.resume()
         self.sseTimer = timer
+
+        // Capture started by an agent or the REST API with nobody watching is stopped after
+        // CaptureIdlePolicy.idleStopSeconds, so the Mac does not record indefinitely.
+        let idleTimer = DispatchSource.makeTimerSource(queue: queue)
+        idleTimer.schedule(deadline: .now() + CaptureIdlePolicy.checkIntervalSeconds, repeating: CaptureIdlePolicy.checkIntervalSeconds)
+        idleTimer.setEventHandler { [weak self] in
+            self?.stopIdleCapture()
+        }
+        idleTimer.resume()
+        self.idleCaptureTimer = idleTimer
+    }
+
+    /// Server queue only. Stops capture that has had no WebSocket viewer for too long.
+    private func stopIdleCapture() {
+        clientsLock.lock()
+        let viewers = wsClients.count
+        clientsLock.unlock()
+        let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+        let decision = CaptureIdlePolicy.evaluate(
+            captureWanted: capture.isCaptureWanted(),
+            viewers: viewers,
+            idleSince: captureIdleSince,
+            now: now
+        )
+        captureIdleSince = decision.idleSince
+        guard decision.stop else { return }
+        fputs("[BookCast] Stopping capture: no viewer for \(Int(CaptureIdlePolicy.idleStopSeconds))s\n", stderr)
+        BookCastAudit.session.notice("capture stopped: no viewer connected idle_s=\(Int(CaptureIdlePolicy.idleStopSeconds), privacy: .public)")
+        capture.stop()
+        broadcastStatus()
     }
 
     /// Binding attempts left before BookCast gives up on a port it cannot get.
@@ -1391,7 +1424,9 @@ final class BookCastServer: @unchecked Sendable {
             let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
             let preset = (obj["preset"] as? String) ?? "desk"
             let (ok, msg) = input.applyDisplayPreset(preset)
-            if ok { capture.start() }
+            // Refresh capture for the new layout only if it was already running: this route
+            // must not start recording the screen with nobody watching.
+            if ok && capture.isCaptureWanted() { capture.restart() }
             let data = (try? JSONSerialization.data(withJSONObject: ["ok": ok, "preset": input.activePreset, "detail": msg])) ?? Data("{}".utf8)
             sendHTTP(session, status: ok ? "200 OK" : "500 Internal Server Error", contentType: "application/json", body: data, extraHeaders: ["Cache-Control": "no-store"])
             return
