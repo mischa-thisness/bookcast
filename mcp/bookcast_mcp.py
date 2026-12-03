@@ -25,7 +25,8 @@ Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, a
 
 Usage:
   python3 mcp/bookcast_mcp.py                                # Start MCP stdio server
-  python3 mcp/bookcast_mcp.py --http --port 18790            # Start Streamable HTTP MCP + REST + SSE
+  python3 mcp/bookcast_mcp.py --http --port 18791            # Start Streamable HTTP MCP + REST + SSE
+                                                             # (default port 18790 is BookCast.app's own)
   python3 mcp/bookcast_mcp.py --print-config http            # Print MCP client JSON snippet
   python3 mcp/bookcast_mcp.py --self-test                    # Run isolated self-test (zero real config mutation)
 """

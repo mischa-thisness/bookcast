@@ -7,7 +7,7 @@
 - **Authentication:** every MCP, REST, and SSE request requires `Authorization: Bearer <agent token>` (`BOOKCAST_AGENT_TOKEN`, `agent_remote_token` when configured, otherwise the contents of `~/.config/bookcast/agent-token`; the PWA token in `~/.config/bookcast/token` is not accepted), including loopback requests; only `GET /health` is public. The `Host` must be `127.0.0.1`, `localhost`, `[::1]` or match `agent_allowed_hosts` (default `*.ts.net`), and browser-initiated requests (`Origin` or `Sec-Fetch-Site`) get `403`
 - **Streamable HTTP MCP (embedded in BookCast.app):** `http://127.0.0.1:18790/mcp`
 - **Stdio MCP (cross-platform Python 3.9+ stdlib, zero deps; attaches the local token itself):** `python3 mcp/bookcast_mcp.py`
-- **Standalone HTTP MCP (Python fallback):** `python3 mcp/bookcast_mcp.py --http --port 18790`
+- **Standalone HTTP MCP (Python fallback):** `python3 mcp/bookcast_mcp.py --http --port 18791` (any free port; the default, 18790, is the app's own port and cannot be bound while BookCast.app runs)
 - **OpenAPI 3.1 Schema:** `http://127.0.0.1:18790/openapi.json`
 - **Live SSE State Stream:** `http://127.0.0.1:18790/api/v1/events`
 - **Agent Discovery Manifest:** `http://127.0.0.1:18790/.well-known/agent.json`

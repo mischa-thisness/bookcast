@@ -240,8 +240,10 @@ git clone https://github.com/mischa-thisness/bookcast.git
 cd bookcast
 chmod +x scripts/build.sh
 ./scripts/build.sh
-open /Applications/BookCast.app
+open /Applications/BookCast.app   # skip this if you will install the LaunchAgent in step 4
 ```
+
+Run BookCast either with `open` or through the LaunchAgent in step 4, not both. Only one process can listen on the port: a second copy logs `cannot listen on 127.0.0.1:18790`, retries for about 40 seconds and then exits with an error.
 
 `build.sh` signs the bundle with the hardened runtime (`codesign --options runtime`) and checks the signature and bundled PWA files before it finishes. The default signature is ad hoc, so macOS asks for Screen Recording and Accessibility again after each rebuild; set `BOOKCAST_SIGN_IDENTITY` to a Developer ID or other code-signing identity in your keychain to keep the grants across rebuilds. The installed app serves the PWA only from its own `Resources/`. Builds are not notarized.
 
@@ -262,6 +264,8 @@ tailscale serve --bg --https=8444 http://127.0.0.1:18790
 Open `https://<your-mac>.<your-tailnet>.ts.net:8444` in Chrome on your phone, enter the token from `~/.config/bookcast/token`, and tap **Add to Home Screen** for a fullscreen native-feeling PWA. A pairing link may carry the token in the fragment (`https://<your-mac>.<your-tailnet>.ts.net:8444/#token=<token>`), which never reaches the server; a `?token=` query is not accepted.
 
 ### 4. Optional Auto-Start at Login (LaunchAgent)
+
+If BookCast is already running (for example from `open` in step 2), quit it first with **Quit BookCast** in the menu bar, so the copy launchd starts is the only one.
 
 ```bash
 mkdir -p ~/Library/Logs/BookCast && chmod 700 ~/Library/Logs/BookCast
