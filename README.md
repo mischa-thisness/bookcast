@@ -310,7 +310,7 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/book
 }
 ```
 
-`capture_excluded_bundle_ids` lists bundle IDs of apps (for example `["com.apple.mail"]`) whose windows and audio are left out of the stream; it applies the next time capture starts and can only be changed in the config file.
+`capture_excluded_bundle_ids` lists bundle IDs of apps (for example `["com.apple.mail"]`) whose windows and audio are left out of the stream; it applies the next time capture starts and can only be changed in the config file. Only apps already running when capture starts are excluded: an app opened later appears in the stream until capture restarts (for example after the viewer reconnects), so open excluded apps first.
 
 ### Setting Up Custom `displayplacer` Presets
 
