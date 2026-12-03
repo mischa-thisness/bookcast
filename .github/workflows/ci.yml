@@ -6,20 +6,24 @@ on:
   pull_request:
     branches: [main]
 
+# Read-only token for every job; a job that needs more must ask for it explicitly.
+permissions:
+  contents: read
+
 jobs:
   verify-pwa-mcp-hygiene:
     name: PWA, Python MCP & Hygiene Checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
 
@@ -43,7 +47,7 @@ jobs:
           python3 mcp/bookcast_mcp.py --print-config vscode > /dev/null
           python3 mcp/bookcast_mcp.py --self-test
 
-      - name: Static PII & hardcoded path check
+      - name: Static PII, secret & hardcoded path check
         run: |
           python3 - <<'PY'
           import pathlib, re, sys
@@ -51,34 +55,64 @@ jobs:
               (r"C:\\Users\\[A-Za-z0-9._-]+", "Hardcoded Windows user path"),
               (r"/Users/[a-zA-Z0-9._-]+/", "Hardcoded macOS user home path"),
               (r"[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}", "Hardcoded UUID (externalize display IDs to config.json)"),
+              (r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}", "GitHub token"),
+              (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "AWS access key ID"),
+              (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "Private key"),
+              (r"\bxox[abposr]-[A-Za-z0-9-]{10,}", "Slack token"),
+              (r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}", "API secret key"),
+              (r"(?i)(?:token|secret|password|api_key)[\"']?\s*[:=]\s*[\"']([A-Za-z0-9_+/=-]{32,})[\"']", "Hardcoded credential"),
+              (r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}", "E-mail address"),
+              (r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net\b", "Tailnet host name"),
           ]
           allow_uuids = {"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"} # RFC 6455 WebSocket GUID
+          allow_email_domains = ("example.com", "example.org", "example.net", "users.noreply.github.com")
+          allow_emails = {"noreply@anthropic.com"}
+          placeholder_words = ("0123456789", "test", "example", "placeholder", "dummy", "redacted", "your-")
+
+          def allowed(label, match):
+              text = match.group(0)
+              if text.upper() in allow_uuids:
+                  return True
+              if label == "E-mail address":
+                  domain = text.rsplit("@", 1)[1].lower()
+                  return text.lower() in allow_emails or any(domain == d or domain.endswith("." + d) for d in allow_email_domains)
+              if label == "Tailnet host name":
+                  # Placeholders such as mac.example-tailnet.ts.net or studio-mac.tailnet.ts.net
+                  parts = text.lower().split(".")
+                  tailnet = parts[-3] if len(parts) >= 3 else ""
+                  return tailnet == "tailnet" or "example" in tailnet or tailnet.startswith("your")
+              if label == "Hardcoded credential":
+                  value = match.group(1).lower()
+                  return any(w in value for w in placeholder_words)
+              return False
+
           hits = []
           for p in pathlib.Path(".").rglob("*"):
               if ".git" in p.parts or "__pycache__" in p.parts or not p.is_file():
                   continue
-              if p.name == "ci.yml":
-                  continue
               try:
-                  txt = p.read_text(encoding="utf-8", errors="ignore")
+                  raw = p.read_bytes()
               except Exception:
                   continue
+              if b"\0" in raw[:8192]:
+                  continue  # binary file (images)
+              txt = raw.decode("utf-8", errors="ignore")
               for rx, label in patterns:
                   for m in re.finditer(rx, txt):
-                      if m.group(0).upper() in allow_uuids:
+                      if allowed(label, m):
                           continue
-                      hits.append(f"{p}: {label} -> {m.group(0)}")
+                      hits.append(f"{p}: {label} -> {m.group(0)[:12]}...")
           if hits:
               print("\n".join(hits))
               sys.exit(1)
-          print("Hygiene check passed (0 hardcoded user paths or personal UUIDs).")
+          print("Hygiene check passed (0 hardcoded user paths, personal UUIDs, secrets, e-mail addresses or tailnet names).")
           PY
 
   build-macos-swift:
     name: Build Native macOS Swift Binary
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Compile BookCast native Swift server
         run: |
