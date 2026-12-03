@@ -24,11 +24,11 @@ Use this skill whenever the user wants to inspect, prepare, optimize, or control
 - **Permission, codec & Tailscale audit (read-only):** `bookcast_diagnostics`
 - **Prepare mobile / clamshell display:** `bookcast_virtual_display(action="enable", profile="phone")` (20:9 HiDPI `2992x1344@120Hz`) or `profile="16:9"` (`3840x2160@120Hz`)
 - **Switch physical monitor layout:** `bookcast_display_preset(action="apply", preset="phone" | "desk")` runs a saved preset by name (or `action="list"` / `action="save"` with validated `displayplacer` display specs; `apply` takes no inline `args`)
-- **Tune VideoToolbox stream quality:** `bookcast_stream(action="set_encoder", codec="hevc", fps=120, bitrate_mbps=24, sharp_text_2x=true, audio_enabled=false)`
+- **Tune VideoToolbox stream quality:** `bookcast_stream(action="set_encoder", codec="hevc", fps=120, bitrate_mbps=24, sharp_text_2x=true, audio_enabled=false)`; capture started with `bookcast_stream(action="start")` while no viewer is connected stops by itself after 60 s
 - **Black out physical monitors privately:** `bookcast_privacy_curtain(action="enable")` (the capture filter excludes BookCast as an application, so the curtain windows stay out of the stream; `sharingType = .none` is a second layer)
 - **Wake Mac / prevent sleep:** `bookcast_awake(action="wake" | "keep_awake_on" | "keep_awake_off")`
 - **Clipboard sync:** `bookcast_clipboard(action="set", text="...")`; `action="get"` works only if the owner set `"agent_allow_clipboard_read": true` on the Mac (otherwise `clipboard_read_disabled`)
-- **Read/update persistent defaults:** `bookcast_config(action="get" | "set", ...)` (host name and default encoder settings only; guardrail keys, `displayplacer_path`, and `displayplacer_allow_user_writable` are read-only)
+- **Read/update persistent defaults:** `bookcast_config(action="get" | "set", ...)` (host name and default encoder settings only; guardrail keys, `displayplacer_path`, and `displayplacer_allow_user_writable` are read-only; `config_not_saved` means `config.json` on the Mac cannot be parsed and the owner must fix it)
 - `bookcast_config`, `bookcast_display_preset`, `bookcast_clipboard`, `bookcast_privacy_curtain`, and `bookcast_input` are annotated destructive: confirm with the user before calling them unless they asked for that exact change.
 
 ## Safety Guardrails
