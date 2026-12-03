@@ -1142,7 +1142,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "bookcast_stream",
         "Control Capture Stream & Encoder",
-        "Start, stop, restart, request keyframe, or configure ScreenCaptureKit + VideoToolbox encoder parameters (codec h264/hevc, fps 15-120, bitrate_mbps, resolution, sharp_text_2x, audio_enabled, display_index).",
+        "Start, stop, restart, request keyframe, or configure ScreenCaptureKit + VideoToolbox encoder parameters (codec h264/hevc, fps 15-120, bitrate_mbps, resolution, sharp_text_2x, audio_enabled, display_id or display_index).",
         {
             "action": _prop("string", "Stream action to perform.", ["status", "start", "stop", "restart", "set_encoder", "request_keyframe"]),
             "codec": _prop("string", "VideoToolbox hardware codec.", ["h264", "hevc"]),
@@ -1152,7 +1152,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "height": _prop("integer", "Target stream height (0 for native 2x Retina, or 480-2160)."),
             "sharp_text_2x": _prop("boolean", "Enable Retina 2x full-range NV12 sharp text capture."),
             "audio_enabled": _prop("boolean", "Enable or mute 48 kHz stereo PCM system audio capture."),
-            "display_index": _prop("integer", "Zero-based display index from bookcast_status."),
+            "display_index": _prop("integer", "Zero-based index into the displays list from bookcast_status."),
+            "display_id": _prop("integer", "Display id from the displays list in bookcast_status; stays valid when displays are reordered. Takes precedence over display_index."),
         },
         required=["action"],
         read_only=False,

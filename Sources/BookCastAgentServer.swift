@@ -557,8 +557,34 @@ final class BookCastAgentServer: @unchecked Sendable {
     private func executeStream(_ args: [String: Any]) -> (Bool, [String: Any]) {
         let action = ((args["action"] as? String) ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
+        // Display choice: `display_id` (stable CGDirectDisplayID) or `display_index` (position in
+        // the bookcast_status displays list). Either one replaces a pinned display, such as the
+        // virtual display. Unknown values are refused before anything is changed.
+        var display = DisplaySelection.unchanged
+        var appliedDisplay: [String: Any] = [:]
+        if ["start", "restart", "set_encoder"].contains(action) {
+            let displays = capture.listDisplays()
+            if let rawID = Self.intArg(args, "display_id") ?? Self.intArg(args, "displayId") {
+                guard let match = displays.first(where: { Int($0.id) == rawID }) else {
+                    return (false, ["ok": false, "error": "unknown_display_id", "display_id": rawID,
+                                    "hint": "Use an id from the displays list in bookcast_status."])
+                }
+                display = .id(match.id)
+                appliedDisplay = ["display_id": Int(match.id), "display_index": match.index]
+            } else if let di = Self.intArg(args, "display_index") ?? Self.intArg(args, "displayIndex") {
+                guard di >= 0, displays.isEmpty || di < displays.count else {
+                    return (false, ["ok": false, "error": "invalid_display_index", "display_index": di,
+                                    "display_count": displays.count,
+                                    "hint": "Use an index from the displays list in bookcast_status."])
+                }
+                display = .index(di)
+                appliedDisplay = ["display_index": di]
+                if di < displays.count { appliedDisplay["display_id"] = Int(displays[di].id) }
+            }
+        }
+
         func applyEncoderFields(restartIfRunning: Bool) -> [String: Any] {
-            var applied: [String: Any] = [:]
+            var applied: [String: Any] = appliedDisplay
             let updated = capture.updateConfig({ cfg in
                 if let codec = (args["codec"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                    codec == "h264" || codec == "hevc" {
@@ -592,11 +618,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                     cfg.audioEnabled = !mute
                     applied["audio_enabled"] = !mute
                 }
-                if let di = Self.intArg(args, "display_index") ?? Self.intArg(args, "displayIndex") {
-                    cfg.displayIndex = max(0, di)
-                    applied["display_index"] = cfg.displayIndex
-                }
-            }, restartIfRunning: restartIfRunning)
+            }, display: display, restartIfRunning: restartIfRunning)
             _ = updated
             return applied
         }
@@ -1447,7 +1469,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         makeTool(
             "bookcast_stream",
             title: "Control Capture Stream & Encoder",
-            description: "Start, stop, restart, request keyframe, or configure ScreenCaptureKit + VideoToolbox encoder parameters (codec h264/hevc, fps 15-120, bitrate_mbps, resolution, sharp_text_2x, audio_enabled, display_index).",
+            description: "Start, stop, restart, request keyframe, or configure ScreenCaptureKit + VideoToolbox encoder parameters (codec h264/hevc, fps 15-120, bitrate_mbps, resolution, sharp_text_2x, audio_enabled, display_id or display_index).",
             properties: [
                 "action": prop("string", "Stream action to perform.", enumVals: ["status", "start", "stop", "restart", "set_encoder", "request_keyframe"]),
                 "codec": prop("string", "VideoToolbox hardware codec.", enumVals: ["h264", "hevc"]),
@@ -1457,7 +1479,8 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "height": prop("integer", "Target stream height (0 for native 2x Retina, or 480-2160)."),
                 "sharp_text_2x": prop("boolean", "Enable Retina 2x full-range NV12 sharp text capture."),
                 "audio_enabled": prop("boolean", "Enable or mute 48 kHz stereo PCM system audio capture."),
-                "display_index": prop("integer", "Zero-based display index from bookcast_status."),
+                "display_index": prop("integer", "Zero-based index into the displays list from bookcast_status."),
+                "display_id": prop("integer", "Display id from the displays list in bookcast_status; stays valid when displays are reordered. Takes precedence over display_index."),
             ],
             required: ["action"],
             readOnly: false,

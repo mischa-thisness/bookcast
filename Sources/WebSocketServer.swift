@@ -2089,7 +2089,19 @@ final class BookCastServer: @unchecked Sendable {
             }
         case "config":
             var cfg = capture.getConfig()
-            if let d = msg["displayIndex"] as? Int { cfg.displayIndex = d }
+            var display = DisplaySelection.unchanged
+            if let raw = msg["displayId"] as? NSNumber {
+                // Displays are chosen by CGDirectDisplayID, which survives reordering.
+                let did = raw.uint32Value
+                if capture.listDisplays().contains(where: { $0.id == did }) {
+                    display = .id(did)
+                } else {
+                    sendToast(to: session, "That display is no longer connected")
+                }
+            } else if let d = msg["displayIndex"] as? Int {
+                // Older PWAs send the index (into the status display list) with every change.
+                cfg.displayIndex = d
+            }
             // The PWA sends only the fields a viewer changed; everything else keeps its value.
             // Same limits as bookcast_stream set_encoder (0 = native 2x).
             if let w = msg["width"] as? Int { cfg.width = max(0, min(3840, w)) }
@@ -2101,7 +2113,7 @@ final class BookCastServer: @unchecked Sendable {
             // Audio capture is shared: every viewer receives it while it is on (see sendAudioFrame)
             if let a = msg["audioEnabled"] as? Bool { cfg.audioEnabled = a }
             // Applies only what changed: bitrate, fps and audio update the live stream.
-            capture.applyConfig(cfg)
+            capture.applyConfig(cfg, display: display)
             broadcastStatus()
         case "virtual_display":
             let action = ((msg["action"] as? String) ?? "toggle").lowercased()
@@ -2182,6 +2194,7 @@ final class BookCastServer: @unchecked Sendable {
             ["index": d.index, "id": d.id, "name": d.name, "width": d.width, "height": d.height, "isMain": d.isMain]
         }
         let cfg = capture.getConfig()
+        let capSnap = capture.snapshot()
         clientsLock.lock()
         let activeClients = wsClients.count
         clientsLock.unlock()
@@ -2205,6 +2218,8 @@ final class BookCastServer: @unchecked Sendable {
             "displays": displays,
             "config": [
                 "displayIndex": cfg.displayIndex,
+                // The display being captured (0 while capture has never run).
+                "activeDisplayID": capSnap.isRunning ? capSnap.activeDisplayID : 0,
                 "width": cfg.width,
                 "height": cfg.height,
                 "fps": cfg.fps,

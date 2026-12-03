@@ -259,7 +259,7 @@ test("configFieldsForControl sends only the changed setting", () => {
   assert.deepEqual(core.configFieldsForControl("selFps", "75"), { fps: 75 });
   assert.deepEqual(core.configFieldsForControl("selBitrate", "12.5"), { bitrateMbps: 12.5 });
   assert.deepEqual(core.configFieldsForControl("selCodec", "hevc"), { codec: "hevc" });
-  assert.deepEqual(core.configFieldsForControl("selDisplay", "2"), { displayIndex: 2 });
+  assert.deepEqual(core.configFieldsForControl("selDisplay", "69734662"), { displayId: 69734662 });
 });
 
 test("configFieldsForControl never turns an empty select into 0", () => {

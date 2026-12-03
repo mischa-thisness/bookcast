@@ -329,11 +329,15 @@
     const selD = document.getElementById("selDisplay");
     if (Array.isArray(st.displays)) {
       selD.innerHTML = "";
+      // Displays are identified by their CGDirectDisplayID; mark the one being captured
+      // (or, before capture runs, the configured index into this same list).
+      const activeId = st.config && st.config.activeDisplayID;
+      const shownId = st.displays.some((d) => d.id === activeId) ? activeId : null;
       st.displays.forEach((d) => {
         const opt = document.createElement("option");
-        opt.value = d.index;
+        opt.value = String(d.id);
         opt.textContent = `${d.index + 1}: ${d.name} (${d.width}×${d.height})`;
-        if (st.config && st.config.displayIndex === d.index) opt.selected = true;
+        if (shownId !== null ? d.id === shownId : (st.config && st.config.displayIndex === d.index)) opt.selected = true;
         selD.appendChild(opt);
       });
     }

@@ -16,6 +16,15 @@ struct DisplayInfo: Codable {
     let isMain: Bool
 }
 
+/// An explicit display choice from a viewer or an agent. `index` counts positions in the
+/// list `listDisplays()` returns (the one status reports); `id` is a CGDirectDisplayID and
+/// stays valid when displays are added or reordered.
+enum DisplaySelection: Equatable {
+    case unchanged
+    case index(Int)
+    case id(CGDirectDisplayID)
+}
+
 struct StreamConfig: Codable, Equatable {
     var displayIndex: Int = 0
     var width: Int = 1600
@@ -206,6 +215,10 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var activeDisplayBounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
     private var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private var preferredDisplayID: CGDirectDisplayID?
+    /// Display pinned by `selectDisplay(byID:)` (the virtual display) and the display that was
+    /// captured before it, restored when the pin is lifted (stateLock).
+    private var selectPinnedDisplayID: CGDirectDisplayID?
+    private var displayBeforeSelectPin: CGDirectDisplayID?
     /// What the running stream and encoder were last built or updated from (stateLock).
     private var appliedConfig: StreamConfig?
     private var appliedPreferredDisplayID: CGDirectDisplayID?
@@ -585,10 +598,12 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// Changes the stream configuration. While capture is running the change is applied to
     /// the live stream where possible (see `reconcile`); nothing is rebuilt for a no-op.
-    func updateConfig(_ mutate: (inout StreamConfig) -> Void, restartIfRunning: Bool = true) -> StreamConfig {
+    func updateConfig(_ mutate: (inout StreamConfig) -> Void, display: DisplaySelection = .unchanged,
+                      restartIfRunning: Bool = true) -> StreamConfig {
         stateLock.lock()
         mutate(&currentConfig)
         currentConfig = currentConfig.normalized()
+        applyDisplaySelectionLocked(display)
         let updated = currentConfig
         // A start still in flight counts as running: the step queued here runs after it and
         // applies whatever that start did not pick up.
@@ -605,31 +620,78 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// Replaces the stream configuration (the PWA's "config" message) and applies only what
     /// changed. Starts capture if it is not running. A display pinned by ID (for example the
-    /// virtual display) stays pinned unless the display index itself was changed.
-    func applyConfig(_ config: StreamConfig) {
-        let cfg = config.normalized()
+    /// virtual display) stays pinned unless `display` names one, or (legacy clients that send
+    /// every field) the display index in `config` differs from the current one.
+    func applyConfig(_ config: StreamConfig, display: DisplaySelection = .unchanged) {
+        var cfg = config.normalized()
         stateLock.lock()
-        if cfg.displayIndex != currentConfig.displayIndex {
-            preferredDisplayID = nil
+        var selection = display
+        if selection == .unchanged && cfg.displayIndex != currentConfig.displayIndex {
+            selection = .index(cfg.displayIndex)
         }
+        cfg.displayIndex = currentConfig.displayIndex
         currentConfig = cfg
+        applyDisplaySelectionLocked(selection)
         desiredRunning = true
         stateLock.unlock()
         scheduleReconcile(forceRestart: false)
+    }
+
+    /// Applies an explicit display choice to `currentConfig` and the pin (stateLock held).
+    /// An index clears any pin; capture resolves it through the same list status reports.
+    private func applyDisplaySelectionLocked(_ selection: DisplaySelection) {
+        switch selection {
+        case .unchanged:
+            return
+        case .index(let idx):
+            preferredDisplayID = nil
+            currentConfig.displayIndex = max(0, idx)
+        case .id(let displayID):
+            preferredDisplayID = displayID
+            if let match = listDisplays().first(where: { $0.id == displayID }) {
+                currentConfig.displayIndex = match.index
+            }
+        }
     }
 
     func selectDisplay(byID displayID: CGDirectDisplayID?) {
         queue.async { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
-            self.preferredDisplayID = displayID
+            let list = self.listDisplays()
             if let targetID = displayID {
-                let list = self.listDisplays()
+                // Remember what was captured before the first pin, to go back to it later.
+                if self.selectPinnedDisplayID == nil {
+                    if self.isRunning {
+                        self.displayBeforeSelectPin = self.activeDisplayID
+                    } else if let pref = self.preferredDisplayID {
+                        self.displayBeforeSelectPin = pref
+                    } else if self.currentConfig.displayIndex < list.count {
+                        self.displayBeforeSelectPin = list[self.currentConfig.displayIndex].id
+                    } else {
+                        self.displayBeforeSelectPin = nil
+                    }
+                }
+                self.selectPinnedDisplayID = targetID
+                self.preferredDisplayID = targetID
                 if let match = list.first(where: { $0.id == targetID }) {
                     self.currentConfig.displayIndex = match.index
                 }
-            } else {
-                self.currentConfig.displayIndex = 0
+            } else if let pinned = self.selectPinnedDisplayID {
+                // Lifting the pin: go back to the earlier display, unless a viewer or agent
+                // has chosen another display since (that choice stays).
+                if self.preferredDisplayID == pinned {
+                    if let previous = self.displayBeforeSelectPin,
+                       let match = list.first(where: { $0.id == previous }) {
+                        self.preferredDisplayID = previous
+                        self.currentConfig.displayIndex = match.index
+                    } else {
+                        self.preferredDisplayID = nil
+                        self.currentConfig.displayIndex = list.firstIndex(where: { $0.isMain }) ?? 0
+                    }
+                }
+                self.selectPinnedDisplayID = nil
+                self.displayBeforeSelectPin = nil
             }
             // Capture that is wanted but not running (ScreenCaptureKit stopped it when the old
             // display went away, or a start is in flight) is (re)started on the new display too.
@@ -980,15 +1042,26 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
             var cfg = loadedConfig
 
+            // `displayIndex` counts positions in listDisplays() (CGGetActiveDisplayList order,
+            // what status reports), not in SCShareableContent.displays, whose order Apple does
+            // not document: resolve it to a display ID, then find that SCDisplay.
+            let cgDisplays = self.listDisplays()
             let scDisplay: SCDisplay
             if let pref = preferred,
-               let matchIdx = content.displays.firstIndex(where: { $0.displayID == pref }) {
-                scDisplay = content.displays[matchIdx]
-                cfg.displayIndex = matchIdx
+               let match = content.displays.first(where: { $0.displayID == pref }) {
+                scDisplay = match
+            } else if !cgDisplays.isEmpty,
+                      let match = content.displays.first(where: {
+                          $0.displayID == cgDisplays[max(0, min(cfg.displayIndex, cgDisplays.count - 1))].id
+                      }) {
+                scDisplay = match
             } else {
-                let idx = max(0, min(cfg.displayIndex, content.displays.count - 1))
-                scDisplay = content.displays[idx]
-                cfg.displayIndex = idx
+                scDisplay = content.displays[max(0, min(cfg.displayIndex, content.displays.count - 1))]
+            }
+            if let listed = cgDisplays.first(where: { $0.id == scDisplay.displayID }) {
+                cfg.displayIndex = listed.index
+            } else {
+                cfg.displayIndex = max(0, min(cfg.displayIndex, max(0, cgDisplays.count - 1)))
             }
 
             let bounds = CGDisplayBounds(scDisplay.displayID)

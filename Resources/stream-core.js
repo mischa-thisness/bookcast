@@ -199,7 +199,8 @@
     const num = Number(value);
     switch (controlId) {
       case "selDisplay":
-        return Number.isInteger(num) && num >= 0 ? { displayIndex: num } : null;
+        // Option values are CGDirectDisplayIDs, which survive displays being reordered.
+        return Number.isInteger(num) && num > 0 ? { displayId: num } : null;
       case "selRes": {
         const m = /^(\d+)x(\d+)$/.exec(value);
         return m ? { width: Number(m[1]), height: Number(m[2]) } : null;
