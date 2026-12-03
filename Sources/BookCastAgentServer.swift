@@ -1205,7 +1205,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             }
         }
         if !indexPresent {
-            issues.append("PWA index.html missing in resources directory: \(resourceDir.path)")
+            issues.append("PWA index.html missing in resources directory: \(BookCastConfigStore.displayPath(resourceDir))")
         }
 
         return [
@@ -1230,7 +1230,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             "tailscale": ts,
             "token_source": tokenSource,
             "resources": [
-                "path": resourceDir.path,
+                "path": BookCastConfigStore.displayPath(resourceDir),
                 "index_html_present": indexPresent,
             ],
             "actionable_issues": issues,
