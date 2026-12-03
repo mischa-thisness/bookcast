@@ -64,6 +64,20 @@ final class TokenStoreTests: XCTestCase {
         XCTAssertTrue(leftovers.isEmpty, "no temporary file is left behind")
     }
 
+    func testTheCredentialsDirectoryIsCreatedAndTightenedToOwnerOnly() throws {
+        try AuthTokenFile.store(strongToken, to: credentials.appendingPathComponent("token"))
+        XCTAssertEqual(try posixPermissions(of: credentials), 0o700, "a new credentials directory is owner-only")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: credentials.path)
+        makeStore().update { $0["default_fps"] = 30 }
+        XCTAssertEqual(try posixPermissions(of: credentials), 0o700, "a config save tightens a directory older versions left at 0755")
+        XCTAssertEqual(try posixPermissions(of: configURL), 0o600)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: credentials.path)
+        _ = try makeStore().rotateToken(.agent)
+        XCTAssertEqual(try posixPermissions(of: credentials), 0o700, "a token write tightens it too")
+    }
+
     func testAFileOtherUsersCanReadIsTightenedBeforeUse() throws {
         let url = credentials.appendingPathComponent("token")
         try writeSecret(strongToken, to: url, mode: 0o644)

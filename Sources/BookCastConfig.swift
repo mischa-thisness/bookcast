@@ -94,6 +94,7 @@ final class BookCastConfigStore: @unchecked Sendable {
         }
         var merged = Self.defaults
         let url = configURL
+        checkConfigFilePermissions(url)
         if let data = try? Data(contentsOf: url),
            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             for (k, v) in obj {
@@ -110,6 +111,7 @@ final class BookCastConfigStore: @unchecked Sendable {
         lock.lock()
         var current = loaded ? cached : Self.defaults
         if !loaded {
+            checkConfigFilePermissions(configURL)
             if let data = try? Data(contentsOf: configURL),
                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
                 for (k, v) in obj {
@@ -127,17 +129,57 @@ final class BookCastConfigStore: @unchecked Sendable {
         return current
     }
 
+    /// Writes the config owner-only from the moment the file exists (it can hold
+    /// `agent_remote_token`). BookCast's own `~/.config/bookcast` is created, or tightened, to mode
+    /// 0700; a directory picked with `BOOKCAST_CONFIG` is created 0700 but otherwise left alone.
     private func saveToDisk(_ dict: [String: Any], at url: URL) {
-        let fm = FileManager.default
-        let dir = url.deletingLastPathComponent()
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
+            fputs("[BookCast] WARNING: could not encode the config; \(Self.displayPath(url)) was not saved\n", stderr)
             return
         }
         var out = data
         out.append(0x0A)
-        try? out.write(to: url, options: .atomic)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let dir = url.deletingLastPathComponent().standardizedFileURL
+        let isOwnDirectory = dir.path == credentialsDirectory.standardizedFileURL.path
+        do {
+            try AuthTokenFile.writeOwnerOnly([UInt8](out), to: url, tightenDirectory: isOwnDirectory)
+        } catch {
+            fputs("[BookCast] WARNING: could not save \(Self.displayPath(url)): \(error)\n", stderr)
+        }
+    }
+
+    private let warningLock = NSLock()
+    private var shownWarnings: Set<String> = []
+
+    /// Prints `message` to stderr the first time it comes up (config reads happen on every request).
+    private func warnOnce(_ message: String) {
+        warningLock.lock()
+        let isNew = shownWarnings.insert(message).inserted
+        warningLock.unlock()
+        if isNew {
+            fputs("[BookCast] \(message)\n", stderr)
+        }
+    }
+
+    /// The config file can hold `agent_remote_token`, so one that other users can read is changed
+    /// to mode 0600 when it is loaded. Returns why a token stored in it must not be used (the file
+    /// stays readable by others, for example because another user owns it), or nil.
+    @discardableResult
+    func checkConfigFilePermissions(_ url: URL) -> String? {
+        let fm = FileManager.default
+        let path = url.resolvingSymlinksInPath().path
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue,
+              perms & 0o077 != 0 else {
+            return nil
+        }
+        let owner = (attrs[.ownerAccountID] as? NSNumber)?.uint32Value
+        if owner == getuid(), (try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)) != nil {
+            fputs("[BookCast] Changed \(Self.displayPath(url)) to mode 0600 (other users could read it)\n", stderr)
+            return nil
+        }
+        return "can be read by other users and could not be changed to mode 0600"
     }
 
     /// Top-level config keys whose values the agent API may return. Everything else (including
@@ -302,7 +344,12 @@ final class BookCastConfigStore: @unchecked Sendable {
             return env
         }
         let cfg = loadRaw(forceReload: true)
-        return (cfg["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let token = (cfg["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !token.isEmpty, let problem = checkConfigFilePermissions(configURL) {
+            warnOnce("WARNING: \(displayConfigPath) \(problem); its agent_remote_token is ignored until the file is fixed (chmod 600, owned by you)")
+            return ""
+        }
+        return token
     }
 
     /// Extra Host header names accepted on agent routes (DNS-rebinding defence), from
@@ -739,15 +786,49 @@ enum AuthTokenFile {
     /// Writes `value` to `url` so that the file is owner-only from the moment it exists: a
     /// temporary file is created with mode 0600 in the same directory and renamed over the target.
     static func store(_ value: String, to url: URL) throws {
+        try writeOwnerOnly(Array((value + "\n").utf8), to: url, tightenDirectory: true)
+    }
+
+    /// Creates `dir` (and missing parents) with mode 0700. With `tightenExisting`, an existing
+    /// directory owned by this user that others can list is changed to 0700 too; this is only
+    /// asked for BookCast's own credentials directory, which older versions left at 0755.
+    static func ensurePrivateDirectory(_ dir: URL, tightenExisting: Bool) throws {
         let fm = FileManager.default
-        let dir = url.deletingLastPathComponent()
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard tightenExisting,
+              let attrs = try? fm.attributesOfItem(atPath: dir.path),
+              (attrs[.type] as? FileAttributeType) == .typeDirectory,
+              (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+              let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue,
+              perms & 0o077 != 0 else {
+            return
+        }
+        do {
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            fputs("[BookCast] Changed \(BookCastConfigStore.displayPath(dir)) to mode 0700 (other users could list it)\n", stderr)
+        } catch {
+            fputs("[BookCast] WARNING: could not change \(BookCastConfigStore.displayPath(dir)) to mode 0700: \(error)\n", stderr)
+        }
+    }
+
+    /// Writes `bytes` to `url` so that the file is owner-only from the moment it exists: a
+    /// temporary file is created with mode 0600 (O_EXCL, so an existing file or link is never
+    /// reused) in the same directory, its mode is set explicitly, and it is renamed over the target.
+    /// Throws when any step fails, including setting the mode.
+    static func writeOwnerOnly(_ bytes: [UInt8], to url: URL, tightenDirectory: Bool) throws {
+        let dir = url.deletingLastPathComponent()
+        try ensurePrivateDirectory(dir, tightenExisting: tightenDirectory)
         let tmpPath = dir.appendingPathComponent(".\(url.lastPathComponent).\(getpid()).\(generate().prefix(8)).tmp").path
         let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         guard fd >= 0 else {
             throw StoreError(description: "cannot create a temporary file: \(String(cString: strerror(errno)))")
         }
-        let bytes = Array((value + "\n").utf8)
+        guard fchmod(fd, 0o600) == 0 else {
+            let reason = String(cString: strerror(errno))
+            close(fd)
+            unlink(tmpPath)
+            throw StoreError(description: "cannot set mode 0600 on the temporary file: \(reason)")
+        }
         let written = bytes.withUnsafeBytes { buffer in
             Darwin.write(fd, buffer.baseAddress, buffer.count)
         }

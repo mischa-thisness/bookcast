@@ -55,7 +55,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 SERVER_VERSION = "1.2.0"
 DEFAULT_PORT = 18790
@@ -107,9 +107,33 @@ def config_path() -> Path:
     return Path.home() / ".config" / "bookcast" / "config.json"
 
 
+def check_config_file_permissions(p: Path) -> Optional[str]:
+    """The config can hold agent_remote_token, so on POSIX a config file other users can read is
+    changed to mode 0600 when it is loaded. Returns why a token stored in it must not be used (it
+    stays readable by others, e.g. because another user owns it), or None.
+    Mirrors checkConfigFilePermissions in BookCastConfig.swift."""
+    if os.name != "posix":
+        return None
+    try:
+        st = os.stat(str(p))
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o077):
+        return None
+    if hasattr(os, "getuid") and st.st_uid == os.getuid():
+        try:
+            os.chmod(str(p), 0o600)
+            sys.stderr.write(f"[bookcast-mcp] Changed {display_home_path(p)} to mode 0600 (other users could read it)\n")
+            return None
+        except OSError:
+            pass
+    return "can be read by other users and could not be changed to mode 0600"
+
+
 def load_config() -> Dict[str, Any]:
     merged = json.loads(json.dumps(DEFAULT_CONFIG))
     p = config_path()
+    check_config_file_permissions(p)
     try:
         if p.exists():
             data = json.loads(p.read_text(encoding="utf-8"))
@@ -121,16 +145,12 @@ def load_config() -> Dict[str, Any]:
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
+    """Write the config owner-only from the moment the file exists (it can hold agent_remote_token).
+    BookCast's own ~/.config/bookcast is created, or tightened, to 0700; a directory picked with
+    BOOKCAST_CONFIG is created 0700 but otherwise left alone. Raises when the write fails."""
     p = config_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
-    if os.name == "posix":
-        try:
-            os.chmod(p, 0o600)
-        except Exception:
-            pass
+    write_private_file(p, json.dumps(cfg, indent=2, sort_keys=True) + "\n",
+                       tighten_directory=_same_path(p.parent, agent_token_file().parent))
 
 
 def redact_secrets(obj: Any) -> Any:
@@ -365,22 +385,68 @@ def configured_agent_token(cfg: Optional[Dict[str, Any]] = None, allow_token_fil
     c = cfg if cfg is not None else load_config()
     val = str(c.get("agent_remote_token", "") or "").strip()
     if val:
-        return val
+        problem = check_config_file_permissions(config_path())
+        if not problem:
+            return val
+        warning = (f"[bookcast-mcp] WARNING: {display_config_path()} {problem}; its agent_remote_token is ignored "
+                   "until the file is fixed (chmod 600, owned by you)\n")
+        if warning not in _shown_warnings:
+            _shown_warnings.add(warning)
+            sys.stderr.write(warning)
     if not allow_token_file:
         return ""
     value, _problem = read_secret_file(agent_token_file())
     return value
 
 
-def write_secret_file(path: Path, value: str) -> None:
-    """Write `value` so the file is owner-only from the moment it exists (temporary file created
-    with mode 0600 in the same directory, then renamed over the target)."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+_shown_warnings: Set[str] = set()
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        return os.path.abspath(str(a.resolve())) == os.path.abspath(str(b.resolve()))
+    except OSError:
+        return False
+
+
+def ensure_private_dir(directory: Path, tighten_existing: bool) -> None:
+    """Create `directory` (and missing parents) with mode 0700. With `tighten_existing`, an existing
+    directory owned by this user that others can list is changed to 0700 too; only asked for
+    BookCast's own credentials directory, which older versions left at the default 0755.
+    Mirrors AuthTokenFile.ensurePrivateDirectory in BookCastConfig.swift."""
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not tighten_existing or os.name != "posix":
+        return
+    try:
+        st = os.lstat(str(directory))
+    except OSError:
+        return
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or not (st.st_mode & 0o077):
+        return
+    try:
+        os.chmod(str(directory), 0o700)
+        sys.stderr.write(f"[bookcast-mcp] Changed {display_home_path(directory)} to mode 0700 (other users could list it)\n")
+    except OSError as exc:
+        sys.stderr.write(f"[bookcast-mcp] WARNING: could not change {display_home_path(directory)} to mode 0700: {exc}\n")
+
+
+def write_private_file(path: Path, text: str, tighten_directory: bool) -> None:
+    """Write `text` so the file is owner-only from the moment it exists: a temporary file is created
+    with mode 0600 (O_EXCL, so an existing file or link is never reused) in the same directory, its
+    mode is set explicitly, and it is renamed over the target. Raises when any step fails."""
+    ensure_private_dir(path.parent, tighten_directory)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(value + "\n")
+        try:
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(str(tmp), str(path))
@@ -390,6 +456,12 @@ def write_secret_file(path: Path, value: str) -> None:
         except OSError:
             pass
         raise
+
+
+def write_secret_file(path: Path, value: str) -> None:
+    """Write one credential file owner-only (see write_private_file); its directory is BookCast's
+    own credentials directory, so it is tightened to 0700 as well."""
+    write_private_file(path, value + "\n", tighten_directory=True)
 
 
 def load_or_create_agent_token() -> str:
@@ -2769,6 +2841,26 @@ def run_self_test() -> int:
                         tmp_token.chmod(0o644)
                         _assert(read_secret_file(tmp_token) == (created, None) and (tmp_token.stat().st_mode & 0o777) == 0o600,
                                 "a token file other users can read is tightened to 0600 before use")
+                        _assert((tmp_cfg.stat().st_mode & 0o777) == 0o600, "save_config writes the config with mode 0600")
+                        tmp_cfg.chmod(0o644)
+                        load_config()
+                        _assert((tmp_cfg.stat().st_mode & 0o777) == 0o600, "a config file other users can read is tightened to 0600 on load")
+                        Path(tmpdir).chmod(0o755)
+                        save_config(load_config())
+                        _assert((Path(tmpdir).stat().st_mode & 0o777) == 0o700,
+                                "a config save tightens BookCast's own directory (left at 0755 by older versions) to 0700")
+                        other_cfg = Path(tmpdir) / "elsewhere" / "config.json"
+                        os.environ["BOOKCAST_CONFIG"] = str(other_cfg)
+                        try:
+                            save_config(load_config())
+                            _assert((other_cfg.parent.stat().st_mode & 0o777) == 0o700 and (other_cfg.stat().st_mode & 0o777) == 0o600,
+                                    "a new BOOKCAST_CONFIG directory is created 0700 with a 0600 file")
+                            other_cfg.parent.chmod(0o755)
+                            save_config(load_config())
+                            _assert((other_cfg.parent.stat().st_mode & 0o777) == 0o755, "an existing BOOKCAST_CONFIG directory is left alone")
+                            _assert(not [n for n in os.listdir(str(other_cfg.parent)) if n.endswith(".tmp")], "no temporary file is left behind")
+                        finally:
+                            os.environ["BOOKCAST_CONFIG"] = str(tmp_cfg)
                     code, _hdrs, _raw = _get("/api/v1/status", {"Authorization": f"Bearer {created}"})
                     _assert(code == 200, "HTTP request authorized with the agent-token file credential")
                     code, _hdrs, _raw = _get("/api/v1/status", good_auth)
