@@ -73,6 +73,7 @@ final class BookCastConfigStore: @unchecked Sendable {
                 ],
             ],
             "remote_view_only": false,
+            "capture_excluded_bundle_ids": [] as [String],
             "agent_mcp_enabled": true,
             "agent_allow_input": false,
             "agent_allow_clipboard_read": false,
@@ -191,6 +192,7 @@ final class BookCastConfigStore: @unchecked Sendable {
         "default_codec", "default_width", "default_height", "default_fps", "default_bitrate_mbps",
         "default_sharp_text", "default_audio_enabled", "adaptive_bitrate", "default_virtual_display_profile",
         "displayplacer_path", "displayplacer_allow_user_writable", "display_presets", "remote_view_only",
+        "capture_excluded_bundle_ids",
         "agent_mcp_enabled", "agent_allow_input", "agent_allow_clipboard_read", "agent_allowed_hosts",
     ]
 
@@ -337,6 +339,17 @@ final class BookCastConfigStore: @unchecked Sendable {
         }
         let cfg = loadRaw(forceReload: true)
         return (cfg["remote_view_only"] as? Bool) ?? false
+    }
+
+    static let maxCaptureExclusions = 64
+
+    /// Bundle IDs of apps whose windows (and app audio) are left out of the stream, from
+    /// `capture_excluded_bundle_ids`. Read when capture starts. Not writable through the agent API.
+    func captureExcludedBundleIDs() -> Set<String> {
+        guard let raw = loadRaw(forceReload: true)["capture_excluded_bundle_ids"] as? [Any] else { return [] }
+        let ids = raw.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0.count <= 255 }
+        return Set(ids.prefix(Self.maxCaptureExclusions))
     }
 
     func agentRemoteToken() -> String {

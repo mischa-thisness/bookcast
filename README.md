@@ -50,7 +50,7 @@ Licensed under the [MIT License](LICENSE).
 
 - **Headless / Clamshell Virtual Displays & System Controls (`Sources/VirtualDisplayManager.swift`, `Sources/InputAndSystem.swift`):**
   - Zero-dependency native `CGVirtualDisplay` creating 120Hz HiDPI virtual screens on demand: **20:9 Mobile OLED** (`1496×672 @2x = 2992×1344 @120Hz`) and **16:9 Desktop** (`1920×1080 @2x = 3840×2160 @120Hz`).
-  - **Native Privacy Curtain:** Borderless black `NSWindow` overlays with `sharingType = .none` across physical monitors so local screens go completely dark while remote viewers still see the live desktop.
+  - **Native Privacy Curtain:** Borderless black `NSWindow` overlays with `sharingType = .none` across physical monitors so local screens go completely dark while remote viewers still see the live desktop. Displays attached later are covered too, and if the last viewer disconnects the curtain stays up and the Mac locks after 30 seconds without a reconnect (see `SECURITY.md`).
   - Config-driven `displayplacer` presets (`phone`, `desk`, or custom layouts) that automatically adapt across docked, undocked, and clamshell topologies.
   - `caffeinate` display wake pulses & persistent keep-awake, plus bidirectional `NSPasteboard` clipboard sync.
 
@@ -179,6 +179,9 @@ bookcast/
 │   ├── CaptureEngine.swift          # ScreenCaptureKit + VideoToolbox H.264/HEVC encoder + PCM16 audio
 │   ├── VirtualDisplayManager.swift  # Native CoreGraphics CGVirtualDisplay (20:9 mobile & 16:9 @120Hz)
 │   ├── InputAndSystem.swift         # CGEvent input, NSPasteboard, Privacy Curtain, caffeinate, displayplacer
+│   ├── PrivacyCurtainPolicy.swift   # What the curtain does when the last viewer disconnects
+│   ├── AuditLog.swift               # Session audit log (unified log, category session-audit)
+│   ├── StatusMenu.swift             # Menu-bar item: viewer list, disconnect, refuse viewers, quit
 │   ├── WebSocketServer.swift        # Pure Network.framework HTTP/1.1 + RFC 6455 WebSocket + SSE listener
 │   └── main.swift                   # Entry point, resource lookup & CLI flags (--mcp-config, --version)
 ├── Tests/
@@ -236,6 +239,8 @@ chmod +x scripts/build.sh
 open /Applications/BookCast.app
 ```
 
+`build.sh` signs the bundle with the hardened runtime (`codesign --options runtime`) and checks the signature and bundled PWA files before it finishes. The default signature is ad hoc, so macOS asks for Screen Recording and Accessibility again after each rebuild; set `BOOKCAST_SIGN_IDENTITY` to a Developer ID or other code-signing identity in your keychain to keep the grants across rebuilds. The installed app serves the PWA only from its own `Resources/`. Builds are not notarized.
+
 On first launch, BookCast generates two 256-bit tokens (mode `0600`) if they do not already exist: the PWA login in `~/.config/bookcast/token` (or `BOOKCAST_TOKEN`) and the agent API token in `~/.config/bookcast/agent-token` (or `BOOKCAST_AGENT_TOKEN` / `agent_remote_token`). Tokens must be at least 32 characters without spaces; BookCast refuses to start with a shorter PWA token, changes a token file that other users can read to mode `0600`, and refuses one owned by another user. `~/.config/antigravity-mesh/token` is no longer read.
 
 To replace a token (for example after losing a phone), run `/Applications/BookCast.app/Contents/MacOS/BookCast --rotate-token` for the PWA token, then restart BookCast (`launchctl kickstart -k gui/$(id -u)/dev.bookcast.app`) and enter the new token on each device; or `--rotate-token agent` for the agent token, which takes effect at once. Add `--show-token` to print the new value.
@@ -255,9 +260,14 @@ Open `https://<your-mac>.<your-tailnet>.ts.net:8444` in Chrome on your phone, en
 ### 4. Optional Auto-Start at Login (LaunchAgent)
 
 ```bash
-cp macos/launchagents/dev.bookcast.app.plist ~/Library/LaunchAgents/
+mkdir -p ~/Library/Logs/BookCast && chmod 700 ~/Library/Logs/BookCast
+sed "s|__HOME__|$HOME|g" macos/launchagents/dev.bookcast.app.plist > ~/Library/LaunchAgents/dev.bookcast.app.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.bookcast.app.plist
 ```
+
+Logs go to `~/Library/Logs/BookCast/` (readable only by you), not to the shared `/tmp`. If you installed an earlier template that logs to `/tmp/bookcast.*.log`, run `launchctl bootout gui/$(id -u)/dev.bookcast.app`, delete those two files, and repeat the steps above.
+
+launchd restarts BookCast after a crash but not after **Quit BookCast** in the menu bar. An older copy of the template (`KeepAlive` set to `true`) restarts it even after Quit; copy the template again to change that.
 
 ---
 
@@ -292,12 +302,15 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/book
     }
   },
   "remote_view_only": false,
+  "capture_excluded_bundle_ids": [],
   "agent_mcp_enabled": true,
   "agent_allow_input": false,
   "agent_remote_token": "",
   "agent_allowed_hosts": ["*.ts.net"]
 }
 ```
+
+`capture_excluded_bundle_ids` lists bundle IDs of apps (for example `["com.apple.mail"]`) whose windows and audio are left out of the stream; it applies the next time capture starts and can only be changed in the config file. Only apps already running when capture starts are excluded: an app opened later appears in the stream until capture restarts (for example after the viewer reconnects), so open excluded apps first.
 
 ### Setting Up Custom `displayplacer` Presets
 
@@ -317,7 +330,7 @@ BookCast also refuses to run a `displayplacer` whose file or any parent director
 | `BOOKCAST_TOKEN` | `~/.config/bookcast/token` | PWA/WebSocket auth token (at least 32 characters). Never accepted on MCP & `/api/v1/*` |
 | `BOOKCAST_HOST_NAME` | `host_name` or macOS localized name | Display name shown in PWA header, title, and status JSON |
 | `BOOKCAST_CONFIG` | `~/.config/bookcast/config.json` | Custom config file path |
-| `BOOKCAST_RESOURCES` | Bundle `Resources/` | Override PWA static asset directory |
+| `BOOKCAST_RESOURCES` | Bundle `Resources/` | PWA static asset directory for a development binary (`.build/BookCast`). Ignored when BookCast runs from an app bundle, which serves only its own signed `Resources/` |
 | `BOOKCAST_ADAPTIVE_BITRATE` | `adaptive_bitrate` in config (`true`) | Set to `false` to keep the encoder at the configured bitrate instead of following viewer congestion feedback |
 | `BOOKCAST_AGENT_TOKEN` | `agent_remote_token` in config, then `~/.config/bookcast/agent-token` | Bearer token for MCP & `/api/v1/*` callers (at least 32 characters) |
 | `BOOKCAST_AGENT_ALLOWED_HOSTS` | `agent_allowed_hosts` in config (`*.ts.net`) | Comma-separated `Host` names (besides loopback) that MCP & `/api/v1/*` answer to; `*.suffix` matches sub-domains. Add the name you use if you reach the Mac by anything other than a `*.ts.net` name |
@@ -333,6 +346,7 @@ BookCast also refuses to run a `displayplacer` whose file or any parent director
 - **Constant-Time Auth, No Token Cookie:** WebSocket logins and `/api/*` compare tokens in constant time. `/api/auth` only checks the token: it sets no cookie (cookies are scoped by host name, not port, so every other service on the Mac's name would receive it) and deletes the `bookcast_token` cookie earlier builds set, and no route reads a cookie. Tokens are never accepted in a URL query string: the PWA takes a pairing token only from the URL fragment and sends it to `/ws` as its first message (`{"type":"auth","token":...}`), and scripts use `Authorization: Bearer`. `/ws`, `/api/auth` and the legacy `/api/*` routes reject browser requests from any other origin (`Origin` must match `Host`). After 20 wrong tokens within a minute, PWA logins (and, separately, agent requests) get `429` until the minute has passed.
 - **Browser CSRF & DNS-Rebinding Defense:** All `/mcp`, `/openapi.json`, `/.well-known/agent.json`, `/api/v1/*`, and `/api/v1/events` routes reject any browser `Origin:` header or web-page fetch metadata (`Sec-Fetch-Site` other than `none`) with `403 Forbidden`, answer only to a `Host` of `127.0.0.1`, `localhost`, `[::1]` or a name matching `agent_allowed_hosts` (default `*.ts.net`), and emit `Cache-Control: no-store`.
 - **Bearer Token on Every Agent Request:** `/mcp`, `/openapi.json`, `/.well-known/agent.json`, `/api/v1/*`, and `/api/v1/events` require a constant-time-checked `Authorization: Bearer <agent token>` from every caller, whether it connects directly over loopback or through `tailscale serve` or another reverse proxy. The PWA token is not accepted there. Loopback is shared by all local users and processes, so it is not treated as trusted. Only `GET /health` is public, and it returns just `{"ok": true}`.
+- **Visible Sessions and an Audit Trail on the Mac:** A menu-bar item shows whether viewers are connected and from which address, and offers **Disconnect All Clients**, **Refuse New Viewers** (also blocks the legacy `/api/*` routes until switched off) and **Quit BookCast**. Viewer logins, refused logins, disconnects, state-changing PWA commands, legacy `/api/*` calls, agent tool calls and these owner actions are written to the macOS unified log (subsystem `dev.bookcast.app`, categories `session-audit` and `agent-audit`); typed, pasted or copied text is never logged. Review with `log show --predicate 'subsystem == "dev.bookcast.app"' --info --last 1d`.
 - **Opt-In Input & Kill Switch, Owner-Controlled:** `bookcast_input` is disabled by default (`agent_allow_input: false`); `agent_mcp_enabled: false` immediately disables all agent endpoints (`503`). Both settings, and `agent_remote_token`, are read-only through MCP and REST (`read_only_config_key`, HTTP `403`): change them by editing `~/.config/bookcast/config.json` on the Mac or with the `BOOKCAST_AGENT_*` environment variables. The `confirm: true` argument on `bookcast_input` is supplied by the caller, so treat it as an acknowledgement, not as a human approval.
 
 See [SECURITY.md](SECURITY.md) for the complete security architecture.

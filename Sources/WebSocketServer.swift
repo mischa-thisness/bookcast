@@ -123,6 +123,11 @@ final class ClientSession: @unchecked Sendable {
     /// `remote_view_only` as it was when this WebSocket connected: control commands are refused.
     var viewOnly = false
     var viewOnlyNoticeSent = false
+    /// Peer address and login time, for the audit log and the menu-bar session list.
+    var remoteHost = ""
+    var connectedAt = Date()
+    /// Pointer and keyboard commands received (server queue only); logged as a count at disconnect.
+    var inputEventCount = 0
     /// Set once a final (non-upgrade) HTTP response is queued, or a WebSocket close is under way:
     /// every later byte from the peer is discarded unread, so input that arrives before the
     /// asynchronous cancel lands is never parsed as a new request.
@@ -611,6 +616,9 @@ enum WebSocketAuth {
     static let closeInvalidToken: UInt16 = 4401
     /// Too many failed logins (`AuthFailureThrottle.pwa`): the PWA retries later.
     static let closeThrottled: UInt16 = 4429
+    /// The owner disconnected viewers or refused new ones from the menu bar: the PWA stops
+    /// reconnecting until the user reloads it.
+    static let closeDisconnectedOnMac: UInt16 = 4403
 
     /// The token carried by an auth message, or nil when `text` is not one.
     static func token(fromAuthMessage text: String) -> String? {
@@ -646,6 +654,13 @@ final class BookCastServer: @unchecked Sendable {
     /// Largest body accepted on POST /api/auth, the only route that reads a body before a credential.
     static let maxAuthBodyBytes = 8 * 1024
     private let clientsLock = NSLock()
+    /// Bumped (under clientsLock) when a viewer connects or a curtain hold starts; a pending
+    /// session lock only fires if the value is unchanged when its grace period ends.
+    private var curtainHoldGeneration: UInt64 = 0
+    /// Set from the menu bar (under clientsLock): new PWA logins are refused until it is cleared.
+    private var remoteViewersPaused = false
+    /// Called on the server queue whenever a viewer or agent event stream connects or disconnects.
+    var onClientsChanged: (() -> Void)?
     private let startedAt = Date()
     private var sseTimer: DispatchSourceTimer?
     /// Uptime (ns) of the last keyframe requested to resynchronise a back-pressured viewer.
@@ -834,9 +849,15 @@ final class BookCastServer: @unchecked Sendable {
 
         if wsExisted {
             fputs("[BookCast] WS client disconnected (active=\(remainingWS))\n", stderr)
+            let seconds = Int(Date().timeIntervalSince(session.connectedAt))
+            BookCastAudit.session.notice("viewer disconnected session=\(BookCastAudit.sessionTag(session.id), privacy: .public) duration_s=\(seconds, privacy: .public) input_events=\(session.inputEventCount, privacy: .public) active=\(remainingWS, privacy: .public)")
             if remainingWS == 0 {
                 capture.stop()
-                input.setPrivacyCurtain(false)
+                // Never drop the curtain just because the phone lost signal: keep it up, and lock
+                // the session if no viewer is back within the grace period.
+                if PrivacyCurtainDisconnectPolicy.shouldHoldCurtain(curtainActive: input.privacyCurtainRequested, remainingViewers: 0) {
+                    holdCurtainThenLock()
+                }
             } else {
                 // The viewer that left may have been the one holding frames back.
                 capture.videoBacklogDrained()
@@ -844,6 +865,126 @@ final class BookCastServer: @unchecked Sendable {
             broadcastStatus()
         } else if sseExisted {
             fputs("[BookCast] SSE client disconnected\n", stderr)
+            BookCastAudit.session.notice("agent event stream closed session=\(BookCastAudit.sessionTag(session.id), privacy: .public)")
+        }
+        if wsExisted || sseExisted {
+            onClientsChanged?()
+        }
+    }
+
+    // MARK: - Owner controls (menu bar)
+
+    struct ConnectedViewer {
+        let remoteHost: String
+        let connectedAt: Date
+        let viewOnly: Bool
+    }
+
+    /// Viewers and agent event streams connected right now, for the menu-bar session list.
+    func connectedClientsSnapshot() -> (viewers: [ConnectedViewer], agentStreams: Int, paused: Bool) {
+        clientsLock.lock()
+        let viewers = wsClients.values
+            .map { ConnectedViewer(remoteHost: $0.remoteHost, connectedAt: $0.connectedAt, viewOnly: $0.viewOnly) }
+            .sorted { $0.connectedAt < $1.connectedAt }
+        let streams = sseClients.count
+        let paused = remoteViewersPaused
+        clientsLock.unlock()
+        return (viewers, streams, paused)
+    }
+
+    /// Closes every viewer and agent event stream. Viewers are told the Mac ended the session
+    /// (close code 4403) so the PWA does not reconnect by itself.
+    func disconnectAllClients() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.clientsLock.lock()
+            let viewers = Array(self.wsClients.values)
+            let streams = Array(self.sseClients.values)
+            self.clientsLock.unlock()
+            BookCastAudit.session.notice("owner disconnected all clients viewers=\(viewers.count, privacy: .public) agent_streams=\(streams.count, privacy: .public)")
+            for s in viewers {
+                s.inputClosed = true
+                s.sendCloseAndCancel(code: WebSocketAuth.closeDisconnectedOnMac)
+            }
+            for s in streams {
+                s.inputClosed = true
+                s.conn.cancel()
+            }
+        }
+    }
+
+    /// While paused, PWA logins and legacy `/api/*` calls are refused, and pausing disconnects
+    /// current viewers. The agent API is unaffected (it has its own kill switch, `agent_mcp_enabled`).
+    func setRemoteViewersPaused(_ paused: Bool) {
+        clientsLock.lock()
+        remoteViewersPaused = paused
+        clientsLock.unlock()
+        let verb = paused ? "paused" : "resumed"
+        BookCastAudit.session.notice("owner \(verb, privacy: .public) remote viewers")
+        if paused {
+            disconnectAllClients()
+        }
+        queue.async { [weak self] in
+            self?.onClientsChanged?()
+        }
+    }
+
+    private var viewersPaused: Bool {
+        clientsLock.lock()
+        defer { clientsLock.unlock() }
+        return remoteViewersPaused
+    }
+
+    /// Starts the Privacy Curtain disconnect grace period (see PrivacyCurtainDisconnectPolicy).
+    private func holdCurtainThenLock() {
+        clientsLock.lock()
+        curtainHoldGeneration &+= 1
+        let armed = curtainHoldGeneration
+        clientsLock.unlock()
+        fputs("[BookCast] Last viewer left with the Privacy Curtain up; locking the session in \(Int(PrivacyCurtainDisconnectPolicy.graceSeconds))s unless a viewer reconnects\n", stderr)
+        BookCastAudit.session.notice("privacy curtain held after last viewer left grace_s=\(Int(PrivacyCurtainDisconnectPolicy.graceSeconds), privacy: .public)")
+
+        queue.asyncAfter(deadline: .now() + PrivacyCurtainDisconnectPolicy.graceSeconds) { [weak self] in
+            guard let self else { return }
+            self.clientsLock.lock()
+            let viewers = self.wsClients.count
+            let current = self.curtainHoldGeneration
+            self.clientsLock.unlock()
+            // Requested, not covered: a screen the curtain failed to cover must not skip the lock.
+            guard PrivacyCurtainDisconnectPolicy.shouldLockWhenGraceEnds(
+                curtainActive: self.input.privacyCurtainRequested,
+                remainingViewers: viewers,
+                armedGeneration: armed,
+                currentGeneration: current
+            ) else { return }
+
+            DispatchQueue.main.async {
+                self.lockSessionThenLowerCurtain(attempt: 1)
+            }
+        }
+    }
+
+    /// Main thread. Requests a session lock and lowers the curtain once macOS confirms it and no
+    /// viewer is back; an unconfirmed lock is requested again (see PrivacyCurtainDisconnectPolicy).
+    private func lockSessionThenLowerCurtain(attempt: Int) {
+        let requested = input.requestSessionLock()
+        BookCastAudit.session.notice("privacy curtain hold ended, session lock requested attempt=\(attempt, privacy: .public) available=\(requested, privacy: .public)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + PrivacyCurtainDisconnectPolicy.lockConfirmSeconds) { [weak self] in
+            guard let self else { return }
+            let locked = self.input.isSessionLocked()
+            self.clientsLock.lock()
+            let viewers = self.wsClients.count
+            self.clientsLock.unlock()
+            if PrivacyCurtainDisconnectPolicy.shouldLowerCurtainAfterLock(sessionLocked: locked, remainingViewers: viewers) {
+                fputs("[BookCast] Session locked; lowering the Privacy Curtain\n", stderr)
+                BookCastAudit.session.notice("session locked, privacy curtain lowered")
+                self.input.setPrivacyCurtain(false)
+            } else if PrivacyCurtainDisconnectPolicy.shouldRetryLock(sessionLocked: locked, attempt: attempt, curtainRequested: self.input.privacyCurtainRequested) {
+                self.lockSessionThenLowerCurtain(attempt: attempt + 1)
+            } else if !locked {
+                fputs("[BookCast] Could not confirm a session lock (requested=\(requested)); keeping the Privacy Curtain up\n", stderr)
+                BookCastAudit.session.error("session lock not confirmed, privacy curtain kept up")
+            }
         }
     }
 
@@ -1063,6 +1204,9 @@ final class BookCastServer: @unchecked Sendable {
             pendingClients.removeValue(forKey: session.id)
             sseClients[session.id] = session
             clientsLock.unlock()
+            session.remoteHost = remoteHost
+            BookCastAudit.session.notice("agent event stream opened session=\(BookCastAudit.sessionTag(session.id), privacy: .public) source=\(remoteHost, privacy: .public)")
+            onClientsChanged?()
 
             let initial = "event: status\ndata: \(agentServer.buildSseStatusJSON())\n\n"
             session.sendSSEChunk(initial)
@@ -1215,7 +1359,13 @@ final class BookCastServer: @unchecked Sendable {
         // Legacy authenticated REST endpoints (preserved for PWA & direct script compatibility)
         switch checkServerToken(extractToken(headers: headers)) {
         case .valid:
-            break
+            if viewersPaused {
+                sendHTTPError(session, code: 403, error: "paused_on_mac")
+                return
+            }
+            if method == "POST" {
+                BookCastAudit.session.notice("legacy api call route=\(BookCastAudit.token(path), privacy: .public) source=\(remoteHost, privacy: .public)")
+            }
         case .invalid:
             sendHTTP(session, status: "401 Unauthorized", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), extraHeaders: ["Cache-Control": "no-store"])
             return
@@ -1396,8 +1546,7 @@ final class BookCastServer: @unchecked Sendable {
         }
         switch checkServerToken(supplied) {
         case .valid:
-            admitWebSocket(session)
-            return true
+            return admitWebSocket(session)
         case .invalid:
             rejectWebSocket(session, code: WebSocketAuth.closeInvalidToken, error: "invalid_token")
         case .throttled:
@@ -1407,6 +1556,8 @@ final class BookCastServer: @unchecked Sendable {
     }
 
     private func rejectWebSocket(_ session: ClientSession, code: UInt16, error: String) {
+        let source = remoteHostString(for: session.conn)
+        BookCastAudit.session.notice("viewer login refused source=\(source, privacy: .public) reason=\(BookCastAudit.token(error), privacy: .public)")
         if let d = try? JSONSerialization.data(withJSONObject: ["type": "auth_failed", "error": error]),
            let s = String(data: d, encoding: .utf8) {
             session.sendText(s)
@@ -1417,8 +1568,16 @@ final class BookCastServer: @unchecked Sendable {
     }
 
     /// Turns a logged-in socket into a viewer: it joins the broadcast list and gets the stream.
-    private func admitWebSocket(_ session: ClientSession) {
+    /// Returns false (and closes the socket) while the owner has paused remote viewers.
+    @discardableResult
+    private func admitWebSocket(_ session: ClientSession) -> Bool {
+        if viewersPaused {
+            rejectWebSocket(session, code: WebSocketAuth.closeDisconnectedOnMac, error: "paused_on_mac")
+            return false
+        }
         session.authenticated = true
+        session.remoteHost = remoteHostString(for: session.conn)
+        session.connectedAt = Date()
         session.viewOnly = BookCastConfigStore.shared.isRemoteViewOnly()
         session.onVideoBacklogDrained = { [weak self] needsKeyframe in
             guard let self else { return }
@@ -1430,10 +1589,13 @@ final class BookCastServer: @unchecked Sendable {
         pendingClients.removeValue(forKey: session.id)
         let wasEmpty = wsClients.isEmpty
         wsClients[session.id] = session
+        curtainHoldGeneration &+= 1
         let count = wsClients.count
         clientsLock.unlock()
 
         fputs("[BookCast] WS client connected (active=\(count))\n", stderr)
+        BookCastAudit.session.notice("viewer connected session=\(BookCastAudit.sessionTag(session.id), privacy: .public) source=\(session.remoteHost, privacy: .public) view_only=\(session.viewOnly, privacy: .public) active=\(count, privacy: .public)")
+        onClientsChanged?()
         session.sendText("{\"type\":\"auth_ok\"}")
         if wasEmpty {
             input.wakeDisplay()
@@ -1443,6 +1605,7 @@ final class BookCastServer: @unchecked Sendable {
         }
         sendStatusMessage(to: session)
         broadcastStatus()
+        return true
     }
 
     private func handleWSCommand(_ text: String, from session: ClientSession) {
@@ -1450,7 +1613,15 @@ final class BookCastServer: @unchecked Sendable {
               let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = msg["type"] as? String else { return }
 
-        if session.viewOnly && Self.viewOnlyRefusedCommands.contains(type) {
+        let refused = session.viewOnly && Self.viewOnlyRefusedCommands.contains(type)
+        if BookCastAudit.inputCommands.contains(type) {
+            session.inputEventCount += 1
+        } else if BookCastAudit.auditedCommands.contains(type) {
+            let line = BookCastAudit.viewerCommandLine(sessionID: session.id, type: type, refused: refused)
+            BookCastAudit.session.notice("\(line, privacy: .public)")
+        }
+
+        if refused {
             if !session.viewOnlyNoticeSent {
                 session.viewOnlyNoticeSent = true
                 sendToast(to: session, "View-only mode: input, clipboard and display controls are disabled on this Mac")

@@ -341,6 +341,17 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertTrue(makeStore().isUserWritableDisplayplacerAllowed())
     }
 
+    func testCaptureExclusionListIsCleanedAndCapped() throws {
+        XCTAssertEqual(makeStore().captureExcludedBundleIDs(), [])
+        try writeJSON(["capture_excluded_bundle_ids": [" com.example.mail ", "", 7, "com.example.chat"] as [Any]], to: configURL)
+        XCTAssertEqual(makeStore().captureExcludedBundleIDs(), ["com.example.mail", "com.example.chat"])
+        try writeJSON(["capture_excluded_bundle_ids": "com.example.mail"], to: configURL)
+        XCTAssertEqual(makeStore().captureExcludedBundleIDs(), [], "only a JSON array is read")
+        let many = (0..<100).map { "com.example.app\($0)" }
+        try writeJSON(["capture_excluded_bundle_ids": many], to: configURL)
+        XCTAssertEqual(makeStore().captureExcludedBundleIDs().count, BookCastConfigStore.maxCaptureExclusions)
+    }
+
     func testResolvedDisplayplacerIsAlwaysTrustedOrOptedIn() {
         let resolution = makeStore().resolveDisplayplacer()
         if !resolution.path.isEmpty {

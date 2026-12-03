@@ -715,8 +715,18 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
             // Exclude our own Privacy Curtain windows if any (also marked sharingType = .none)
             let ownPID = ProcessInfo.processInfo.processIdentifier
-            let excluded = content.windows.filter { $0.owningApplication?.processID == ownPID }
-            let filter = SCContentFilter(display: scDisplay, excludingWindows: excluded)
+            let excludedBundleIDs = BookCastConfigStore.shared.captureExcludedBundleIDs()
+            let filter: SCContentFilter
+            if excludedBundleIDs.isEmpty {
+                let excluded = content.windows.filter { $0.owningApplication?.processID == ownPID }
+                filter = SCContentFilter(display: scDisplay, excludingWindows: excluded)
+            } else {
+                // Owner's exclusion list (capture_excluded_bundle_ids), plus BookCast itself
+                let excludedApps = content.applications.filter {
+                    $0.processID == ownPID || excludedBundleIDs.contains($0.bundleIdentifier)
+                }
+                filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+            }
 
             let effectiveBitrate = plan.bitrateMbps
 

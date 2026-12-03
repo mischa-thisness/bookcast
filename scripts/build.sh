@@ -50,6 +50,12 @@ echo "==> 2. Packaging & signing ${APP_BUNDLE}..."
 pkill -x BookCast 2>/dev/null || true
 sleep 0.3
 
+if [[ "$APP_BUNDLE" != *.app ]]; then
+  echo "ERROR: BOOKCAST_APP_BUNDLE must name a .app bundle (got: ${APP_BUNDLE})" >&2
+  exit 1
+fi
+# Start from empty Resources so files deleted from the repo do not linger (and get sealed) in the bundle
+rm -rf "${APP_BUNDLE}/Contents/Resources"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 cp "$OUT_BIN" "${APP_BUNDLE}/Contents/MacOS/BookCast"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/BookCast"
@@ -58,6 +64,32 @@ cp -R "${ROOT_DIR}/Resources/." "${APP_BUNDLE}/Contents/Resources/"
 sed "s|<string>dev.bookcast.app</string>|<string>${BUNDLE_ID}</string>|g" \
   "${ROOT_DIR}/macos/Info.plist" > "${APP_BUNDLE}/Contents/Info.plist"
 
-codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$APP_BUNDLE"
+# Hardened runtime (--options runtime): macOS then ignores DYLD_* variables and refuses
+# unsigned code in the process, so same-user software cannot inject a library into BookCast
+# and borrow its Screen Recording and Accessibility grants. The bundle holds a single
+# executable and no nested code, so --deep is not needed. No entitlements are required:
+# ScreenCaptureKit, CGEvent and the TCC prompts work under the hardened runtime as is.
+# Set BOOKCAST_SIGN_IDENTITY to a Developer ID to sign with a stable identity (TCC grants then
+# survive rebuilds); the default "-" is an ad-hoc signature.
+codesign --force --options runtime --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$APP_BUNDLE"
+
+echo "==> 3. Verifying ${APP_BUNDLE}..."
+codesign --verify --strict --verbose=2 "$APP_BUNDLE"
+SIGN_INFO="$(codesign --display --verbose=2 "$APP_BUNDLE" 2>&1)"
+if ! grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\(([a-z-]+,)*runtime(,[a-z-]+)*\)' <<<"$SIGN_INFO"; then
+  echo "ERROR: ${APP_BUNDLE} is not signed with the hardened runtime" >&2
+  echo "$SIGN_INFO" >&2
+  exit 1
+fi
+if ! grep -Fxq "Identifier=${BUNDLE_ID}" <<<"$SIGN_INFO"; then
+  echo "ERROR: ${APP_BUNDLE} is not signed with identifier ${BUNDLE_ID}" >&2
+  exit 1
+fi
+for f in index.html app.js app.css stream-core.js manifest.webmanifest; do
+  if [[ ! -f "${APP_BUNDLE}/Contents/Resources/${f}" ]]; then
+    echo "ERROR: ${APP_BUNDLE} is missing Resources/${f}" >&2
+    exit 1
+  fi
+done
 ls -lh "${APP_BUNDLE}/Contents/MacOS/BookCast"
 echo "==> Done! Launch via: open ${APP_BUNDLE} (or install macos/launchagents/dev.bookcast.app.plist)"

@@ -377,6 +377,11 @@
         retryAfterThrottle();
         return;
       }
+      // The owner disconnected this session (or refuses viewers) from the Mac's menu bar
+      if (ev.code === 4403) {
+        statsEl.textContent = "Disconnected on the Mac. Reload to reconnect.";
+        return;
+      }
       statsEl.textContent = "Reconnecting...";
       setTimeout(connect, 2000);
     };

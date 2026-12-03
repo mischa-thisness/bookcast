@@ -1,0 +1,7 @@
+# Keeps the commit-SHA pins in .github/workflows up to date (one weekly PR per update).
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

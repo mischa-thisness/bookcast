@@ -11,13 +11,19 @@
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <!-- Restart after a crash, but not after Quit BookCast in the menu bar -->
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>ProcessType</key>
     <string>Interactive</string>
+    <!-- launchd does not expand ~ here: install with the sed command in README step 4, which
+         replaces __HOME__ with your home directory. The folder must exist (mode 0700). -->
     <key>StandardOutPath</key>
-    <string>/tmp/bookcast.out.log</string>
+    <string>__HOME__/Library/Logs/BookCast/bookcast.out.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/bookcast.err.log</string>
+    <string>__HOME__/Library/Logs/BookCast/bookcast.err.log</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>

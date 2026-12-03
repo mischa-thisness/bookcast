@@ -98,15 +98,60 @@ final class InputAndSystem: @unchecked Sendable {
     let virtualDisplay = VirtualDisplayManager()
 
     private var _privacyCurtainActive = false
+    /// Screens the curtain windows covered, and screens that existed, at the last rebuild.
+    private var _curtainCoveredScreens = 0
+    private var _curtainScreenCount = 0
+    private var screenObserver: NSObjectProtocol?
+    private var terminateObserver: NSObjectProtocol?
     private var _keepAwakeActive = false
     private var _activePreset = "desk"
 
     var onStateChanged: (() -> Void)?
 
+    /// True only while curtain windows actually cover every screen, not merely when one was asked for.
     var privacyCurtainActive: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
+        return _privacyCurtainActive && _curtainCoveredScreens >= _curtainScreenCount
+    }
+
+    /// True while a curtain is wanted, even if its windows do not cover every screen. Decisions
+    /// that must fail closed (hold and lock when the last viewer leaves) use this, so a screen
+    /// the curtain failed to cover never skips the session lock.
+    var privacyCurtainRequested: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return _privacyCurtainActive
+    }
+
+    init() {
+        // Displays attached, removed or reconfigured while the curtain is up get covered too.
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.rebuildCurtainWindowsOnMain()
+        }
+        // Quitting takes the curtain windows down with the process: lock the session first so
+        // Quit never leaves an unlocked desktop where the curtain was.
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.privacyCurtainRequested else { return }
+            self.requestSessionLock()
+        }
+    }
+
+    deinit {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
+        if let terminateObserver {
+            NotificationCenter.default.removeObserver(terminateObserver)
+        }
     }
 
     var keepAwakeActive: Bool {
@@ -304,41 +349,92 @@ final class InputAndSystem: @unchecked Sendable {
         onStateChanged?()
     }
 
+    /// Raises or lowers the curtain. The windows are built before this returns, so
+    /// `privacyCurtainActive` reflects the screens that are really covered.
     func setPrivacyCurtain(_ enabled: Bool) {
         stateLock.lock()
         _privacyCurtainActive = enabled
         stateLock.unlock()
 
-        DispatchQueue.main.async { [weak self] in
+        let work: () -> Void = { [weak self] in
             guard let self else { return }
-            if enabled {
-                if self.curtainWindows.isEmpty {
-                    for screen in NSScreen.screens {
-                        let win = NSWindow(
-                            contentRect: screen.frame,
-                            styleMask: [.borderless],
-                            backing: .buffered,
-                            defer: false
-                        )
-                        win.backgroundColor = .black
-                        win.isOpaque = true
-                        win.level = .screenSaver
-                        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-                        win.ignoresMouseEvents = true
-                        // Exclude curtain from ScreenCaptureKit stream so remote client sees full desktop
-                        win.sharingType = .none
-                        win.orderFrontRegardless()
-                        self.curtainWindows.append(win)
-                    }
-                }
-            } else {
-                for w in self.curtainWindows {
-                    w.orderOut(nil)
-                }
-                self.curtainWindows.removeAll()
-            }
+            self.rebuildCurtainWindowsOnMain()
             self.onStateChanged?()
         }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.sync(execute: work) }
+    }
+
+    /// Main thread only. Covers every current screen when the curtain is wanted, else removes it.
+    private func rebuildCurtainWindowsOnMain() {
+        stateLock.lock()
+        let wanted = _privacyCurtainActive
+        stateLock.unlock()
+
+        let old = curtainWindows
+        var fresh: [NSWindow] = []
+        let screens = wanted ? NSScreen.screens : []
+        for screen in screens {
+            let win = NSWindow(
+                contentRect: screen.frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.backgroundColor = .black
+            win.isOpaque = true
+            win.level = .screenSaver
+            win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            // Remote clicks are injected as CGEvents at the cursor; a curtain that took mouse
+            // events would swallow them. Locking the session on disconnect covers local use.
+            win.ignoresMouseEvents = true
+            // Exclude curtain from ScreenCaptureKit stream so remote client sees full desktop
+            win.sharingType = .none
+            win.setFrame(screen.frame, display: true)
+            win.orderFrontRegardless()
+            fresh.append(win)
+        }
+        // New windows go up before the old ones come down, so a rebuild never shows the desktop.
+        for w in old {
+            w.orderOut(nil)
+        }
+        curtainWindows = fresh
+
+        stateLock.lock()
+        _curtainCoveredScreens = fresh.filter { $0.isVisible }.count
+        _curtainScreenCount = screens.count
+        stateLock.unlock()
+    }
+
+    // MARK: - Session lock (used when the last viewer leaves with the curtain up)
+
+    /// Asks macOS to lock the login session. Returns false when no lock method was available.
+    /// Whether the lock took effect is checked separately with `isSessionLocked()`.
+    @discardableResult
+    func requestSessionLock() -> Bool {
+        // The same call the menu bar's "Lock Screen" item makes. Private, so it is looked up at
+        // run time and its absence is handled.
+        if let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY) {
+            defer { dlclose(handle) }
+            if let sym = dlsym(handle, "SACLockScreenImmediate") {
+                typealias LockFn = @convention(c) () -> Int32
+                let lock = unsafeBitCast(sym, to: LockFn.self)
+                if lock() == 0 {
+                    return true
+                }
+            }
+        }
+        // Fallback: the Control-Command-Q shortcut, which needs the Accessibility grant.
+        guard AXIsProcessTrusted() else { return false }
+        return sendCombo(key: "q", modifiers: ["ctrl", "cmd"])
+    }
+
+    /// Whether the console session is currently showing the lock screen.
+    func isSessionLocked() -> Bool {
+        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let locked = info["CGSSessionScreenIsLocked"] as? Bool { return locked }
+        if let locked = info["CGSSessionScreenIsLocked"] as? NSNumber { return locked.boolValue }
+        return false
     }
 
     // MARK: - displayplacer presets (validated arguments, allow-listed binary)
