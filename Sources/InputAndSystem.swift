@@ -317,14 +317,36 @@ final class InputAndSystem: @unchecked Sendable {
         return true
     }
 
+    /// Splits text into UTF-16 chunks of at most `maxUnits` code units for
+    /// CGEventKeyboardSetUnicodeString, cutting only between characters (grapheme clusters), so
+    /// a surrogate pair or a composed emoji is never split into invalid halves. A single
+    /// character longer than `maxUnits` gets a chunk of its own.
+    static func unicodeChunks(_ text: String, maxUnits: Int = 16) -> [[UInt16]] {
+        var chunks: [[UInt16]] = []
+        var current: [UInt16] = []
+        for ch in text {
+            let units = Array(String(ch).utf16)
+            if !current.isEmpty && current.count + units.count > maxUnits {
+                chunks.append(current)
+                current = []
+            }
+            current.append(contentsOf: units)
+        }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks
+    }
+
+    /// Microseconds between chunks of a long string, so applications that process key events
+    /// slowly do not drop characters. At the 4096-character input limit this adds about 0.25 s.
+    static let textChunkPauseMicroseconds: useconds_t = 1000
+
     func sendText(_ text: String) {
-        let utf16 = Array(text.utf16)
-        guard !utf16.isEmpty else { return }
-        // Send in small chunks so CGEventKeyboardSetUnicodeString handles long strings cleanly
-        var i = 0
-        while i < utf16.count {
-            let end = min(i + 16, utf16.count)
-            var slice = Array(utf16[i..<end])
+        let chunks = Self.unicodeChunks(text)
+        for (index, chunk) in chunks.enumerated() {
+            // Paced in place rather than on another queue, so text stays in order with the key
+            // and mouse events that follow it.
+            if index > 0 { usleep(Self.textChunkPauseMicroseconds) }
+            var slice = chunk
             if let downEv = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
                 downEv.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 downEv.post(tap: .cghidEventTap)
@@ -333,7 +355,6 @@ final class InputAndSystem: @unchecked Sendable {
                 upEv.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 upEv.post(tap: .cghidEventTap)
             }
-            i = end
         }
     }
 
