@@ -59,7 +59,7 @@ Cross-platform Python 3.9+ stdlib (zero pip installs):
 
 When it talks to the local app, the stdio server reads `~/.config/bookcast/token` (or `agent_remote_token`) itself and attaches the Bearer header, so this snippet needs no token. The on-disk token is never sent to a host named by `BOOKCAST_URL`; set `BOOKCAST_AGENT_TOKEN` for that.
 
-**When BookCast is not reachable.** The stdio server still answers `initialize`, `ping` and the tool/resource/prompt lists, so clients can connect before the app starts, but every other request gets a JSON-RPC error (`-32002`, `bookcast_unreachable`). HTTP errors from the app (`401`, `403`, `503`, ...) come back as JSON-RPC errors too (`-32001`, or `-32003` for `agent_mcp_disabled`), with `data.http_status`. To run tools on *this* machine instead while the local app is down, opt in with `--local-fallback` (add it to `args`) or `BOOKCAST_LOCAL_FALLBACK=1`; `BOOKCAST_OFFLINE=1` skips the app entirely. Locally served results carry `_meta: {"dev.bookcast/served_by": "local_fallback"}` and a text notice. The fallback is never used with `BOOKCAST_URL`: the server refuses to start if both are set.
+**When BookCast is not reachable.** The stdio server still answers `initialize`, `ping` and the tool/resource/prompt lists, so clients can connect before the app starts, but every other request gets a JSON-RPC error (`-32002`, `bookcast_unreachable`). HTTP errors from the app (`401`, `403`, `503`, ...) come back as JSON-RPC errors too (`-32001`, or `-32003` for `agent_mcp_disabled`), with `data.http_status`. A server that cannot prove it holds the token gets `-32004` (`bookcast_identity_unverified`) and is never sent the token. To run tools on *this* machine instead while the local app is down, opt in with `--local-fallback` (add it to `args`) or `BOOKCAST_LOCAL_FALLBACK=1`; `BOOKCAST_OFFLINE=1` skips the app entirely. Locally served results carry `_meta: {"dev.bookcast/served_by": "local_fallback"}` and a text notice. The fallback is never used with `BOOKCAST_URL`: the server refuses to start if both are set.
 
 **Config generators** (the token is printed as a placeholder unless you add `--show-token`):
 ```bash
@@ -82,6 +82,8 @@ python3 mcp/bookcast_mcp.py --print-config vscode
    python3 mcp/bookcast_mcp.py
    ```
    `BOOKCAST_URL` must use `https://` (as `tailscale serve` provides) unless it points at `127.0.0.1`, `localhost` or `[::1]`; a plain `http://` remote URL is refused at startup because the token would travel unencrypted (set `BOOKCAST_ALLOW_INSECURE_URL=1` only for a network you trust). Redirects are not followed. If the remote Mac cannot be reached, calls fail with `bookcast_unreachable` and never run on the local machine.
+
+   **Server identity check.** Before the stdio proxy sends its token (to the local app or to `BOOKCAST_URL`), it asks `GET /api/identity?nonce=<random hex>` and checks the returned HMAC-SHA256 proof, which only a server holding the same token can compute; the token never crosses the connection for this. If the proof is missing or wrong, the call fails with JSON-RPC error `-32004` (`bookcast_identity_unverified`) and the token is not sent. That happens with a wrong token, and also when another program is listening on BookCast's port while the app is down. BookCast builds older than this check have no `/api/identity`; set `BOOKCAST_SKIP_IDENTITY_CHECK=1` to talk to them.
 
 ---
 

@@ -682,18 +682,7 @@ final class BookCastServer: @unchecked Sendable {
     }
 
     func start() throws {
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port)!)
-        let l = try NWListener(using: params)
-        l.stateUpdateHandler = { state in
-            fputs("[BookCast] Listener state: \(state)\n", stderr)
-        }
-        l.newConnectionHandler = { [weak self] conn in
-            self?.accept(conn)
-        }
-        l.start(queue: queue)
-        self.listener = l
+        try startListener()
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 15, repeating: 15)
@@ -702,6 +691,77 @@ final class BookCastServer: @unchecked Sendable {
         }
         timer.resume()
         self.sseTimer = timer
+    }
+
+    /// Binding attempts left before BookCast gives up on a port it cannot get.
+    private static let listenRetryLimit = 20
+    private static let listenRetryDelaySeconds: Double = 2
+    private var listenRetriesLeft = BookCastServer.listenRetryLimit
+
+    /// Binds 127.0.0.1:<port> exclusively. Address reuse is off, so no other process can listen on
+    /// the same port alongside BookCast and take some of its connections (and the tokens they carry).
+    /// If the port is taken (by a stale socket after a restart, or by another program) the error is
+    /// logged and binding is retried for about 40 seconds; after that BookCast exits with an error
+    /// rather than run without a server, so launchd restarts it and the failure shows in the log.
+    private func startListener() throws {
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = false
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port)!)
+        let l = try NWListener(using: params)
+        let listenPort = port
+        l.stateUpdateHandler = { [weak self, weak l] state in
+            switch state {
+            case .failed(let error):
+                fputs("[BookCast] ERROR: cannot listen on 127.0.0.1:\(listenPort): \(error). Another process may be holding the port. Retrying.\n", stderr)
+                l?.cancel()
+                self?.retryListener()
+            case .ready:
+                fputs("[BookCast] Listener state: \(state)\n", stderr)
+                self?.listenRetriesLeft = BookCastServer.listenRetryLimit
+            default:
+                fputs("[BookCast] Listener state: \(state)\n", stderr)
+            }
+        }
+        l.newConnectionHandler = { [weak self] conn in
+            self?.accept(conn)
+        }
+        l.start(queue: queue)
+        self.listener = l
+    }
+
+    private func retryListener() {
+        guard listenRetriesLeft > 0 else {
+            fputs("[BookCast] FATAL: 127.0.0.1:\(port) is still unavailable; exiting. Find the program holding it with: lsof -nP -iTCP:\(port) -sTCP:LISTEN\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+        listenRetriesLeft -= 1
+        queue.asyncAfter(deadline: .now() + Self.listenRetryDelaySeconds) { [weak self] in
+            guard let self else { return }
+            do {
+                try self.startListener()
+            } catch {
+                fputs("[BookCast] ERROR: cannot create the listener: \(error)\n", stderr)
+                self.retryListener()
+            }
+        }
+    }
+
+    // MARK: - Server identity (impostor-listener defence)
+
+    /// Clients can check that whatever answers on the port holds the BookCast token before they
+    /// send it: `GET /api/identity?nonce=<32-128 hex chars>` returns HMAC-SHA256 proofs keyed by
+    /// the token, without the token ever crossing the connection. `proof` uses the server token
+    /// (label "server"); `agentProof` uses `agent_remote_token` when one is configured and the
+    /// server token otherwise (label "agent"), so the response shape does not reveal which is set.
+    static func identityProof(token: String, label: String, nonce: String) -> String {
+        let key = SymmetricKey(data: Data(token.utf8))
+        let message = Data("bookcast-identity-v1:\(label):\(nonce)".utf8)
+        let mac = HMAC<SHA256>.authenticationCode(for: message, using: key)
+        return Data(mac).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func isValidIdentityNonce(_ nonce: String) -> Bool {
+        (32...128).contains(nonce.count) && nonce.unicodeScalars.allSatisfy { "0123456789abcdef".unicodeScalars.contains($0) }
     }
 
     private func accept(_ conn: NWConnection) {
@@ -1055,6 +1115,25 @@ final class BookCastServer: @unchecked Sendable {
                 sendHTTPError(session, code: 403, error: refusal)
                 return
             }
+        }
+
+        // Unauthenticated by design: it proves possession of the token without revealing it
+        if method == "GET" && path == "/api/identity" {
+            let nonce = (query["nonce"] ?? "").lowercased()
+            guard Self.isValidIdentityNonce(nonce) else {
+                sendHTTPError(session, code: 400, error: "invalid_nonce")
+                return
+            }
+            let agentToken = BookCastConfigStore.shared.agentRemoteToken()
+            let payload: [String: Any] = [
+                "ok": true,
+                "service": "BookCast",
+                "alg": "HMAC-SHA256",
+                "proof": Self.identityProof(token: token, label: "server", nonce: nonce),
+                "agentProof": Self.identityProof(token: agentToken.isEmpty ? token : agentToken, label: "agent", nonce: nonce),
+            ]
+            sendHTTP(session, status: "200 OK", contentType: "application/json", body: BookCastAgentServer.encodeJSON(payload, pretty: false), extraHeaders: ["Cache-Control": "no-store"])
+            return
         }
 
         if method == "POST" && path == "/api/auth" {

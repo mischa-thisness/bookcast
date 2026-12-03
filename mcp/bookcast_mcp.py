@@ -8,8 +8,11 @@ Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, a
      Authorization: Bearer <token>: BOOKCAST_AGENT_TOKEN / BOOKCAST_TOKEN when set, otherwise (local
      app only) agent_remote_token or ~/.config/bookcast/token. For a remote host set BOOKCAST_URL
      together with BOOKCAST_AGENT_TOKEN; the on-disk token is never sent to a BOOKCAST_URL host.
-     BOOKCAST_URL must be https:// unless it names a loopback host. If the app cannot be reached,
-     tool calls return a JSON-RPC error; with BOOKCAST_URL set nothing ever runs on this machine.
+     BOOKCAST_URL must be https:// unless it names a loopback host. Before the token is sent, the
+     server must prove it holds it (GET /api/identity, an HMAC over a fresh nonce), so a program
+     squatting on the port never receives it (opt out for old builds: BOOKCAST_SKIP_IDENTITY_CHECK=1).
+     If the app cannot be reached, tool calls return a JSON-RPC error; with BOOKCAST_URL set nothing
+     ever runs on this machine.
   2. Standalone Fallback (opt-in: --local-fallback / BOOKCAST_LOCAL_FALLBACK=1, or BOOKCAST_OFFLINE=1
      for local-only use; never together with BOOKCAST_URL; results are labelled): Reads and writes
      ~/.config/bookcast/config.json (override via BOOKCAST_CONFIG), probes live BookCast health,
@@ -28,6 +31,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import http.server
 import ipaddress
@@ -36,6 +40,7 @@ import math
 import os
 import platform
 import re
+import secrets
 import socket
 import stat
 import subprocess
@@ -425,6 +430,9 @@ LOOPBACK_URL_HOSTS: Tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 RPC_ERROR_LIVE_UNREACHABLE = -32002
 RPC_ERROR_LIVE_HTTP = -32001
 RPC_ERROR_AGENT_DISABLED = -32003
+RPC_ERROR_LIVE_IDENTITY = -32004
+# proxy_to_live_mcp status meaning "something answered but did not prove it holds the token"
+LIVE_IDENTITY_FAILED = 0
 
 
 def _env_flag(name: str) -> bool:
@@ -480,9 +488,52 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _LIVE_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+def identity_proof(token: str, label: str, nonce: str) -> str:
+    """HMAC-SHA256 proof that a server holds `token`, as served by GET /api/identity. Mirrors
+    BookCastServer.identityProof in WebSocketServer.swift."""
+    message = f"bookcast-identity-v1:{label}:{nonce}".encode("utf-8")
+    return hmac.new(token.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def is_valid_identity_nonce(nonce: str) -> bool:
+    return 32 <= len(nonce) <= 128 and all(c in "0123456789abcdef" for c in nonce)
+
+
+def verify_live_identity(base_url: str, token: str) -> Tuple[Optional[bool], str]:
+    """Ask the server at base_url to prove it holds `token` before the token is sent to it.
+    Returns (True, "") when it does, (False, reason) when something answered without a valid proof
+    (wrong token, an older BookCast without /api/identity, or another program on the port), and
+    (None, reason) when nothing answered. The token itself never crosses the connection here."""
+    if _env_flag("BOOKCAST_SKIP_IDENTITY_CHECK"):
+        return True, ""
+    nonce = secrets.token_hex(16)
+    req = urllib.request.Request(
+        f"{base_url}/api/identity?nonce={nonce}", headers={"Accept": "application/json"}, method="GET"
+    )
+    try:
+        with _LIVE_OPENER.open(req, timeout=4.0) as resp:
+            payload = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        return False, f"/api/identity answered HTTP {e.code}"
+    except ValueError:
+        return False, "/api/identity did not return JSON"
+    except Exception as e:
+        reason = getattr(e, "reason", None) or e
+        return None, f"{type(e).__name__}: {reason}"
+    if not isinstance(payload, dict):
+        return False, "/api/identity did not return a JSON object"
+    for label, field in (("server", "proof"), ("agent", "agentProof")):
+        offered = payload.get(field)
+        if isinstance(offered, str) and hmac.compare_digest(offered, identity_proof(token, label, nonce)):
+            return True, ""
+    return False, "the server's proof does not match this token"
+
+
 def proxy_to_live_mcp(raw_line: str) -> Tuple[Optional[int], str]:
     """POST one JSON-RPC message to the live BookCast MCP endpoint. Returns (status, body) for any
-    HTTP response, error statuses included, or (None, reason) when no HTTP response arrived."""
+    HTTP response, error statuses included, (LIVE_IDENTITY_FAILED, reason) when the server did not
+    prove it holds the token (which is then not sent), or (None, reason) when no HTTP response
+    arrived."""
     base_url = live_base_url()
     if remote_url_configured():
         problem = validate_live_url(base_url)
@@ -495,6 +546,11 @@ def proxy_to_live_mcp(raw_line: str) -> Tuple[Optional[int], str]:
         token = configured_agent_token()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
+        verified, why = verify_live_identity(base_url, token)
+        if verified is None:
+            return None, why
+        if not verified:
+            return LIVE_IDENTITY_FAILED, why
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
         f"{base_url}/mcp",
@@ -1816,8 +1872,27 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
         def do_GET(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
             if path == "/health":
-                # Only unauthenticated route: bare liveness, no host name, service version or other fingerprint
+                # Unauthenticated: bare liveness, no host name, service version or other fingerprint
                 self._send_json(200, {"ok": True})
+                return
+            if path == "/api/identity":
+                # Unauthenticated by design: proves possession of the token without revealing it
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                nonce = (query.get("nonce") or [""])[0].lower()
+                if not is_valid_identity_nonce(nonce):
+                    self._send_json(400, {"ok": False, "error": "invalid_nonce"})
+                    return
+                expected = configured_agent_token()
+                if not expected:
+                    self._send_json(503, {"ok": False, "error": "no_token_configured"})
+                    return
+                self._send_json(200, {
+                    "ok": True,
+                    "service": "BookCast",
+                    "alg": "HMAC-SHA256",
+                    "proof": identity_proof(expected, "server", nonce),
+                    "agentProof": identity_proof(expected, "agent", nonce),
+                })
                 return
 
             err = self._authorize()
@@ -2117,6 +2192,17 @@ def stdio_handle_line(line: str, local_fallback: bool) -> Optional[Dict[str, Any
         return resp
 
     status, body = proxy_to_live_mcp(line)
+    if status == LIVE_IDENTITY_FAILED:
+        # Never fall back to local execution here: something is listening, it just is not a
+        # BookCast that holds this token.
+        return _rpc_error(
+            req.get("id"),
+            RPC_ERROR_LIVE_IDENTITY,
+            f"bookcast_identity_unverified: {live_base_url()} did not prove it holds the configured token, "
+            "so the token was not sent. Check BOOKCAST_AGENT_TOKEN / BOOKCAST_TOKEN; if they are right, "
+            "another program may be listening on BookCast's port.",
+            {"url": live_base_url() + "/mcp", "reason": body[:300]},
+        )
     if status is not None:
         return relay_live_response(status, body, req)
 
@@ -2590,7 +2676,7 @@ def run_self_test() -> int:
                                 "https://example.com/?x=1", "https://example.com:99999"):
                     _assert(validate_live_url(bad_url) is not None, f"BOOKCAST_URL rejected: {bad_url}")
 
-                saved_env = {k: os.environ.get(k) for k in ("BOOKCAST_URL", "BOOKCAST_OFFLINE", "BOOKCAST_AGENT_TOKEN", "BOOKCAST_TOKEN", "BOOKCAST_PORT", "BOOKCAST_LOCAL_FALLBACK", "BOOKCAST_ALLOW_INSECURE_URL")}
+                saved_env = {k: os.environ.get(k) for k in ("BOOKCAST_URL", "BOOKCAST_OFFLINE", "BOOKCAST_AGENT_TOKEN", "BOOKCAST_TOKEN", "BOOKCAST_PORT", "BOOKCAST_LOCAL_FALLBACK", "BOOKCAST_ALLOW_INSECURE_URL", "BOOKCAST_SKIP_IDENTITY_CHECK")}
                 try:
                     for k in saved_env:
                         os.environ.pop(k, None)
@@ -2643,19 +2729,91 @@ def run_self_test() -> int:
                     os.environ.pop("BOOKCAST_OFFLINE", None)
                     os.environ.pop("BOOKCAST_PORT", None)
 
-                    # Live server HTTP errors become JSON-RPC errors with the request id
+                    # Server identity: the proof format matches the Swift server's test vectors
+                    vector_nonce = "00112233445566778899aabbccddeeff"
+                    _assert(
+                        identity_proof("example-token-0123456789", "server", vector_nonce) == "f5cdceae04f8c094e486b3f6387853dbd2b8cd470493ee78595219dac9d5c0da"
+                        and identity_proof("example-token-0123456789", "agent", vector_nonce) == "298eff0dfc134b88fe3c0df644bc3058a902a8c7541e5a9d6290a1757f4248c3",
+                        "identity proofs match the shared Swift/Python vectors",
+                    )
+                    _assert(
+                        is_valid_identity_nonce(vector_nonce) and not is_valid_identity_nonce(vector_nonce[:31])
+                        and not is_valid_identity_nonce(vector_nonce.upper()),
+                        "identity nonces must be 32-128 lower-case hex characters",
+                    )
+
+                    # A token the server cannot prove it holds is never sent (wrong token or impostor)
                     os.environ["BOOKCAST_URL"] = base
                     # (BOOKCAST_TOKEN: this in-process server keeps expecting agent_remote_token)
                     os.environ["BOOKCAST_TOKEN"] = "wrong-token"
                     wrapped = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": "req-77", "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), False)
                     _assert(
                         wrapped is not None and wrapped.get("jsonrpc") == "2.0" and wrapped.get("id") == "req-77"
-                        and wrapped["error"]["code"] == RPC_ERROR_LIVE_HTTP and wrapped["error"]["data"]["http_status"] == 401
-                        and wrapped["error"]["data"]["error"] == "invalid_bearer_token",
+                        and wrapped["error"]["code"] == RPC_ERROR_LIVE_IDENTITY,
+                        "a server that cannot prove it holds the token gets a JSON-RPC identity error",
+                    )
+                    _assert("wrong-token" not in json.dumps(wrapped), "identity errors never echo the Bearer token")
+                    # With the check skipped (old BookCast builds), HTTP errors are relayed as before
+                    os.environ["BOOKCAST_SKIP_IDENTITY_CHECK"] = "1"
+                    relayed = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": "req-79", "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), False)
+                    _assert(
+                        relayed is not None and relayed.get("id") == "req-79"
+                        and relayed["error"]["code"] == RPC_ERROR_LIVE_HTTP and relayed["error"]["data"]["http_status"] == 401
+                        and relayed["error"]["data"]["error"] == "invalid_bearer_token",
                         "HTTP 401 from the live server is relayed as a JSON-RPC error",
                     )
-                    _assert("wrong-token" not in json.dumps(wrapped), "relayed errors never echo the Bearer token")
+                    _assert("wrong-token" not in json.dumps(relayed), "relayed errors never echo the Bearer token")
+                    os.environ.pop("BOOKCAST_SKIP_IDENTITY_CHECK", None)
                     os.environ.pop("BOOKCAST_TOKEN", None)
+
+                    # An impostor on the port (bogus proof, or no /api/identity) never sees the token
+                    impostor_auth: List[str] = []
+
+                    class _ImpostorHandler(http.server.BaseHTTPRequestHandler):
+                        bogus_proof = True
+
+                        def log_message(self, format: str, *args: Any) -> None:
+                            return
+
+                        def _reply(self, code: int, payload: Dict[str, Any]) -> None:
+                            impostor_auth.append(self.headers.get("Authorization") or "")
+                            data = json.dumps(payload).encode("utf-8")
+                            self.send_response(code)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            self.wfile.write(data)
+
+                        def do_GET(self) -> None:
+                            if self.path.startswith("/api/identity") and type(self).bogus_proof:
+                                self._reply(200, {"ok": True, "proof": "00" * 32, "agentProof": "11" * 32})
+                            else:
+                                self._reply(404, {"ok": False})
+
+                        def do_POST(self) -> None:
+                            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                            self._reply(200, {"jsonrpc": "2.0", "id": 80, "result": {"content": [], "isError": False}})
+
+                    impostor = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ImpostorHandler)
+                    impostor_thread = threading.Thread(target=impostor.serve_forever, daemon=True)
+                    impostor_thread.start()
+                    try:
+                        os.environ["BOOKCAST_URL"] = f"http://127.0.0.1:{impostor.server_address[1]}"
+                        os.environ["BOOKCAST_AGENT_TOKEN"] = "impostor-must-not-see-this"
+                        for bogus in (True, False):
+                            _ImpostorHandler.bogus_proof = bogus
+                            impostor_auth.clear()
+                            fooled = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 80, "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), True)
+                            _assert(
+                                fooled is not None and fooled["error"]["code"] == RPC_ERROR_LIVE_IDENTITY
+                                and not any(impostor_auth),
+                                "impostor listener " + ("with a bogus proof" if bogus else "without /api/identity") + " never receives the token",
+                            )
+                    finally:
+                        impostor.shutdown()
+                        impostor.server_close()
+                        os.environ.pop("BOOKCAST_AGENT_TOKEN", None)
+                        os.environ["BOOKCAST_URL"] = base
                     os.environ["BOOKCAST_AGENT_TOKEN"] = "super-secret-test-token-12345"
                     proxied = stdio_handle_line(json.dumps({"jsonrpc": "2.0", "id": 78, "method": "tools/call", "params": {"name": "bookcast_status", "arguments": {}}}), False)
                     _assert(
