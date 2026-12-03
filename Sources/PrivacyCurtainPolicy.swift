@@ -24,8 +24,9 @@ enum PrivacyCurtainDisconnectPolicy {
     }
 
     /// Whether to lock the session when the grace period ends. `armedGeneration` is the value
-    /// the grace timer captured; `currentGeneration` changes whenever a viewer connects or the
-    /// curtain is switched, which cancels a pending lock.
+    /// the grace timer captured; `currentGeneration` changes whenever a viewer connects or a
+    /// newer hold starts, which cancels a pending lock. A curtain switched off during the grace
+    /// period is caught by `curtainActive`.
     static func shouldLockWhenGraceEnds(
         curtainActive: Bool,
         remainingViewers: Int,
