@@ -709,10 +709,11 @@ final class BookCastConfigStore: @unchecked Sendable {
         let generated = AuthTokenFile.generate()
         do {
             try AuthTokenFile.store(generated, to: url)
-            fputs("[BookCast] Generated new 256-bit auth token at \(display) (mode 0600)\n", stderr)
         } catch {
-            fputs("[BookCast] WARNING: could not save the new auth token to \(display) (\(error)); it is valid until BookCast quits\n", stderr)
+            fputs("[BookCast] ERROR: could not save the new auth token to \(display) (\(error)); it is held in memory only, and a new one is made at every launch until the file can be written\n", stderr)
+            return ResolvedToken(value: generated, source: "in memory only (could not write \(display))")
         }
+        fputs("[BookCast] Generated new 256-bit auth token at \(display) (mode 0600)\n", stderr)
         return ResolvedToken(value: generated, source: "\(display) (auto-generated)")
     }
 

@@ -111,6 +111,17 @@ final class TokenStoreTests: XCTestCase {
         XCTAssertEqual(try store.loadOrCreateAuthToken().value, resolved.value, "the second run reads the same token")
     }
 
+    func testAServerTokenThatCannotBeSavedIsReportedAsInMemory() throws {
+        // A regular file where the credentials directory should be makes every write fail
+        let blocker = scratch.url.appendingPathComponent("not-a-directory")
+        try Data("x".utf8).write(to: blocker)
+        let store = BookCastConfigStore(configURL: configURL, credentialsDirectory: blocker.appendingPathComponent("bookcast", isDirectory: true))
+        let resolved = try store.loadOrCreateAuthToken()
+        XCTAssertEqual(resolved.value.count, 64)
+        XCTAssertTrue(resolved.source.hasPrefix("in memory only"), "the source must not claim the token file: \(resolved.source)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.tokenFileURL(.server).path))
+    }
+
     func testTheLegacySharedTokenFileIsNotRead() throws {
         let legacy = scratch.url.appendingPathComponent("antigravity-mesh/token")
         try writeSecret(strongToken, to: legacy, mode: 0o600)
