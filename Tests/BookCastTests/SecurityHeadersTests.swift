@@ -24,6 +24,13 @@ final class SecurityHeadersTests: XCTestCase {
         XCTAssertEqual(headers["Cross-Origin-Opener-Policy"], "same-origin")
     }
 
+    func testPwaLoginOnlyDeletesTheLegacyTokenCookie() {
+        let cookie = BookCastServer.legacyTokenCookieDeletion
+        XCTAssertTrue(cookie.hasPrefix("bookcast_token=;"), "the value is empty: no token is ever put in a cookie")
+        XCTAssertTrue(cookie.contains("Max-Age=0"))
+        XCTAssertTrue(cookie.contains("Path=/"), "same path as the cookie earlier builds set, or the browser keeps it")
+    }
+
     func testConnectSrcNamesTheRequestHostsWebSocketOrigin() {
         let csp = directives(BookCastServer.staticSecurityHeaders(host: "Mac.example-tailnet.ts.net:8444"))
         XCTAssertEqual(csp["connect-src"], "'self' ws://mac.example-tailnet.ts.net:8444 wss://mac.example-tailnet.ts.net:8444")

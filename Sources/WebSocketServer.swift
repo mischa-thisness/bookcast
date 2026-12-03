@@ -891,24 +891,21 @@ final class BookCastServer: @unchecked Sendable {
         BookCastAgentServer.constantTimeEquals(a, b)
     }
 
-    /// Credential from `Authorization: Bearer` or (when `allowCookie`) the `bookcast_token` cookie.
-    /// Never from the URL: query strings end up in browser history, proxy logs and referrers.
-    /// The cookie is ambient (the browser attaches it to requests any same-site page makes), so
-    /// routes that grant control over the Mac do not accept it.
-    private func extractToken(headers: [String: String], allowCookie: Bool = true) -> String {
+    /// Credential from `Authorization: Bearer` only. Never from the URL (query strings end up in
+    /// browser history, proxy logs and referrers) and never from a cookie: cookies are scoped by
+    /// host, not port, so every other service on the same host name would receive it, and the
+    /// browser attaches it to requests any same-site page makes.
+    private func extractToken(headers: [String: String]) -> String {
         if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
             return String(auth.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if allowCookie, let cookie = headers["cookie"] {
-            for part in cookie.split(separator: ";") {
-                let kv = part.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
-                if kv.count == 2 && kv[0] == "bookcast_token" {
-                    return String(kv[1])
-                }
-            }
-        }
         return ""
     }
+
+    /// Sent by POST /api/auth: deletes the `bookcast_token` cookie that earlier builds set to the
+    /// raw token (which the browser sent to every service on the host name). No cookie is issued
+    /// any more; the PWA sends the token itself, in the WebSocket login message.
+    static let legacyTokenCookieDeletion = "bookcast_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"
 
     private enum TokenCheck {
         case valid
@@ -1097,9 +1094,9 @@ final class BookCastServer: @unchecked Sendable {
             }
             // Scripts may log in with a Bearer header; the PWA logs in with its first message
             // (WebSocketAuth). Never from the URL (query strings end up in history and logs) and
-            // never from the cookie (a same-site page could otherwise open a privileged socket).
+            // never from a cookie (a same-site page could otherwise open a privileged socket).
             var preAuthenticated = false
-            let bearer = extractToken(headers: headers, allowCookie: false)
+            let bearer = extractToken(headers: headers)
             if !bearer.isEmpty {
                 switch checkServerToken(bearer) {
                 case .valid:
@@ -1192,7 +1189,7 @@ final class BookCastServer: @unchecked Sendable {
             if let obj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any], let t = obj["token"] as? String {
                 supplied = t.trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
-                supplied = extractToken(headers: headers, allowCookie: false)
+                supplied = extractToken(headers: headers)
             }
             switch checkServerToken(supplied) {
             case .valid:
@@ -1204,8 +1201,8 @@ final class BookCastServer: @unchecked Sendable {
                 sendHTTPError(session, code: 429, error: "too_many_failed_attempts")
                 return
             }
-            let cookie = "bookcast_token=\(token); Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=2592000"
-            sendHTTP(session, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8), extraHeaders: ["Set-Cookie": cookie, "Cache-Control": "no-store"])
+            // Validates the token only; no cookie (see legacyTokenCookieDeletion)
+            sendHTTP(session, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8), extraHeaders: ["Set-Cookie": Self.legacyTokenCookieDeletion, "Cache-Control": "no-store"])
             return
         }
 
