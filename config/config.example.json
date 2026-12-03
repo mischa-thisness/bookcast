@@ -12,6 +12,7 @@
   "adaptive_bitrate": true,
   "default_virtual_display_profile": "phone",
   "displayplacer_path": "",
+  "displayplacer_allow_user_writable": false,
   "display_presets": {
     "phone": {
       "description": "Mobile-friendly HiDPI 1080p @ 120Hz preset (fill in your persistent screen IDs from `displayplacer list`)",

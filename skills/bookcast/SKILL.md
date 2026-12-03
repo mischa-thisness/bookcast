@@ -28,7 +28,7 @@ Use this skill whenever the user wants to inspect, prepare, optimize, or control
 - **Black out physical monitors privately:** `bookcast_privacy_curtain(action="enable")` (excluded from `ScreenCaptureKit` via `sharingType = .none`)
 - **Wake Mac / prevent sleep:** `bookcast_awake(action="wake" | "keep_awake_on" | "keep_awake_off")`
 - **Clipboard sync:** `bookcast_clipboard(action="get" | "set", text="...")`
-- **Read/update persistent defaults:** `bookcast_config(action="get" | "set", ...)` (host name and default encoder settings only; guardrail keys and `displayplacer_path` are read-only)
+- **Read/update persistent defaults:** `bookcast_config(action="get" | "set", ...)` (host name and default encoder settings only; guardrail keys, `displayplacer_path`, and `displayplacer_allow_user_writable` are read-only)
 
 ## Safety Guardrails
 

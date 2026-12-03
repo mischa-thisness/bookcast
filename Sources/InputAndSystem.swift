@@ -328,6 +328,7 @@ final class InputAndSystem: @unchecked Sendable {
                 "installed": false,
                 "path": "",
                 "custom_path_ignored": resolution.ignoredCustomPath,
+                "untrusted_paths": resolution.untrustedPaths,
                 "persistent_ids": [] as [String],
                 "configured_presets": Array(BookCastConfigStore.shared.displayPresets().keys).sorted(),
             ]
@@ -391,8 +392,12 @@ final class InputAndSystem: @unchecked Sendable {
     /// Only saved presets run: there is no caller-supplied argument override, and stored arguments are
     /// re-validated against the displayplacer grammar before anything is executed.
     func applyDisplayPreset(_ preset: String) -> (Bool, String) {
-        let bin = BookCastConfigStore.shared.displayplacerPath()
+        let resolution = BookCastConfigStore.shared.resolveDisplayplacer()
+        let bin = resolution.path
         guard !bin.isEmpty else {
+            if !resolution.untrustedPaths.isEmpty {
+                return (false, "displayplacer at \(resolution.untrustedPaths.joined(separator: ", ")) is in a user-writable location and was not run. To allow it, set \"displayplacer_allow_user_writable\": true in ~/.config/bookcast/config.json on the Mac.")
+            }
             return (false, "displayplacer not found in a supported location (\(BookCastConfigStore.displayplacerAllowedPaths.joined(separator: ", "))); install via 'brew install displayplacer'")
         }
 

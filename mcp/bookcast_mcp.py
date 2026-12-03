@@ -31,8 +31,8 @@ import json
 import os
 import platform
 import re
-import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -64,6 +64,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "adaptive_bitrate": True,
     "default_virtual_display_profile": "phone",
     "displayplacer_path": "",
+    "displayplacer_allow_user_writable": False,
     "display_presets": {
         "phone": {
             "description": "Mobile-friendly HiDPI 1080p @ 120Hz preset",
@@ -463,8 +464,46 @@ def validate_displayplacer_args(args: Any) -> Optional[str]:
     return None
 
 
-def resolve_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, bool]:
-    """Return (path, ignored_custom_path). Only allow-listed locations are ever returned."""
+def is_protected_helper_path(path: str) -> bool:
+    """True when path, the file it links to, and every directory above either are owned by root and
+    not writable by group or others, so same-user software cannot swap the helper (a child process
+    inherits BookCast's macOS privacy grants). Always False off POSIX. Mirrors
+    BookCastConfigStore.isProtectedHelperPath in Swift."""
+    if os.name != "posix" or not path.startswith("/"):
+        return False
+    items: List[str] = []
+    for start in (path, os.path.realpath(path)):
+        current = start
+        while True:
+            if current not in items:
+                items.append(current)
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+    for item in items:
+        try:
+            st = os.lstat(item)
+        except OSError:
+            return False
+        if st.st_uid != 0:
+            return False
+        if not stat.S_ISLNK(st.st_mode) and (st.st_mode & 0o022):
+            return False
+    return True
+
+
+def is_user_writable_displayplacer_allowed(cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """Owner opt-in (config file only, read-only through the agent API) to run a displayplacer from
+    a user-writable location such as a Homebrew prefix. Off by default."""
+    c = cfg if cfg is not None else load_config()
+    return c.get("displayplacer_allow_user_writable") is True
+
+
+def resolve_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, bool, List[str]]:
+    """Return (path, ignored_custom_path, untrusted_paths). Only allow-listed locations are ever
+    returned, and only when protected (root-owned, not group/other-writable) unless the owner set
+    displayplacer_allow_user_writable. untrusted_paths lists installed copies skipped for that."""
     requested: List[str] = []
     env = os.environ.get("DISPLAYPLACER_BIN", "").strip()
     if env:
@@ -474,8 +513,17 @@ def resolve_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, bo
     if custom:
         requested.append(os.path.expanduser(custom))
 
+    allow_user_writable = is_user_writable_displayplacer_allowed(c)
+    untrusted: List[str] = []
+
     def _usable(path: str) -> bool:
-        return os.path.isfile(path) and os.access(path, os.X_OK)
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            return False
+        if allow_user_writable or is_protected_helper_path(path):
+            return True
+        if path not in untrusted:
+            untrusted.append(path)
+        return False
 
     ignored = False
     resolved = ""
@@ -490,7 +538,7 @@ def resolve_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, bo
             if _usable(candidate):
                 resolved = candidate
                 break
-    return resolved, ignored
+    return resolved, ignored, untrusted
 
 
 def find_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> str:
@@ -500,12 +548,13 @@ def find_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> str:
 def inspect_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     c = cfg if cfg is not None else load_config()
     presets = c.get("display_presets") if isinstance(c.get("display_presets"), dict) else {}
-    bin_path, ignored_custom = resolve_displayplacer(c)
+    bin_path, ignored_custom, untrusted = resolve_displayplacer(c)
     if not bin_path:
         return {
             "installed": False,
             "path": "",
             "custom_path_ignored": ignored_custom,
+            "untrusted_paths": untrusted,
             "persistent_ids": [],
             "configured_presets": sorted(presets.keys()),
         }
@@ -532,17 +581,52 @@ def inspect_displayplacer(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     }
 
 
+TAILSCALE_APP_BUNDLE = "/Applications/Tailscale.app"
+TAILSCALE_APP_EXECUTABLE = TAILSCALE_APP_BUNDLE + "/Contents/MacOS/Tailscale"
+# Code requirement for the Tailscale app: Apple-issued certificate for Tailscale Inc. (team W5364U7YZB).
+TAILSCALE_CODE_REQUIREMENT = 'anchor apple generic and certificate leaf[subject.OU] = "W5364U7YZB"'
+
+
+def tailscale_cli_candidates() -> List[str]:
+    """Fixed, non-PATH locations of the Tailscale CLI. On macOS only the signed app bundle is used:
+    Homebrew prefixes and ~/.local/bin are user-writable."""
+    if sys.platform == "darwin":
+        return [TAILSCALE_APP_EXECUTABLE]
+    if os.name == "nt":
+        program_files = os.environ.get("ProgramFiles", "").strip()
+        return [os.path.join(program_files, "Tailscale", "tailscale.exe")] if program_files else []
+    return ["/usr/bin/tailscale", "/usr/sbin/tailscale"]
+
+
+def verify_tailscale_cli(path: str) -> bool:
+    """macOS: the app bundle's code signature must satisfy TAILSCALE_CODE_REQUIREMENT. Other POSIX:
+    the binary must sit in a root-owned, non-writable location. Windows: Program Files only."""
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/codesign", "--verify", "-R", "=" + TAILSCALE_CODE_REQUIREMENT, TAILSCALE_APP_BUNDLE],
+                capture_output=True, text=True, timeout=5,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
+    if os.name == "posix":
+        return is_protected_helper_path(path)
+    return True
+
+
 def probe_tailscale(port: int) -> Dict[str, Any]:
-    candidates = [
-        shutil.which("tailscale") or "",
-        "/opt/homebrew/bin/tailscale",
-        "/usr/local/bin/tailscale",
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        str(Path.home() / ".local" / "bin" / "tailscale"),
-    ]
-    bin_path = next((c for c in candidates if c and os.path.isfile(c)), "")
+    bin_path = next((c for c in tailscale_cli_candidates() if c and os.path.isfile(c)), "")
     if not bin_path:
         return {"installed": False, "path": "", "serve_configured": False}
+    if not verify_tailscale_cli(bin_path):
+        return {
+            "installed": True,
+            "path": bin_path,
+            "serve_configured": False,
+            "signature_valid": False,
+            "error": "Tailscale binary failed its signature or ownership check; not executed.",
+        }
     try:
         proc = subprocess.run([bin_path, "serve", "status"], capture_output=True, text=True, timeout=3)
         out = (proc.stdout or "") + (proc.stderr or "")
@@ -551,10 +635,11 @@ def probe_tailscale(port: int) -> Dict[str, Any]:
             "installed": True,
             "path": bin_path,
             "serve_configured": configured,
+            "signature_valid": True,
             "exit_code": proc.returncode,
         }
     except Exception as e:
-        return {"installed": True, "path": bin_path, "serve_configured": False, "error": str(e)}
+        return {"installed": True, "path": bin_path, "serve_configured": False, "signature_valid": True, "error": str(e)}
 
 
 def detect_token_source() -> str:
@@ -727,7 +812,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "bookcast_config",
         "Read or Update BookCast Config",
-        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. agent_allow_input, agent_mcp_enabled, agent_remote_token and displayplacer_path are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
+        "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. agent_allow_input, agent_mcp_enabled, agent_remote_token, displayplacer_path and displayplacer_allow_user_writable are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
         {
             "action": _prop("string", "Config operation (default: get).", ["get", "set"]),
             "host_name": _prop("string", "Custom display hostname shown in PWA & status (blank = OS hostname)."),
@@ -879,7 +964,13 @@ def build_standalone_diagnostics() -> Dict[str, Any]:
     elif not health.get("reachable"):
         issues.append(f"BookCast.app is not currently responding on 127.0.0.1:{port}; start /Applications/BookCast.app for live capture and TCC checks.")
     if is_mac and not dp.get("installed"):
-        issues.append("displayplacer not installed (optional): install via 'brew install displayplacer'.")
+        if dp.get("untrusted_paths"):
+            issues.append(
+                "displayplacer found only in a user-writable location (" + ", ".join(dp["untrusted_paths"]) + "), so it is not run. "
+                "Set \"displayplacer_allow_user_writable\": true in ~/.config/bookcast/config.json on the Mac to use it anyway."
+            )
+        else:
+            issues.append("displayplacer not installed (optional): install via 'brew install displayplacer'.")
     return {
         "ok": True,
         "mode": "standalone_fallback",
@@ -952,7 +1043,7 @@ def build_openapi_schema(port: int) -> Dict[str, Any]:
             "/api/v1/encoder": {"get": {"summary": "Encoder and stream configuration"}},
             "/api/v1/config": {
                 "get": {"summary": "Sanitized ~/.config/bookcast/config.json (tokens redacted)"},
-                "post": {"summary": "Update host name and default encoder settings (guardrail keys and displayplacer_path are read-only)"},
+                "post": {"summary": "Update host name and default encoder settings (guardrail keys, displayplacer_path and displayplacer_allow_user_writable are read-only)"},
             },
             "/api/v1/diagnostics": {"get": {"summary": "Verify permissions, VideoToolbox, displayplacer, and Tailscale Serve"}},
             "/api/v1/events": {"get": {"summary": "Real-time Server-Sent Events (SSE) status stream"}},
@@ -1001,12 +1092,14 @@ def get_prompt_payload(name: str, args: Dict[str, Any]) -> Optional[Dict[str, An
 
 
 # Config keys the agent API (MCP tools and REST) may read but never write.
-# displayplacer_path selects what BookCast executes; the other three are the controls that restrain
+# displayplacer_path and displayplacer_allow_user_writable select what BookCast executes; the other
+# three are the controls that restrain
 # API callers (input opt-in, kill switch, credential), so the caller being restrained must not be
 # able to change them. They are set on the Mac only: by editing the config file or through the
 # BOOKCAST_AGENT_* environment variables.
 READ_ONLY_CONFIG_KEYS: Tuple[str, ...] = (
     "displayplacer_path",
+    "displayplacer_allow_user_writable",
     "agent_allow_input",
     "agent_mcp_enabled",
     "agent_remote_token",
@@ -1147,8 +1240,15 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
                 "hint": "action='apply' runs a saved preset by name only. Store display specs first with action='save', then apply the preset.",
             }
         if action == "apply" and platform.system() == "Darwin":
-            bin_path = find_displayplacer(cfg)
+            bin_path, _ignored, untrusted = resolve_displayplacer(cfg)
             if not bin_path:
+                if untrusted:
+                    return False, {
+                        "ok": False,
+                        "error": "displayplacer_untrusted_location",
+                        "untrusted_paths": untrusted,
+                        "hint": "displayplacer is in a user-writable location and was not run. To allow it, set \"displayplacer_allow_user_writable\": true in ~/.config/bookcast/config.json on the Mac.",
+                    }
                 return False, {"ok": False, "error": "displayplacer_not_found", "hint": "Install via 'brew install displayplacer' (supported locations: " + ", ".join(DISPLAYPLACER_ALLOWED_PATHS) + ")."}
             presets = cfg.get("display_presets") if isinstance(cfg.get("display_presets"), dict) else {}
             entry_cfg = presets.get(preset) if isinstance(presets.get(preset), dict) else {}
@@ -1757,13 +1857,35 @@ def run_self_test() -> int:
             orig_dp_env = os.environ.get("DISPLAYPLACER_BIN")
             try:
                 os.environ["DISPLAYPLACER_BIN"] = sys.executable
-                dp_path, dp_ignored = resolve_displayplacer({"displayplacer_path": sys.executable})
+                dp_path, dp_ignored, _dp_untrusted = resolve_displayplacer({"displayplacer_path": sys.executable})
                 _assert(dp_ignored and (dp_path == "" or dp_path in DISPLAYPLACER_ALLOWED_PATHS), "displayplacer path outside the allow-list is never resolved")
             finally:
                 if orig_dp_env is None:
                     os.environ.pop("DISPLAYPLACER_BIN", None)
                 else:
                     os.environ["DISPLAYPLACER_BIN"] = orig_dp_env
+
+            # Helpers in user-writable locations are not run unless the owner opts in on the Mac
+            optin_set = _call("bookcast_config", {"action": "set", "displayplacer_allow_user_writable": True})
+            _assert(optin_set["isError"] and optin_set["structuredContent"]["error"] == "read_only_config_key", "bookcast_config set displayplacer_allow_user_writable rejected as read-only")
+            _assert(load_config().get("displayplacer_allow_user_writable") is False, "user-writable displayplacer opt-in is off by default")
+            _assert(
+                is_user_writable_displayplacer_allowed({"displayplacer_allow_user_writable": True})
+                and not is_user_writable_displayplacer_allowed({"displayplacer_allow_user_writable": "true"}),
+                "user-writable displayplacer opt-in accepts only a JSON true",
+            )
+            user_file = Path(tmpdir) / "helper-probe"
+            user_file.write_text("#!/bin/sh\n", encoding="utf-8")
+            if os.name != "posix" or os.geteuid() != 0:
+                _assert(not is_protected_helper_path(str(user_file)), "a helper in a user-owned directory is not trusted")
+            if os.name == "posix":
+                _assert(is_protected_helper_path("/bin/sh") or not os.path.exists("/bin/sh"), "a root-owned system binary is trusted")
+            ts_candidates = tailscale_cli_candidates()
+            home = str(Path.home())
+            _assert(
+                all(c and not c.startswith(home) and ".local" not in c and "homebrew" not in c for c in ts_candidates),
+                "Tailscale CLI is only looked up at fixed system locations (no PATH, Homebrew or ~/.local)",
+            )
 
             # 4. Ephemeral Streamable HTTP server smoke test (port 0)
             sid = "selftest-" + uuid.uuid4().hex[:8]

@@ -58,6 +58,7 @@ final class BookCastConfigStore: @unchecked Sendable {
             "adaptive_bitrate": true,
             "default_virtual_display_profile": "phone",
             "displayplacer_path": "",
+            "displayplacer_allow_user_writable": false,
             "display_presets": [
                 "phone": [
                     "description": "Mobile-friendly HiDPI 1080p @ 120Hz preset",
@@ -261,10 +262,59 @@ final class BookCastConfigStore: @unchecked Sendable {
         "/usr/bin/displayplacer",
     ]
 
+    /// True when `path`, the file it links to, and every directory above either of them are owned
+    /// by root and not writable by group or others. A helper that passes cannot be swapped by
+    /// same-user software, so launching it does not lend BookCast's Screen Recording and
+    /// Accessibility grants to code the user never approved.
+    static func isProtectedHelperPath(_ path: String) -> Bool {
+        guard path.hasPrefix("/") else { return false }
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        var items: [String] = []
+        for start in [path, resolved] {
+            var current = start
+            while true {
+                if !items.contains(current) { items.append(current) }
+                if current == "/" { break }
+                let parent = (current as NSString).deletingLastPathComponent
+                current = parent.isEmpty ? "/" : parent
+            }
+        }
+        let fm = FileManager.default
+        for item in items {
+            guard let attrs = try? fm.attributesOfItem(atPath: item),
+                  let owner = (attrs[.ownerAccountID] as? NSNumber)?.intValue,
+                  let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue else {
+                return false
+            }
+            let isSymlink = (attrs[.type] as? FileAttributeType) == .typeSymbolicLink
+            // A symlink's own mode bits are not used for access checks; its directory is checked
+            if owner != 0 || (!isSymlink && (perms & 0o022) != 0) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Owner opt-in (config file only, read-only through the agent API) to launch a displayplacer
+    /// that lives in a user-writable location such as a Homebrew prefix. Off by default.
+    func isUserWritableDisplayplacerAllowed() -> Bool {
+        (loadRaw()["displayplacer_allow_user_writable"] as? Bool) ?? false
+    }
+
     /// Resolves the displayplacer binary. `ignoredCustomPath` is true when `DISPLAYPLACER_BIN`
     /// or `displayplacer_path` names a location outside the allow-list (it is then not used).
-    func resolveDisplayplacer() -> (path: String, ignoredCustomPath: Bool) {
+    /// `untrustedPaths` lists installed copies that were skipped because their file or a parent
+    /// directory is user-writable and `displayplacer_allow_user_writable` is not set.
+    func resolveDisplayplacer() -> (path: String, ignoredCustomPath: Bool, untrustedPaths: [String]) {
         let fm = FileManager.default
+        let allowUserWritable = isUserWritableDisplayplacerAllowed()
+        var untrusted: [String] = []
+        func usable(_ candidate: String) -> Bool {
+            guard fm.isExecutableFile(atPath: candidate) else { return false }
+            if allowUserWritable || Self.isProtectedHelperPath(candidate) { return true }
+            if !untrusted.contains(candidate) { untrusted.append(candidate) }
+            return false
+        }
         var requested: [String] = []
         if let env = ProcessInfo.processInfo.environment["DISPLAYPLACER_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !env.isEmpty {
@@ -282,17 +332,38 @@ final class BookCastConfigStore: @unchecked Sendable {
                 ignored = true
                 continue
             }
-            if resolved.isEmpty, fm.isExecutableFile(atPath: candidate) {
+            if resolved.isEmpty, usable(candidate) {
                 resolved = candidate
             }
         }
         if resolved.isEmpty {
-            for path in Self.displayplacerAllowedPaths where fm.isExecutableFile(atPath: path) {
+            for path in Self.displayplacerAllowedPaths where usable(path) {
                 resolved = path
                 break
             }
         }
-        return (resolved, ignored)
+        return (resolved, ignored, untrusted)
+    }
+
+    /// Tailscale's CLI is only run from the app bundle, and only when its code signature is valid
+    /// and issued to Tailscale Inc. (Apple team W5364U7YZB). Homebrew or `~/.local/bin` copies are
+    /// user-writable and are never executed.
+    static let tailscaleAppExecutable = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    static let tailscaleCodeRequirement = "anchor apple generic and certificate leaf[subject.OU] = \"W5364U7YZB\""
+
+    /// Validates the code signature of the bundle or binary at `path` against a code requirement.
+    static func satisfiesCodeRequirement(path: String, requirement: String) -> Bool {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, SecCSFlags(), &staticCode) == errSecSuccess,
+              let code = staticCode else {
+            return false
+        }
+        var parsed: SecRequirement?
+        guard SecRequirementCreateWithString(requirement as CFString, SecCSFlags(), &parsed) == errSecSuccess,
+              let req = parsed else {
+            return false
+        }
+        return SecStaticCodeCheckValidity(code, SecCSFlags(), req) == errSecSuccess
     }
 
     func displayplacerPath() -> String {

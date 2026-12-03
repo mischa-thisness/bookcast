@@ -206,10 +206,11 @@ final class AgentGuardrailTests: XCTestCase {
     func testGuardrailKeysAreReadOnlyThroughTheAPI() throws {
         XCTAssertEqual(
             Set(BookCastAgentServer.readOnlyConfigKeys),
-            ["displayplacer_path", "agent_allow_input", "agent_mcp_enabled", "agent_remote_token"]
+            ["displayplacer_path", "displayplacer_allow_user_writable", "agent_allow_input", "agent_mcp_enabled", "agent_remote_token"]
         )
         let values: [String: Any] = [
             "displayplacer_path": "/bin/sh",
+            "displayplacer_allow_user_writable": true,
             "agent_allow_input": true,
             "agent_mcp_enabled": false,
             "agent_remote_token": "attacker-chosen",

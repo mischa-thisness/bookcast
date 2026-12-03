@@ -114,7 +114,7 @@ python3 mcp/bookcast_mcp.py --print-config [http|stdio|claude|cursor|antigravity
 | `bookcast_awake` | No | `wake` (`caffeinate -u -t 5`), `keep_awake_on`, `keep_awake_off` (`caffeinate -d -i`), `status` |
 | `bookcast_clipboard` | No | `get` or `set` host macOS `NSPasteboard` clipboard text |
 | `bookcast_input` | No *(Opt-In)* | Inject `move`, `click`, `scroll`, `key`, `combo`, `text` via `CGEvent` — **disabled unless the owner sets `agent_allow_input: true` on the Mac (default `false`, not changeable through the API)**; each call also passes `confirm: true` as an acknowledgement |
-| `bookcast_config` | No | `get` (tokens redacted) or `set` host name and default codec/fps/bitrate (`agent_allow_input`, `agent_mcp_enabled`, `agent_remote_token`, and `displayplacer_path` are read-only through the API) |
+| `bookcast_config` | No | `get` (tokens redacted) or `set` host name and default codec/fps/bitrate (`agent_allow_input`, `agent_mcp_enabled`, `agent_remote_token`, `displayplacer_path`, and `displayplacer_allow_user_writable` are read-only through the API) |
 | `bookcast_diagnostics` | Yes | Verify Screen Recording, Accessibility, VideoToolbox H.264/HEVC, `CGVirtualDisplay`, `displayplacer`, and `tailscale serve` |
 
 - **4 Live Resources (`resources/read`):** `bookcast://status`, `bookcast://displays`, `bookcast://encoder`, `bookcast://config` *(tokens redacted)*.
@@ -277,6 +277,7 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/book
   "adaptive_bitrate": true,
   "default_virtual_display_profile": "phone",
   "displayplacer_path": "",
+  "displayplacer_allow_user_writable": false,
   "display_presets": {
     "phone": {
       "description": "Mobile-friendly HiDPI 1080p @ 120Hz",
@@ -301,6 +302,8 @@ Run `displayplacer list` on your Mac to inspect your persistent screen IDs and c
 Preset arguments are validated before they are saved and again before they run: each entry must be a single display spec that starts with `id:` and contains only the `displayplacer` tokens `id`, `res`, `hz`, `color_depth`, `enabled`, `scaling`, `origin`, `degree`, `mode`, and `quiet`. Anything else is rejected (`invalid_preset_args`), and `apply` runs saved presets only.
 
 `displayplacer` itself is launched only from a fixed list of install locations: `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`, or `/usr/bin`. The `displayplacer_path` key (and the `DISPLAYPLACER_BIN` environment variable) can select one of these locations but cannot point anywhere else, and the key cannot be changed through MCP or REST.
+
+BookCast also refuses to run a `displayplacer` whose file or any parent directory is user-writable, because a program it launches inherits its Screen Recording and Accessibility permissions. A Homebrew install (`/opt/homebrew/bin`, or `/usr/local/bin` on Intel) is user-writable, so after upgrading, presets fail with a hint until you opt in on the Mac by adding `"displayplacer_allow_user_writable": true` to `~/.config/bookcast/config.json` (this key is read-only through MCP/REST). MacPorts (`/opt/local/bin`) and `/usr/bin` installs are root-owned and work without the opt-in. The Tailscale probe in diagnostics runs only `/Applications/Tailscale.app` after checking that its code signature belongs to Tailscale Inc.; Homebrew and `~/.local/bin` copies of the `tailscale` CLI are not run.
 
 ### Environment Variables
 

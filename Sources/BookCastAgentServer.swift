@@ -830,12 +830,14 @@ final class BookCastAgentServer: @unchecked Sendable {
     }
 
     /// Config keys the agent API (MCP tools and REST) may read but never write.
-    /// `displayplacer_path` selects what BookCast executes; the other three are the controls that
+    /// `displayplacer_path` and `displayplacer_allow_user_writable` select what BookCast executes;
+    /// the other three are the controls that
     /// restrain API callers (input opt-in, kill switch, credential), so the caller being restrained
     /// must not be able to change them. They are set on the Mac only: by editing the config file or
     /// through the BOOKCAST_AGENT_* environment variables.
     static let readOnlyConfigKeys: [String] = [
         "displayplacer_path",
+        "displayplacer_allow_user_writable",
         "agent_allow_input",
         "agent_mcp_enabled",
         "agent_remote_token",
@@ -1052,15 +1054,23 @@ final class BookCastAgentServer: @unchecked Sendable {
         ]
     }
 
+    /// Probes `tailscale serve status` using only the signed Tailscale app bundle. CLI copies in
+    /// user-writable locations (Homebrew prefixes, ~/.local/bin) are never run: a child process
+    /// inherits BookCast's Screen Recording / Accessibility attribution.
     private func probeTailscaleServe() -> [String: Any] {
-        let candidates = [
-            "/opt/homebrew/bin/tailscale",
-            "/usr/local/bin/tailscale",
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/tailscale").path,
-        ]
-        guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+        let bin = BookCastConfigStore.tailscaleAppExecutable
+        guard FileManager.default.isExecutableFile(atPath: bin) else {
             return ["installed": false, "path": "", "serve_configured": false]
+        }
+        let bundle = "/Applications/Tailscale.app"
+        guard BookCastConfigStore.satisfiesCodeRequirement(path: bundle, requirement: BookCastConfigStore.tailscaleCodeRequirement) else {
+            return [
+                "installed": true,
+                "path": bin,
+                "serve_configured": false,
+                "signature_valid": false,
+                "error": "Tailscale.app code signature is invalid or not issued to Tailscale Inc.; not executed.",
+            ]
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
@@ -1078,10 +1088,11 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "installed": true,
                 "path": bin,
                 "serve_configured": configured,
+                "signature_valid": true,
                 "exit_code": Int(p.terminationStatus),
             ]
         } catch {
-            return ["installed": true, "path": bin, "serve_configured": false, "error": error.localizedDescription]
+            return ["installed": true, "path": bin, "serve_configured": false, "signature_valid": true, "error": error.localizedDescription]
         }
     }
 
@@ -1104,7 +1115,11 @@ final class BookCastAgentServer: @unchecked Sendable {
             issues.append("Hardware HEVC VideoToolbox unavailable; H.264 hardware encoding will be used.")
         }
         if (dp["installed"] as? Bool) != true {
-            issues.append("displayplacer not installed (optional): install via 'brew install displayplacer' for physical display presets.")
+            if let untrusted = dp["untrusted_paths"] as? [String], !untrusted.isEmpty {
+                issues.append("displayplacer found only in a user-writable location (\(untrusted.joined(separator: ", "))), so it is not run. Set \"displayplacer_allow_user_writable\": true in ~/.config/bookcast/config.json on the Mac to use it anyway.")
+            } else {
+                issues.append("displayplacer not installed (optional): install via 'brew install displayplacer' for physical display presets.")
+            }
         }
         if !indexPresent {
             issues.append("PWA index.html missing in resources directory: \(resourceDir.path)")
@@ -1213,7 +1228,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "/api/v1/encoder": ["get": ["summary": "Active VideoToolbox encoder and ScreenCaptureKit stream config"]],
                 "/api/v1/config": [
                     "get": ["summary": "Sanitized ~/.config/bookcast/config.json (tokens redacted)"],
-                    "post": ["summary": "Update host name and default encoder settings (guardrail keys and displayplacer_path are read-only)"],
+                    "post": ["summary": "Update host name and default encoder settings (guardrail keys, displayplacer_path and displayplacer_allow_user_writable are read-only)"],
                 ],
                 "/api/v1/diagnostics": ["get": ["summary": "Verify Screen Recording, Accessibility, VideoToolbox HEVC, displayplacer, and Tailscale Serve"]],
                 "/api/v1/events": ["get": ["summary": "Real-time Server-Sent Events (SSE) state stream"]],
@@ -1406,7 +1421,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         makeTool(
             "bookcast_config",
             title: "Read or Update BookCast Config",
-            description: "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. agent_allow_input, agent_mcp_enabled, agent_remote_token and displayplacer_path are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
+            description: "Read ~/.config/bookcast/config.json (all tokens strictly redacted) or update host display name and default encoder parameters. agent_allow_input, agent_mcp_enabled, agent_remote_token, displayplacer_path and displayplacer_allow_user_writable are read-only here: a 'set' that names them is rejected with read_only_config_key (edit the config file on the Mac).",
             properties: [
                 "action": prop("string", "Config operation (default: get).", enumVals: ["get", "set"]),
                 "host_name": prop("string", "Custom display hostname shown in PWA & status (blank = macOS localizedName)."),

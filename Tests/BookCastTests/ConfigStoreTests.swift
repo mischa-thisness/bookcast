@@ -279,6 +279,39 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertTrue(fromEnv.path.isEmpty || BookCastConfigStore.displayplacerAllowedPaths.contains(fromEnv.path))
     }
 
+    func testHelperTrustRequiresARootOwnedNonWritableLocation() throws {
+        XCTAssertTrue(BookCastConfigStore.isProtectedHelperPath("/bin/sh"), "SIP-protected system binaries are trusted")
+        let userOwned = scratch.url.appendingPathComponent("helper").path
+        FileManager.default.createFile(atPath: userOwned, contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o755])
+        XCTAssertFalse(BookCastConfigStore.isProtectedHelperPath(userOwned), "a binary in a user-owned directory is not trusted")
+        XCTAssertFalse(BookCastConfigStore.isProtectedHelperPath("relative/helper"))
+        XCTAssertFalse(BookCastConfigStore.isProtectedHelperPath("/nonexistent-bookcast-helper"))
+    }
+
+    func testUserWritableDisplayplacerOptInIsOffByDefault() throws {
+        XCTAssertFalse(makeStore().isUserWritableDisplayplacerAllowed())
+        try writeJSON(["displayplacer_allow_user_writable": "true"], to: configURL)
+        XCTAssertFalse(makeStore().isUserWritableDisplayplacerAllowed(), "only a JSON true opts in")
+        try writeJSON(["displayplacer_allow_user_writable": true], to: configURL)
+        XCTAssertTrue(makeStore().isUserWritableDisplayplacerAllowed())
+    }
+
+    func testResolvedDisplayplacerIsAlwaysTrustedOrOptedIn() {
+        let resolution = makeStore().resolveDisplayplacer()
+        if !resolution.path.isEmpty {
+            XCTAssertTrue(BookCastConfigStore.isProtectedHelperPath(resolution.path), "without the opt-in only protected locations resolve")
+        }
+        for path in resolution.untrustedPaths {
+            XCTAssertTrue(BookCastConfigStore.displayplacerAllowedPaths.contains(path))
+        }
+    }
+
+    func testTailscaleIsOnlyRunFromTheAppBundle() {
+        XCTAssertEqual(BookCastConfigStore.tailscaleAppExecutable, "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+        XCTAssertFalse(BookCastConfigStore.satisfiesCodeRequirement(path: "/bin/sh", requirement: BookCastConfigStore.tailscaleCodeRequirement),
+                       "an Apple system binary does not satisfy the Tailscale team requirement")
+    }
+
     func testNoCustomDisplayplacerPathMeansNothingWasIgnored() {
         XCTAssertFalse(makeStore().resolveDisplayplacer().ignoredCustomPath)
     }
