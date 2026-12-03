@@ -194,5 +194,6 @@ final class AgentAuthTests: XCTestCase {
 
         let stdio = BookCastAgentServer.formatMcpClientConfig(client: "stdio", port: 18790, token: "shown-token")
         XCTAssertFalse(stdio.contains("shown-token"), "the stdio proxy reads the credential itself")
+        XCTAssertTrue(stdio.contains("bookcast_mcp.py"))
     }
 }

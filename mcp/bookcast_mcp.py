@@ -1625,7 +1625,7 @@ def build_agent_manifest(port: int) -> Dict[str, Any]:
         "mcp": {
             "streamable_http": f"http://127.0.0.1:{port}/mcp",
             "transport": "streamable-http",
-            "stdio_command": ["python3", "mcp/bookcast_mcp.py"],
+            "stdio_command": ["python3", str(Path(__file__).resolve())],
             "enabled": is_agent_mcp_enabled(cfg),
             "protocols": sorted(SUPPORTED_PROTOCOLS),
         },

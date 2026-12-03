@@ -67,6 +67,10 @@ mkdir -p "${STAGE_APP}/Contents/MacOS" "${STAGE_APP}/Contents/Resources"
 cp "$OUT_BIN" "${STAGE_APP}/Contents/MacOS/BookCast"
 chmod +x "${STAGE_APP}/Contents/MacOS/BookCast"
 cp -R "${ROOT_DIR}/Resources/." "${STAGE_APP}/Contents/Resources/"
+# The stdio MCP proxy, so `BookCast --mcp-config stdio` can print a path that exists after install.
+# Not served over HTTP: only the PWA files have routes.
+mkdir -p "${STAGE_APP}/Contents/Resources/mcp"
+cp "${ROOT_DIR}/mcp/bookcast_mcp.py" "${STAGE_APP}/Contents/Resources/mcp/bookcast_mcp.py"
 
 sed "s|<string>dev.bookcast.app</string>|<string>${BUNDLE_ID}</string>|g" \
   "${ROOT_DIR}/macos/Info.plist" > "${STAGE_APP}/Contents/Info.plist"
@@ -93,7 +97,7 @@ if ! grep -Fxq "Identifier=${BUNDLE_ID}" <<<"$SIGN_INFO"; then
   echo "ERROR: ${STAGE_APP} is not signed with identifier ${BUNDLE_ID}" >&2
   exit 1
 fi
-for f in index.html app.js app.css stream-core.js manifest.webmanifest; do
+for f in index.html app.js app.css stream-core.js manifest.webmanifest mcp/bookcast_mcp.py; do
   if [[ ! -f "${STAGE_APP}/Contents/Resources/${f}" ]]; then
     echo "ERROR: ${STAGE_APP} is missing Resources/${f}" >&2
     exit 1

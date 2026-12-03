@@ -204,6 +204,25 @@ final class BookCastAgentServer: @unchecked Sendable {
     }
 
     /// Prints a ready-to-paste MCP client snippet. `token` nil emits a placeholder instead of the credential.
+    /// Absolute path of the stdio proxy script: the copy build.sh puts in the app bundle, else the
+    /// working copy next to a development binary (.build/BookCast) or in the current directory.
+    /// The repository-relative path is the last resort.
+    static func stdioScriptPath() -> String {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if Bundle.main.bundleURL.pathExtension == "app", let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent("mcp/bookcast_mcp.py"))
+        } else {
+            let execDir = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+            candidates.append(execDir.appendingPathComponent("../mcp/bookcast_mcp.py").standardizedFileURL)
+            candidates.append(URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("mcp/bookcast_mcp.py"))
+        }
+        for candidate in candidates where fm.fileExists(atPath: candidate.path) {
+            return candidate.path
+        }
+        return "mcp/bookcast_mcp.py"
+    }
+
     static func formatMcpClientConfig(client: String = "http", port: UInt16 = 18790, token: String? = nil) -> String {
         let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let url = "http://127.0.0.1:\(port)/mcp"
@@ -226,7 +245,7 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "mcpServers": [
                     "bookcast": [
                         "command": "python3",
-                        "args": ["mcp/bookcast_mcp.py"],
+                        "args": [stdioScriptPath()],
                     ]
                 ]
             ]
@@ -1398,7 +1417,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             "mcp": [
                 "streamable_http": "http://127.0.0.1:\(port)/mcp",
                 "transport": "streamable-http",
-                "stdio_command": ["python3", "mcp/bookcast_mcp.py"],
+                "stdio_command": ["python3", Self.stdioScriptPath()],
                 "enabled": BookCastConfigStore.shared.isAgentMcpEnabled(),
                 "protocols": Array(Self.supportedProtocols).sorted(),
             ],

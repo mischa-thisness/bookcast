@@ -2217,9 +2217,17 @@ final class BookCastServer: @unchecked Sendable {
         let sseList = Array(sseClients.values)
         clientsLock.unlock()
         guard !sseList.isEmpty else { return }
-        // A stream outlives the request that opened it: close those whose token was rotated out
+        // A stream outlives the request that opened it: close every stream once the kill switch
+        // is off, and those whose token was rotated out
+        let enabled = BookCastConfigStore.shared.isAgentMcpEnabled()
         let current = BookCastConfigStore.shared.agentCredential()?.value ?? ""
         for c in sseList {
+            guard enabled else {
+                fputs("[BookCast] Closing an SSE stream: agent_mcp_enabled is off\n", stderr)
+                removeClient(c)
+                c.conn.cancel()
+                continue
+            }
             guard constantTimeEquals(c.sseCredential, current) else {
                 fputs("[BookCast] Closing an SSE stream: its agent token is no longer valid\n", stderr)
                 removeClient(c)

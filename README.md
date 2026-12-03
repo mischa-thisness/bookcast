@@ -164,9 +164,11 @@ See [mcp/README.md](mcp/README.md) for full schemas, Bearer auth details, and se
 <!-- sovereign-studio:arch:start -->
 ## Architecture & Signal Flow
 
-<p align="center">
-  <img src="docs/assets/architecture.png" alt="BookCast Architecture & Signal Flow" width="100%" />
-</p>
+- **Host (`BookCast.app`, one process):** ScreenCaptureKit captures one display (physical or `CGVirtualDisplay`), VideoToolbox encodes H.264 or HEVC, and optional system audio is sent as 16-bit PCM. Frames are copied into WebSocket messages; there is no zero-copy path.
+- **Listener:** a single `Network.framework` HTTP/1.1 + WebSocket + SSE server on `127.0.0.1:<port>` serves the PWA, `/ws`, the embedded MCP endpoint and REST/SSE. It does not listen on the LAN; remote devices reach it through `tailscale serve` (or another HTTPS reverse proxy).
+- **Viewer (PWA):** decodes with WebCodecs and sends pointer, keyboard and clipboard commands back over the same WebSocket; BookCast injects them with `CGEvent`.
+- **Agents:** MCP (Streamable HTTP on `/mcp`, or stdio through `mcp/bookcast_mcp.py`), REST `/api/v1/*` and SSE `/api/v1/events`, all behind the agent token.
+- **Display layout:** `displayplacer` presets change the physical layout only when asked; an unsaved `desk` preset puts back the layout from before the first preset, and nothing is restored automatically on disconnect or quit.
 <!-- sovereign-studio:arch:end -->
 
 **Capture lifecycle.** Capture starts when the first viewer connects and stops when the last one leaves; capture an agent or the REST API started with no viewer connected stops by itself after 60 seconds. Starts, stops and setting changes run one at a time, so a quick connect-and-disconnect cannot leave the screen recording. If ScreenCaptureKit ends the stream (a display was unplugged or the Mac slept), BookCast restarts it with backoff while capture is wanted, and it also restarts when the captured display is removed, changes size, or a pinned virtual display appears. Choosing **Stop Sharing** in the macOS menu bar is honoured: capture stays off and viewers get a message until a viewer changes a stream setting or reconnects.
@@ -353,6 +355,13 @@ BookCast also refuses to run a `displayplacer` whose file or any parent director
 | `BOOKCAST_AGENT_MCP_ENABLED` | `true` | Override master kill switch for `/mcp`, `/api/v1/*`, `/openapi.json`, and `/.well-known/agent.json` |
 | `BOOKCAST_VIEW_ONLY` | `remote_view_only` in config (`false`) | Set to `true` to make PWA sessions view-only: the stream works, but mouse, keyboard, text, clipboard, display preset, virtual display, Privacy Curtain and keep-awake commands are refused. Read when a viewer connects; applies to every token holder |
 | `BOOKCAST_AGENT_ALLOW_INPUT` | `false` | Override opt-in gate for `bookcast_input` (set on the Mac; not changeable through the API) |
+| `BOOKCAST_AGENT_ALLOW_CLIPBOARD_READ` | `false` | Override opt-in gate for `bookcast_clipboard(action="get")` (set on the Mac; not changeable through the API) |
+| `BOOKCAST_BUNDLE_ID` | `bundle_id` in config | Bundle ID used by a development binary outside an app bundle (log subsystem, LaunchAgent label in messages) |
+| `DISPLAYPLACER_BIN` | `displayplacer_path` in config | Selects one of the allowed `displayplacer` locations (`/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`, `/usr/bin`) |
+
+`mcp/bookcast_mcp.py` also reads `BOOKCAST_URL` (remote BookCast to proxy to; `https://` unless loopback), `BOOKCAST_ALLOW_INSECURE_URL=1` (allow a plain `http://` remote URL), `BOOKCAST_SKIP_IDENTITY_CHECK=1` (skip the server identity proof for old builds), and `BOOKCAST_LOCAL_FALLBACK=1` / `BOOKCAST_OFFLINE=1` (use the local engine; see [mcp/README.md](mcp/README.md)).
+
+`scripts/build.sh` reads `BOOKCAST_SKIP_INSTALL=1` (build `.build/BookCast` only), `BOOKCAST_USE_SWIFTPM=1` (build through `Package.swift`), `BOOKCAST_ARCH` (default `arm64`), `BOOKCAST_SIGN_IDENTITY` (default `-`, ad hoc), `BOOKCAST_APP_BUNDLE` (default `/Applications/BookCast.app`), `BOOKCAST_BUNDLE_ID` (default `dev.bookcast.app`) and `BOOKCAST_LAUNCHD_LABEL` (LaunchAgent reloaded after install, default `dev.bookcast.app`).
 
 ---
 
@@ -363,7 +372,7 @@ BookCast also refuses to run a `displayplacer` whose file or any parent director
 - **Browser CSRF & DNS-Rebinding Defense:** All `/mcp`, `/openapi.json`, `/.well-known/agent.json`, `/api/v1/*`, and `/api/v1/events` routes reject any browser `Origin:` header or web-page fetch metadata (`Sec-Fetch-Site` other than `none`) with `403 Forbidden`, answer only to a `Host` of `127.0.0.1`, `localhost`, `[::1]` or a name matching `agent_allowed_hosts` (default `*.ts.net`), and emit `Cache-Control: no-store`.
 - **Bearer Token on Every Agent Request:** `/mcp`, `/openapi.json`, `/.well-known/agent.json`, `/api/v1/*`, and `/api/v1/events` require a constant-time-checked `Authorization: Bearer <agent token>` from every caller, whether it connects directly over loopback or through `tailscale serve` or another reverse proxy. The PWA token is not accepted there. Loopback is shared by all local users and processes, so it is not treated as trusted. Only `GET /health` is public, and it returns just `{"ok": true}`.
 - **Visible Sessions and an Audit Trail on the Mac:** A menu-bar item shows whether viewers are connected and from which address, and offers **Disconnect All Clients**, **Refuse New Viewers** and **Quit BookCast**. Viewer logins, refused logins, disconnects, state-changing PWA commands, agent tool calls and these owner actions are written to the macOS unified log (subsystem `dev.bookcast.app`, categories `session-audit` and `agent-audit`); typed, pasted or copied text is never logged. Review with `log show --predicate 'subsystem == "dev.bookcast.app"' --info --last 1d`.
-- **Opt-In Input & Kill Switch, Owner-Controlled:** `bookcast_input` is disabled by default (`agent_allow_input: false`); `agent_mcp_enabled: false` immediately disables all agent endpoints (`503`). Both settings, and `agent_remote_token`, are read-only through MCP and REST (`read_only_config_key`, HTTP `403`): change them by editing `~/.config/bookcast/config.json` on the Mac or with the `BOOKCAST_AGENT_*` environment variables. The `confirm: true` argument on `bookcast_input` is supplied by the caller, so treat it as an acknowledgement, not as a human approval.
+- **Opt-In Input & Kill Switch, Owner-Controlled:** `bookcast_input` is disabled by default (`agent_allow_input: false`); `agent_mcp_enabled: false` disables all agent endpoints (`503`) from the next request, and open `/api/v1/events` streams are closed within 15 seconds; `BOOKCAST_AGENT_MCP_ENABLED` overrides the config value. Both settings, and `agent_remote_token`, are read-only through MCP and REST (`read_only_config_key`, HTTP `403`): change them by editing `~/.config/bookcast/config.json` on the Mac or with the `BOOKCAST_AGENT_*` environment variables. The `confirm: true` argument on `bookcast_input` is supplied by the caller, so treat it as an acknowledgement, not as a human approval.
 
 See [SECURITY.md](SECURITY.md) for the complete security architecture.
 
