@@ -238,4 +238,74 @@ final class WebSocketFramingTests: XCTestCase {
         let frame = Data([0xC2, 0x01, 0xAB])
         XCTAssertEqual(WebSocketFraming.parseNextFrame(from: frame)?.opcode, 0x02)
     }
+
+    // MARK: - Fragmentation, Close echo and liveness
+
+    private func fragment(opcode: UInt8, _ text: String, final: Bool) -> WebSocketFraming.ParsedFrame {
+        var frame = clientFrame(opcode: opcode, payload: Data(text.utf8), maskKey: [1, 2, 3, 4])
+        if !final { frame[0] &= 0x7F }
+        guard case .frame(let parsed) = WebSocketFraming.readClientFrame(from: frame) else {
+            XCTFail("fragment must parse")
+            return WebSocketFraming.ParsedFrame(opcode: 0xF, payload: Data(), bytesConsumed: 0)
+        }
+        return parsed
+    }
+
+    func testFinBitIsReported() {
+        XCTAssertTrue(fragment(opcode: 0x01, "a", final: true).isFinal)
+        XCTAssertFalse(fragment(opcode: 0x01, "a", final: false).isFinal)
+        XCTAssertEqual(fragment(opcode: 0x00, "b", final: false).opcode, 0x00)
+    }
+
+    func testFragmentedTextIsReassembledAroundAPing() {
+        var assembler = WebSocketMessageAssembler()
+        guard case .pending = assembler.accept(fragment(opcode: 0x01, "{\"type\":", final: false)) else { return XCTFail("first fragment") }
+        XCTAssertTrue(assembler.isAssembling)
+        guard case .control(let op, let ping) = assembler.accept(fragment(opcode: 0x09, "p", final: true)) else { return XCTFail("ping between fragments") }
+        XCTAssertEqual(op, 0x09)
+        XCTAssertEqual(ping, Data("p".utf8))
+        guard case .pending = assembler.accept(fragment(opcode: 0x00, "\"ping\"", final: false)) else { return XCTFail("middle fragment") }
+        guard case .message(let opcode, let payload) = assembler.accept(fragment(opcode: 0x00, "}", final: true)) else { return XCTFail("last fragment") }
+        XCTAssertEqual(opcode, 0x01)
+        XCTAssertEqual(String(data: payload, encoding: .utf8), "{\"type\":\"ping\"}")
+        XCTAssertFalse(assembler.isAssembling)
+        // An unfragmented message afterwards passes straight through
+        guard case .message(_, let single) = assembler.accept(fragment(opcode: 0x01, "x", final: true)) else { return XCTFail("single frame") }
+        XCTAssertEqual(single, Data("x".utf8))
+    }
+
+    func testFragmentationErrorsAreProtocolViolations() {
+        var stray = WebSocketMessageAssembler()
+        guard case .violation(let code) = stray.accept(fragment(opcode: 0x00, "x", final: true)) else { return XCTFail("continuation without a message") }
+        XCTAssertEqual(code, WebSocketFraming.closeProtocolError)
+
+        var interleaved = WebSocketMessageAssembler()
+        _ = interleaved.accept(fragment(opcode: 0x01, "a", final: false))
+        guard case .violation(let code2) = interleaved.accept(fragment(opcode: 0x01, "b", final: true)) else { return XCTFail("new message inside a fragmented one") }
+        XCTAssertEqual(code2, WebSocketFraming.closeProtocolError)
+    }
+
+    func testReassembledMessageIsCapped() {
+        var assembler = WebSocketMessageAssembler(maxMessageBytes: 8)
+        _ = assembler.accept(fragment(opcode: 0x01, "12345", final: false))
+        guard case .violation(let code) = assembler.accept(fragment(opcode: 0x00, "6789", final: true)) else { return XCTFail("over the cap") }
+        XCTAssertEqual(code, WebSocketFraming.closeMessageTooBig)
+        XCTAssertFalse(assembler.isAssembling)
+    }
+
+    func testCloseEchoRepeatsTheStatusCodeOnly() {
+        XCTAssertEqual(WebSocketFraming.closeEchoPayload(for: Data([0x03, 0xE8]) + Data("bye".utf8)), Data([0x03, 0xE8]))
+        XCTAssertEqual(WebSocketFraming.closeEchoPayload(for: Data()), Data())
+    }
+
+    func testLivenessPolicyFlagsOnlyLongSilence() {
+        let second: UInt64 = 1_000_000_000
+        let start: UInt64 = 1_000 * second
+        XCTAssertFalse(WebSocketLivenessPolicy.isSilent(lastReceivedNanos: start, nowNanos: start + 5 * second))
+        XCTAssertFalse(WebSocketLivenessPolicy.isSilent(lastReceivedNanos: start, nowNanos: start + UInt64(WebSocketLivenessPolicy.idleTimeoutSeconds) * second))
+        XCTAssertTrue(WebSocketLivenessPolicy.isSilent(lastReceivedNanos: start, nowNanos: start + UInt64(WebSocketLivenessPolicy.idleTimeoutSeconds + 1) * second))
+        // A timestamp from the future (clock read race) never counts as silence
+        XCTAssertFalse(WebSocketLivenessPolicy.isSilent(lastReceivedNanos: start, nowNanos: start - second))
+        XCTAssertLessThan(WebSocketLivenessPolicy.pingIntervalSeconds * 2, WebSocketLivenessPolicy.idleTimeoutSeconds)
+    }
 }

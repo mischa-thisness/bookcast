@@ -149,10 +149,21 @@ final class ClientSession: @unchecked Sendable {
     var httpHeadScanFrom = 0
     var httpBytesNeeded = 0
     var httpBodyAdmitted = false
+    /// Uptime (ns) of the last bytes received from the peer (server queue only), for
+    /// `WebSocketLivenessPolicy`.
+    var lastReceivedNanos = DispatchTime.now().uptimeNanoseconds
+    /// Fragmented WebSocket message being reassembled (server queue only).
+    var messageAssembler = WebSocketMessageAssembler()
     private var recvBuffer = Data()
     private let sendQueue = DispatchQueue(label: "\(BookCastConfigStore.defaultBundleID).ws.send", qos: .userInteractive)
     /// A new viewer gets no delta frames until its first keyframe.
     private var videoGate = VideoSendGate(startsAwaitingKeyframe: true)
+    /// Audio bytes handed to the socket and not yet accepted by it (under `lock`).
+    private var pendingAudioBytes = 0
+    /// Largest unsent audio backlog per viewer: about half a second of 48 kHz stereo PCM16.
+    /// Past it, audio frames are dropped (a short gap) instead of queueing without bound behind
+    /// a stalled connection.
+    static let maxPendingAudioBytes = 96_000
     private let lock = NSLock()
     /// Called (on the connection's queue) once a saturated video backlog has drained.
     /// The argument is true when this viewer needs a keyframe to resynchronise.
@@ -228,6 +239,29 @@ final class ClientSession: @unchecked Sendable {
     func sendAudioFrame(_ payload: Data) {
         guard wantsAudio else { return }
         let frame = WebSocketFraming.encodeFrame(opcode: 0x02, payload: payload)
+        let size = frame.count
+        lock.lock()
+        let admit = pendingAudioBytes < Self.maxPendingAudioBytes
+        if admit { pendingAudioBytes += size }
+        lock.unlock()
+        guard admit else { return }
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            self.conn.send(content: frame, completion: .contentProcessed { [weak self] _ in
+                self?.audioSendCompleted(bytes: size)
+            })
+        }
+    }
+
+    private func audioSendCompleted(bytes: Int) {
+        lock.lock()
+        pendingAudioBytes = max(0, pendingAudioBytes - bytes)
+        lock.unlock()
+    }
+
+    /// Sends a WebSocket Ping (liveness probe); the browser answers with a Pong on its own.
+    func sendPing() {
+        let frame = WebSocketFraming.encodeFrame(opcode: 0x09, payload: Data())
         sendQueue.async { [weak self] in
             self?.conn.send(content: frame, completion: .idempotent)
         }
@@ -249,7 +283,17 @@ final class ClientSession: @unchecked Sendable {
 
     /// Sends a WebSocket Close frame with `code` (RFC 6455 section 7.4) and then closes the connection.
     func sendCloseAndCancel(code: UInt16) {
-        let frame = WebSocketFraming.encodeFrame(opcode: 0x08, payload: Data([UInt8(code >> 8), UInt8(code & 0xFF)]))
+        sendCloseAndCancel(payload: Data([UInt8(code >> 8), UInt8(code & 0xFF)]))
+    }
+
+    /// Answers the peer's Close frame with a Close of its own (echoing its status code), then
+    /// closes the connection (RFC 6455 section 5.5.1).
+    func echoCloseAndCancel(peerPayload: Data) {
+        sendCloseAndCancel(payload: WebSocketFraming.closeEchoPayload(for: peerPayload))
+    }
+
+    private func sendCloseAndCancel(payload: Data) {
+        let frame = WebSocketFraming.encodeFrame(opcode: 0x08, payload: payload)
         sendQueue.async { [weak self] in
             guard let self else { return }
             self.conn.send(content: frame, completion: .contentProcessed { [weak self] _ in
@@ -312,6 +356,8 @@ enum WebSocketFraming {
         let opcode: UInt8
         let payload: Data
         let bytesConsumed: Int
+        /// FIN bit: false for every fragment of a message except the last (RFC 6455 section 5.4).
+        var isFinal: Bool = true
     }
 
     /// Largest payload accepted in one frame from a browser client. Client messages are small JSON
@@ -407,7 +453,92 @@ enum WebSocketFraming {
                 payload[i] ^= maskKey[i & 3]
             }
         }
-        return .frame(ParsedFrame(opcode: opcode, payload: payload, bytesConsumed: offset + payloadLen))
+        return .frame(ParsedFrame(opcode: opcode, payload: payload, bytesConsumed: offset + payloadLen, isFinal: (b0 & 0x80) != 0))
+    }
+
+    /// Payload of a Close frame answering the peer's Close (RFC 6455 section 5.5.1): its status
+    /// code echoed back, or nothing when the peer sent none.
+    static func closeEchoPayload(for peerPayload: Data) -> Data {
+        peerPayload.count >= 2 ? Data(peerPayload.prefix(2)) : Data()
+    }
+}
+
+/// Reassembles fragmented client messages (RFC 6455 section 5.4). Pure logic with no I/O so it
+/// can be unit-tested. Control frames may arrive between the fragments of a data message and are
+/// passed through at once; the reassembled message is capped like a single frame.
+struct WebSocketMessageAssembler {
+    enum Event {
+        /// A complete text (0x1) or binary (0x2) message.
+        case message(opcode: UInt8, payload: Data)
+        /// A Close, Ping or Pong frame.
+        case control(opcode: UInt8, payload: Data)
+        /// A fragment was buffered; the message is not complete yet.
+        case pending
+        /// Continuation without a started message, a new message inside an unfinished one, or a
+        /// message over the size limit: close the connection with this status code.
+        case violation(code: UInt16)
+    }
+
+    let maxMessageBytes: Int
+    private var fragmentOpcode: UInt8?
+    private var fragments = Data()
+
+    init(maxMessageBytes: Int = WebSocketFraming.maxClientPayloadBytes) {
+        self.maxMessageBytes = maxMessageBytes
+    }
+
+    /// True while a fragmented message has started and its final fragment has not arrived.
+    var isAssembling: Bool { fragmentOpcode != nil }
+
+    mutating func accept(_ frame: WebSocketFraming.ParsedFrame) -> Event {
+        let opcode = frame.opcode
+        if (opcode & 0x08) != 0 {
+            return .control(opcode: opcode, payload: frame.payload)
+        }
+        if opcode == 0x0 {
+            guard let first = fragmentOpcode else { return .violation(code: WebSocketFraming.closeProtocolError) }
+            guard fragments.count + frame.payload.count <= maxMessageBytes else {
+                reset()
+                return .violation(code: WebSocketFraming.closeMessageTooBig)
+            }
+            fragments.append(frame.payload)
+            guard frame.isFinal else { return .pending }
+            let message = fragments
+            reset()
+            return .message(opcode: first, payload: message)
+        }
+        // A text or binary frame starts a new message, which is not allowed inside another one
+        if fragmentOpcode != nil {
+            reset()
+            return .violation(code: WebSocketFraming.closeProtocolError)
+        }
+        if frame.isFinal {
+            return .message(opcode: opcode, payload: frame.payload)
+        }
+        guard frame.payload.count <= maxMessageBytes else { return .violation(code: WebSocketFraming.closeMessageTooBig) }
+        fragmentOpcode = opcode
+        fragments = frame.payload
+        return .pending
+    }
+
+    private mutating func reset() {
+        fragmentOpcode = nil
+        fragments = Data()
+    }
+}
+
+/// Liveness of authenticated WebSocket viewers. The server pings every viewer every
+/// `pingIntervalSeconds` (browsers answer pings on their own, even from a background tab, and the
+/// PWA also sends its own `ping` message four times a second); a viewer that has sent nothing at
+/// all for `idleTimeoutSeconds` is treated as gone, so a phone that vanished without closing its
+/// TCP connection stops holding capture, encoding and queued frames.
+enum WebSocketLivenessPolicy {
+    static let pingIntervalSeconds: Double = 5
+    static let idleTimeoutSeconds: Double = 15
+
+    static func isSilent(lastReceivedNanos: UInt64, nowNanos: UInt64) -> Bool {
+        guard nowNanos > lastReceivedNanos else { return false }
+        return Double(nowNanos - lastReceivedNanos) / 1_000_000_000 > idleTimeoutSeconds
     }
 }
 
@@ -679,6 +810,7 @@ final class BookCastServer: @unchecked Sendable {
     private let startedAt = Date()
     private var sseTimer: DispatchSourceTimer?
     private var idleCaptureTimer: DispatchSourceTimer?
+    private var livenessTimer: DispatchSourceTimer?
     /// Monotonic seconds since capture has run with no WebSocket viewer (server queue only).
     private var captureIdleSince: Double?
     /// Uptime (ns) of the last keyframe requested to resynchronise a back-pressured viewer.
@@ -774,6 +906,15 @@ final class BookCastServer: @unchecked Sendable {
         idleTimer.resume()
         self.idleCaptureTimer = idleTimer
 
+        // Pings viewers and drops those that went silent (see WebSocketLivenessPolicy).
+        let pingTimer = DispatchSource.makeTimerSource(queue: queue)
+        pingTimer.schedule(deadline: .now() + WebSocketLivenessPolicy.pingIntervalSeconds, repeating: WebSocketLivenessPolicy.pingIntervalSeconds)
+        pingTimer.setEventHandler { [weak self] in
+            self?.checkViewerLiveness()
+        }
+        pingTimer.resume()
+        self.livenessTimer = pingTimer
+
         // Local escape from a curtain nobody remote is using: locking the Mac lowers it
         // (see PrivacyCurtainLocalEscapePolicy).
         sessionLockObserver = DistributedNotificationCenter.default().addObserver(
@@ -782,6 +923,28 @@ final class BookCastServer: @unchecked Sendable {
             queue: .main
         ) { [weak self] _ in
             self?.sessionDidLock()
+        }
+    }
+
+    /// Server queue only. Closes viewers that have sent nothing for
+    /// `WebSocketLivenessPolicy.idleTimeoutSeconds` and pings the rest.
+    private func checkViewerLiveness() {
+        clientsLock.lock()
+        let viewers = Array(wsClients.values)
+        clientsLock.unlock()
+        let now = DispatchTime.now().uptimeNanoseconds
+        for session in viewers {
+            if WebSocketLivenessPolicy.isSilent(lastReceivedNanos: session.lastReceivedNanos, nowNanos: now) {
+                fputs("[BookCast] Closing a WebSocket viewer silent for more than \(Int(WebSocketLivenessPolicy.idleTimeoutSeconds))s\n", stderr)
+                BookCastAudit.session.notice("viewer timed out session=\(BookCastAudit.sessionTag(session.id), privacy: .public) idle_s=\(Int(WebSocketLivenessPolicy.idleTimeoutSeconds), privacy: .public)")
+                // The peer is presumably gone, so a Close frame could sit behind a full send
+                // buffer: cancel the connection directly.
+                session.inputClosed = true
+                removeClient(session)
+                session.conn.cancel()
+            } else {
+                session.sendPing()
+            }
         }
     }
 
@@ -1115,6 +1278,7 @@ final class BookCastServer: @unchecked Sendable {
         session.conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
+                session.lastReceivedNanos = DispatchTime.now().uptimeNanoseconds
                 if session.inputClosed || session.isSSE {
                     // Answered, closing, or an SSE stream (which takes no input): drop it unread
                 } else if session.isWebSocket {
@@ -1635,24 +1799,36 @@ final class BookCastServer: @unchecked Sendable {
                 frame = parsed
             }
             buf.removeFirst(frame.bytesConsumed)
-            switch frame.opcode {
-            case 0x01: // Text JSON command (the first one must log in, see WebSocketAuth)
-                if let text = String(data: frame.payload, encoding: .utf8) {
+            switch session.messageAssembler.accept(frame) {
+            case .pending:
+                continue frames
+            case .violation(let code):
+                fputs("[BookCast] Closing WebSocket after a fragmentation error (close code \(code))\n", stderr)
+                session.inputClosed = true
+                removeClient(session)
+                session.sendCloseAndCancel(code: code)
+                return
+            case .message(let opcode, let payload):
+                // Text JSON command (the first one must log in, see WebSocketAuth); binary is unused
+                if opcode == 0x01, let text = String(data: payload, encoding: .utf8) {
                     if !session.authenticated {
                         guard authenticateWebSocket(session, message: text) else { return }
                     } else {
                         handleWSCommand(text, from: session)
                     }
                 }
-            case 0x08: // Close
-                session.inputClosed = true
-                removeClient(session)
-                session.conn.cancel()
-                return
-            case 0x09: // Ping
-                session.sendPong(frame.payload)
-            default:
-                break
+            case .control(let opcode, let payload):
+                switch opcode {
+                case 0x08: // Close: answer it, then close the connection
+                    session.inputClosed = true
+                    removeClient(session)
+                    session.echoCloseAndCancel(peerPayload: payload)
+                    return
+                case 0x09: // Ping
+                    session.sendPong(payload)
+                default: // Pong: any received byte already counts towards liveness
+                    break
+                }
             }
         }
         if !buf.isEmpty {
