@@ -182,7 +182,9 @@ final class ClientSession: @unchecked Sendable {
     func takeRecvBuffer() -> Data {
         lock.lock()
         let d = recvBuffer
-        recvBuffer.removeAll(keepingCapacity: true)
+        // Hand the storage over instead of keeping its capacity: `d` shares it, so keeping capacity
+        // would allocate a second buffer as large as the biggest request this connection sent.
+        recvBuffer = Data()
         lock.unlock()
         return d
     }
@@ -1061,11 +1063,15 @@ final class BookCastServer: @unchecked Sendable {
             session.inputClosed = true
             session.conn.cancel()
         }
-        conn.stateUpdateHandler = { [weak self] state in
-            if case .failed = state {
-                self?.removeClient(session)
-            } else if case .cancelled = state {
-                self?.removeClient(session)
+        // The session owns the connection, so the handler holds it weakly (the client tables keep
+        // it alive while it is registered) and is dropped once the connection is finished.
+        conn.stateUpdateHandler = { [weak self, weak session, weak conn] state in
+            switch state {
+            case .failed, .cancelled:
+                if let session { self?.removeClient(session) }
+                if case .cancelled = state { conn?.stateUpdateHandler = nil }
+            default:
+                break
             }
         }
         conn.start(queue: queue)
