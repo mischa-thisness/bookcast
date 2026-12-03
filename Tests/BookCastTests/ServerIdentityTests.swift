@@ -6,7 +6,8 @@ final class ServerIdentityTests: XCTestCase {
 
     func testProofMatchesTheSharedVectors() {
         // The same vectors are checked by the Python self-test (bookcast_mcp.py), so the Swift
-        // server, the Python proxy and the PWA all agree on the message format.
+        // server and the Python proxy agree on the message format. The PWA does not check the
+        // proof: a listener squatting on the port would also serve the PWA's own page.
         XCTAssertEqual(
             BookCastServer.identityProof(token: "example-token-0123456789", label: "server", nonce: nonce),
             "f5cdceae04f8c094e486b3f6387853dbd2b8cd470493ee78595219dac9d5c0da"
