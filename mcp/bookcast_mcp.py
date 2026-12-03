@@ -2116,6 +2116,20 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
             extra = {"WWW-Authenticate": 'Bearer realm="bookcast"'} if err[0] == 401 else None
             self._send_json(err[0], err[1], extra=extra)
 
+        def _body_error(self) -> Optional[Tuple[int, Dict[str, Any]]]:
+            # Same framing rules as the Swift server: chunked bodies are refused (411, send
+            # Content-Length instead), Content-Length must be plain digits, bodies are capped at 4 MiB.
+            if self.headers.get("Transfer-Encoding") is not None:
+                return 411, {"ok": False, "error": "length_required", "hint": "Transfer-Encoding is not supported; send the request body with Content-Length."}
+            raw = (self.headers.get("Content-Length") or "").strip()
+            if not raw:
+                return None
+            if not (raw.isascii() and raw.isdigit()) or len(raw) > 10:
+                return 400, {"ok": False, "error": "invalid_content_length"}
+            if int(raw) > 4 * 1024 * 1024:
+                return 413, {"ok": False, "error": "payload_too_large"}
+            return None
+
         def _read_body(self) -> bytes:
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -2245,6 +2259,10 @@ def make_http_handler(bind_port: int, session_id: str) -> type:
                 return
 
             path = urllib.parse.urlsplit(self.path).path
+            body_err = self._body_error()
+            if body_err:
+                self._send_json(body_err[0], body_err[1])
+                return
             raw = self._read_body()
 
             if path == "/mcp":
@@ -2926,6 +2944,27 @@ def run_self_test() -> int:
                 )
                 with urllib.request.urlopen(req, timeout=3) as r:
                     _assert(r.status == 200 and bool(r.headers.get("Mcp-Session-Id")), "HTTP POST /mcp initialize + Mcp-Session-Id")
+
+                # Body framing matches the Swift server: chunked -> 411, over 4 MiB -> 413 (raw socket,
+                # body never sent; the client half-closes and must still get the answer)
+                def _raw_status(extra_headers: str) -> int:
+                    with socket.create_connection(("127.0.0.1", ephemeral_port), timeout=3) as raw_sock:
+                        raw_sock.sendall((
+                            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                            f"Authorization: {good_auth['Authorization']}\r\n{extra_headers}\r\n"
+                        ).encode("ascii"))
+                        raw_sock.shutdown(socket.SHUT_WR)
+                        reply = b""
+                        while b"\r\n" not in reply:
+                            chunk = raw_sock.recv(4096)
+                            if not chunk:
+                                break
+                            reply += chunk
+                    parts = reply.split(b" ", 2)
+                    return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+                _assert(_raw_status("Transfer-Encoding: chunked\r\n") == 411, "HTTP POST with Transfer-Encoding refused with 411 Length Required")
+                _assert(_raw_status(f"Content-Length: {4 * 1024 * 1024 + 1}\r\n") == 413, "HTTP POST over 4 MiB refused with 413")
+                _assert(_raw_status("Content-Length: 4x\r\n") == 400, "HTTP POST with a non-numeric Content-Length refused with 400")
 
                 # Check Origin CSRF rejection -> 403 (even with a valid Bearer token)
                 code, _hdrs, _raw = _get("/api/v1/status", {"Origin": "https://evil.example", **good_auth})

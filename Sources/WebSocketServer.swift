@@ -149,6 +149,15 @@ final class ClientSession: @unchecked Sendable {
     var httpHeadScanFrom = 0
     var httpBytesNeeded = 0
     var httpBodyAdmitted = false
+    /// Teardown of a connection that got its final HTTP response (server queue only). The
+    /// connection is closed once the response is written and the peer has finished sending, or
+    /// `httpCloseLingerSeconds` after the response at the latest, so a client that half-closes
+    /// after its request still gets the answer, and one still uploading a refused body reads
+    /// the response instead of a reset.
+    var httpResponseQueued = false
+    var httpResponseSent = false
+    var peerFinishedSending = false
+    static let httpCloseLingerSeconds: Double = 2
     /// Uptime (ns) of the last bytes received from the peer (server queue only), for
     /// `WebSocketLivenessPolicy`.
     var lastReceivedNanos = DispatchTime.now().uptimeNanoseconds
@@ -315,12 +324,29 @@ final class ClientSession: @unchecked Sendable {
         }
     }
 
+    /// Server queue only. With `closeAfter`, this is the final response: it is followed by the
+    /// end of the write side (FIN), and the connection is closed as described at
+    /// `httpResponseQueued`.
     func sendRawHTTP(_ data: Data, closeAfter: Bool = true) {
+        guard closeAfter else {
+            sendQueue.async { [weak self] in
+                self?.conn.send(content: data, completion: .idempotent)
+            }
+            return
+        }
+        httpResponseQueued = true
         sendQueue.async { [weak self] in
             guard let self else { return }
-            self.conn.send(content: data, completion: .contentProcessed { _ in
-                if closeAfter {
+            self.conn.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                // Delivered on the connection's queue, which is the server queue
+                self.httpResponseSent = true
+                if self.peerFinishedSending {
                     self.conn.cancel()
+                } else {
+                    let linger = self.conn.queue ?? DispatchQueue.global()
+                    linger.asyncAfter(deadline: .now() + Self.httpCloseLingerSeconds) { [weak self] in
+                        self?.conn.cancel()
+                    }
                 }
             })
         }
@@ -592,8 +618,10 @@ enum HTTPRequestParser {
         case duplicateHeader(String)
         /// The request uses `Transfer-Encoding`, which BookCast does not implement.
         case unsupportedTransferEncoding
-        /// `Content-Length` is not a plain decimal number or is larger than `maxBodyBytes`.
+        /// `Content-Length` is not a plain decimal number.
         case invalidContentLength
+        /// `Content-Length` is larger than `maxBodyBytes`.
+        case bodyTooLarge
         case request(ParsedHTTPRequest)
     }
 
@@ -645,7 +673,7 @@ enum HTTPRequestParser {
                   let n = Int(raw) else { return .invalidContentLength }
             contentLen = n
         }
-        if contentLen > maxBodyBytes { return .invalidContentLength }
+        if contentLen > maxBodyBytes { return .bodyTooLarge }
         let bodyStart = range.upperBound
         let totalBytes = (bodyStart - buf.startIndex) + contentLen
 
@@ -1295,6 +1323,16 @@ final class BookCastServer: @unchecked Sendable {
                     self.tryHandleHTTP(session)
                 }
             }
+            if isComplete, error == nil, session.httpResponseQueued {
+                // The peer finished sending (for example a client that half-closes after its
+                // request). Close only once the queued response is written, never before.
+                session.peerFinishedSending = true
+                if session.httpResponseSent {
+                    self.removeClient(session)
+                    session.conn.cancel()
+                }
+                return
+            }
             if isComplete || error != nil {
                 self.removeClient(session)
                 session.conn.cancel()
@@ -1374,6 +1412,7 @@ final class BookCastServer: @unchecked Sendable {
         case 403: return "403 Forbidden"
         case 404: return "404 Not Found"
         case 405: return "405 Method Not Allowed"
+        case 411: return "411 Length Required"
         case 413: return "413 Content Too Large"
         case 429: return "429 Too Many Requests"
         case 431: return "431 Request Header Fields Too Large"
@@ -1453,10 +1492,15 @@ final class BookCastServer: @unchecked Sendable {
             sendHTTPError(session, code: 400, error: "duplicate_header_\(name)")
             return
         case .unsupportedTransferEncoding:
-            sendHTTPError(session, code: 501, error: "transfer_encoding_not_supported")
+            // Chunked bodies are refused, never decoded (see HTTPRequestParser); 411 tells the
+            // client to send the body with Content-Length instead.
+            sendHTTPError(session, code: 411, error: "length_required")
             return
         case .invalidContentLength:
             sendHTTPError(session, code: 400, error: "invalid_content_length")
+            return
+        case .bodyTooLarge:
+            sendHTTPError(session, code: 413, error: "payload_too_large")
             return
         case .request(let parsed):
             request = parsed
