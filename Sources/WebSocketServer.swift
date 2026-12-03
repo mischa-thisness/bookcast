@@ -1403,6 +1403,19 @@ final class BookCastServer: @unchecked Sendable {
         routeKey == "mcp" || routeKey == "openapi.json" || routeKey == ".well-known/agent.json" || routeKey.hasPrefix("api/v1/")
     }
 
+    /// Route key for a request path: no leading slash, and for agent routes no trailing slash
+    /// either, so `/mcp/` and `/api/v1/status/` reach the same handler as `/mcp` and
+    /// `/api/v1/status` instead of falling through to the PWA token check.
+    /// Mirrors normalize_route_path in bookcast_mcp.py.
+    static func routeKey(forPath path: String) -> String {
+        let key = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        if key.count > 1, key.hasSuffix("/") {
+            let trimmed = String(key.dropLast())
+            if isAgentRoute(trimmed) { return trimmed }
+        }
+        return key
+    }
+
     private static func httpStatusString(_ code: Int) -> String {
         switch code {
         case 200: return "200 OK"
@@ -1441,7 +1454,7 @@ final class BookCastServer: @unchecked Sendable {
             return declared > Self.maxAuthBodyBytes ? (413, "payload_too_large") : nil
         }
         let supplied = extractToken(headers: head.headers)
-        let routeKey = head.path.hasPrefix("/") ? String(head.path.dropFirst()) : head.path
+        let routeKey = Self.routeKey(forPath: head.path)
         if Self.isAgentRoute(routeKey) {
             let throttle = AuthFailureThrottle.agent
             if throttle.isLocked() { return (429, "too_many_failed_attempts") }
@@ -1513,7 +1526,7 @@ final class BookCastServer: @unchecked Sendable {
         let query = request.query
 
         let remoteHost = remoteHostString(for: session.conn)
-        let routeKey = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        let routeKey = Self.routeKey(forPath: path)
 
         // Live Server-Sent Events (SSE) endpoint for AI agents & monitors
         if routeKey == "api/v1/events" {
@@ -1552,7 +1565,7 @@ final class BookCastServer: @unchecked Sendable {
         }
 
         // Embedded AI Agent MCP, OpenAPI 3.1, Agent Manifest, and REST API v1 routes
-        if routeKey == "mcp" || routeKey == "openapi.json" || routeKey == ".well-known/agent.json" || routeKey.hasPrefix("api/v1/") {
+        if Self.isAgentRoute(routeKey) {
             let res = agentServer.handleHTTP(
                 method: method,
                 routeKey: routeKey,
@@ -2069,7 +2082,10 @@ final class BookCastServer: @unchecked Sendable {
                 input.sendText(s)
             }
         case "clipboard_get":
-            let clip = input.getClipboard()
+            guard let clip = input.getClipboard() else {
+                sendToast(to: session, "Mac clipboard not read: BookCast is busy, try again")
+                break
+            }
             if let d = try? JSONSerialization.data(withJSONObject: ["type": "clipboard", "text": clip]),
                let s = String(data: d, encoding: .utf8) {
                 session.sendText(s)
@@ -2081,7 +2097,10 @@ final class BookCastServer: @unchecked Sendable {
                     sendToast(to: session, "Clipboard not synced: larger than \(BookCastAgentServer.maxClipboardWriteBytes / 1024) KB")
                     break
                 }
-                input.setClipboard(clip)
+                guard input.setClipboard(clip) else {
+                    sendToast(to: session, "Clipboard not synced: BookCast is busy, try again")
+                    break
+                }
                 if let d = try? JSONSerialization.data(withJSONObject: ["type": "toast", "message": "Synced to Mac clipboard (\(clip.count) chars)"]),
                    let s = String(data: d, encoding: .utf8) {
                     session.sendText(s)

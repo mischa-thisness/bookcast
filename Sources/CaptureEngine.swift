@@ -719,6 +719,18 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         start()
     }
 
+    /// Blocks the caller until every start, stop or reconfiguration step queued before this call
+    /// has finished, or until `timeout` passes. Returns false on timeout (the steps keep running).
+    /// Lets the agent API report the state a start produced instead of the state before it.
+    /// Never call this on the capture queue: the marker step is queued there.
+    func waitForQueuedSteps(timeout: TimeInterval) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        scheduleStep {
+            done.signal()
+        }
+        return done.wait(timeout: .now() + timeout) == .success
+    }
+
     /// Whether capture is running or has been asked to run (a start may still be in flight).
     func isCaptureWanted() -> Bool {
         stateLock.withLock { desiredRunning || isRunning }

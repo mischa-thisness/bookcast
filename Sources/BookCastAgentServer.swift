@@ -6,7 +6,7 @@ import os
 // MARK: - Embedded AI Agent & Model Context Protocol (MCP) Server for BookCast (:18790)
 // Exposes:
 //   - POST /mcp             (Streamable HTTP MCP JSON-RPC 2.0: 10 tools, 4 resources, 3 prompts)
-//   - GET  /mcp             (Endpoint metadata)
+//   - GET  /mcp             (405 + Allow: POST, DELETE: no server-to-client SSE stream is offered)
 //   - DELETE /mcp           (Close MCP session -> 204)
 //   - GET  /openapi.json    (OpenAPI 3.1.0 schema)
 //   - GET  /.well-known/agent.json (Machine-readable agent discovery manifest)
@@ -286,21 +286,17 @@ final class BookCastAgentServer: @unchecked Sendable {
             if method == "DELETE" {
                 return (204, "", Data(), extra)
             }
-            if method == "GET" {
-                let info: [String: Any] = [
-                    "name": "bookcast",
-                    "version": Self.serverVersion,
-                    "hostname": BookCastConfigStore.shared.resolvedHostName(),
-                    "transport": "streamable-http",
-                    "endpoint": "http://127.0.0.1:\(port)/mcp",
-                    "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
-                    "openapi": "http://127.0.0.1:\(port)/openapi.json",
-                    "agent_allow_input": BookCastConfigStore.shared.isAgentInputAllowed(),
-                ]
-                return (200, "application/json", Self.encodeJSON(info, pretty: false), extra)
-            }
             guard method == "POST" else {
-                return (405, "application/json", Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8), extra)
+                // Streamable HTTP: GET opens an optional server-to-client SSE stream. BookCast sends
+                // no server-initiated messages, so GET (like any other method) gets 405 as the
+                // transport specifies. Endpoint metadata lives in /.well-known/agent.json.
+                var headers = extra
+                headers["Allow"] = Self.mcpAllowedMethods
+                return jsonResp(405, [
+                    "ok": false,
+                    "error": "method_not_allowed",
+                    "hint": "POST JSON-RPC requests to /mcp. Endpoint metadata is at /.well-known/agent.json; live status events at /api/v1/events.",
+                ], extra: headers)
             }
             return handleMcpRpcHTTP(body: body, extraHeaders: extra)
         }
@@ -370,10 +366,31 @@ final class BookCastAgentServer: @unchecked Sendable {
 
     // MARK: - MCP JSON-RPC 2.0
 
+    /// Methods `/mcp` answers, sent in `Allow` with a 405.
+    static let mcpAllowedMethods = "POST, DELETE"
+
+    static let rpcBatchUnsupportedMessage = "Invalid Request: JSON-RPC batches are not supported; send one request object per POST"
+
+    /// Classifies a POST /mcp body: one JSON-RPC request object, or the JSON-RPC error code to
+    /// answer with HTTP 400 (-32700 for a body that is not JSON, -32600 for a batch array or any
+    /// other non-object value). Mirrors the checks in bookcast_mcp.py.
+    static func parseRpcRequestBody(_ body: Data) -> (request: [String: Any]?, errorCode: Int, message: String) {
+        guard !body.isEmpty, let parsed = try? JSONSerialization.jsonObject(with: body, options: [.fragmentsAllowed]) else {
+            return (nil, -32700, "Parse error")
+        }
+        if parsed is [Any] {
+            return (nil, -32600, rpcBatchUnsupportedMessage)
+        }
+        guard let req = parsed as? [String: Any] else {
+            return (nil, -32600, "Invalid Request: expected a single JSON-RPC object")
+        }
+        return (req, 0, "")
+    }
+
     private func handleMcpRpcHTTP(body: Data, extraHeaders: [String: String]) -> (Int, String, Data, [String: String]) {
-        guard !body.isEmpty,
-              let req = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
-            return (400, "application/json", rpcErrorData(id: nil, code: -32700, message: "Parse error"), extraHeaders)
+        let parsed = Self.parseRpcRequestBody(body)
+        guard let req = parsed.request else {
+            return (400, "application/json", rpcErrorData(id: nil, code: parsed.errorCode, message: parsed.message), extraHeaders)
         }
 
         let method = req["method"] as? String ?? ""
@@ -629,10 +646,8 @@ final class BookCastAgentServer: @unchecked Sendable {
         case "start":
             let applied = applyEncoderFields(restartIfRunning: false)
             capture.start()
-            stateBroadcastHandler()
-            var result: [String: Any] = ["ok": true, "action": "start", "applied": applied, "encoder": buildEncoderSnapshot()]
-            result.merge(viewerlessCaptureNotice()) { _, new in new }
-            return (true, result)
+            let (ok, settled) = settledStreamResult(action: "start", applied: applied, expectRunning: true)
+            return (ok, settled.merging(viewerlessCaptureNotice()) { _, new in new })
         case "stop":
             capture.stop()
             stateBroadcastHandler()
@@ -640,20 +655,44 @@ final class BookCastAgentServer: @unchecked Sendable {
         case "restart":
             let applied = applyEncoderFields(restartIfRunning: false)
             capture.restart()
-            stateBroadcastHandler()
-            var result: [String: Any] = ["ok": true, "action": "restart", "applied": applied, "encoder": buildEncoderSnapshot()]
-            result.merge(viewerlessCaptureNotice()) { _, new in new }
-            return (true, result)
+            let (ok, settled) = settledStreamResult(action: "restart", applied: applied, expectRunning: true)
+            return (ok, settled.merging(viewerlessCaptureNotice()) { _, new in new })
         case "set_encoder":
+            // Settings change the live stream only while capture is running (or starting).
+            let wasWanted = capture.isCaptureWanted()
             let applied = applyEncoderFields(restartIfRunning: true)
-            stateBroadcastHandler()
-            return (true, ["ok": true, "action": "set_encoder", "applied": applied, "encoder": buildEncoderSnapshot()])
+            return settledStreamResult(action: "set_encoder", applied: applied, expectRunning: wasWanted)
         case "request_keyframe":
             capture.requestKeyframe()
             return (true, ["ok": true, "action": "request_keyframe"])
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["status", "start", "stop", "restart", "set_encoder", "request_keyframe"]])
         }
+    }
+
+    /// Longest a start, restart or set_encoder call waits for the capture steps it queued, so its
+    /// reply reports the state they produced. Past this the reply carries `pending: true`.
+    static let streamSettleTimeout: TimeInterval = 2.5
+
+    /// Waits (up to `streamSettleTimeout`) for queued capture steps, then reports the resulting
+    /// encoder state. A start that finished without capture running is reported as a failure
+    /// (`capture_not_started`) rather than as success with a stale snapshot.
+    private func settledStreamResult(action: String, applied: [String: Any], expectRunning: Bool) -> (Bool, [String: Any]) {
+        let settled = capture.waitForQueuedSteps(timeout: Self.streamSettleTimeout)
+        stateBroadcastHandler()
+        let encoder = buildEncoderSnapshot()
+        var result: [String: Any] = ["ok": true, "action": action, "applied": applied, "encoder": encoder, "pending": !settled]
+        if !settled {
+            result["hint"] = "Capture is still being reconfigured. Read bookcast://encoder or call bookcast_stream(action='status') in a few seconds instead of repeating this call."
+            return (true, result)
+        }
+        if expectRunning && (encoder["capture_active"] as? Bool) != true {
+            result["ok"] = false
+            result["error"] = "capture_not_started"
+            result["hint"] = "Capture did not start. Check bookcast_diagnostics (Screen Recording permission, displays) before retrying."
+            return (false, result)
+        }
+        return (true, result)
     }
 
     /// Fields added to a start/restart result: how many viewers are connected and, when there
@@ -762,12 +801,22 @@ final class BookCastAgentServer: @unchecked Sendable {
                     "hint": "action='apply' runs a saved preset by name only. Store display specs first with action='save', then apply the preset.",
                 ])
             }
-            let (ok, msg) = input.applyDisplayPreset(preset)
-            if ok && capture.isCaptureRunning() {
+            let outcome = input.applyDisplayPresetOutcome(preset)
+            if outcome.ok && capture.isCaptureRunning() {
                 capture.restart()
             }
             stateBroadcastHandler()
-            return (ok, ["ok": ok, "preset": input.activePreset, "detail": msg])
+            // `preset` is the one requested; `active_preset` is what is applied now (unchanged
+            // after a failure). A failure carries a stable `error` code next to the detail text.
+            var result: [String: Any] = [
+                "ok": outcome.ok,
+                "action": "apply",
+                "preset": outcome.preset,
+                "active_preset": input.activePreset,
+                "detail": outcome.detail,
+            ]
+            if let error = outcome.error { result["error"] = error }
+            return (outcome.ok, result)
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["apply", "list", "save"]])
         }
@@ -838,7 +887,10 @@ final class BookCastAgentServer: @unchecked Sendable {
                     "hint": "Reading the Mac's clipboard is off by default and cannot be enabled through MCP/REST. The Mac's owner opts in by setting \"agent_allow_clipboard_read\": true in ~/.config/bookcast/config.json. action='set' is not affected.",
                 ])
             }
-            let full = input.getClipboard()
+            guard let full = input.getClipboard() else {
+                return (false, ["ok": false, "action": "get", "error": "main_thread_busy",
+                                "hint": "BookCast's main thread did not answer within \(Int(InputAndSystem.mainThreadTimeout)) s; try again shortly."])
+            }
             let text = String(full.prefix(Self.maxClipboardReadChars))
             return (true, ["ok": true, "action": "get", "text": text, "length": full.count, "truncated": text.count < full.count])
         case "set":
@@ -848,7 +900,10 @@ final class BookCastAgentServer: @unchecked Sendable {
             guard text.utf8.count <= Self.maxClipboardWriteBytes else {
                 return (false, ["ok": false, "error": "payload_too_large", "max_bytes": Self.maxClipboardWriteBytes])
             }
-            input.setClipboard(text)
+            guard input.setClipboard(text) else {
+                return (false, ["ok": false, "action": "set", "error": "main_thread_busy",
+                                "hint": "BookCast's main thread did not answer within \(Int(InputAndSystem.mainThreadTimeout)) s; the clipboard was not changed. Try again shortly."])
+            }
             return (true, ["ok": true, "action": "set", "length": text.count])
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action, "supported": ["get", "set"]])
@@ -1081,6 +1136,8 @@ final class BookCastAgentServer: @unchecked Sendable {
         }
         return [
             "ok": true,
+            // "native" here, "standalone_fallback" from bookcast_mcp.py's local engine
+            "mode": "native",
             "service": "BookCast",
             "platform": "macos",
             "version": Self.serverVersion,
@@ -1104,6 +1161,8 @@ final class BookCastAgentServer: @unchecked Sendable {
                 "requested_codec": capSnap.config.codec,
                 "fps": capSnap.config.fps,
                 "bitrate_mbps": capSnap.config.bitrateMbps,
+                "live_bitrate_mbps": capSnap.liveBitrateMbps,
+                "adaptive_bitrate": capSnap.adaptiveBitrate,
                 "sharp_text_2x": capSnap.config.sharpText,
                 "audio_enabled": capSnap.config.audioEnabled,
                 "display_index": capSnap.config.displayIndex,
@@ -1163,6 +1222,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         }
         return [
             "ok": true,
+            "mode": "native",
             "active_display_id": capture.snapshot().activeDisplayID,
             "active_preset": input.activePreset,
             "virtual_display": [
@@ -1173,6 +1233,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             ],
             "displays": displays,
             "displayplacer": input.inspectDisplayplacer(),
+            "presets": BookCastConfigStore.shared.displayPresets(),
         ]
     }
 
@@ -1180,6 +1241,7 @@ final class BookCastAgentServer: @unchecked Sendable {
         let snap = capture.snapshot()
         return [
             "ok": true,
+            "mode": "native",
             "capture_active": snap.isRunning,
             "active_codec": snap.activeCodec,
             "requested_codec": snap.config.codec,
@@ -1334,6 +1396,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             "license": "MIT",
             "mcp": [
                 "streamable_http": "http://127.0.0.1:\(port)/mcp",
+                "transport": "streamable-http",
                 "stdio_command": ["python3", "mcp/bookcast_mcp.py"],
                 "enabled": BookCastConfigStore.shared.isAgentMcpEnabled(),
                 "protocols": Array(Self.supportedProtocols).sorted(),
@@ -1373,8 +1436,7 @@ final class BookCastAgentServer: @unchecked Sendable {
             "security": [["bearerAuth": [] as [String]]],
             "paths": [
                 "/mcp": [
-                    "post": ["summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint"],
-                    "get": ["summary": "MCP endpoint metadata"],
+                    "post": ["summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint (one request object per POST; GET answers 405)"],
                     "delete": ["summary": "Terminate MCP session"],
                 ],
                 "/.well-known/agent.json": ["get": ["summary": "Agent discovery manifest"]],
@@ -1671,7 +1733,8 @@ final class BookCastAgentServer: @unchecked Sendable {
     private static func boolArg(_ args: [String: Any], _ key: String) -> Bool? {
         if let b = args[key] as? Bool { return b }
         if let s = args[key] as? String {
-            let l = s.lowercased()
+            // Trimmed like _bool_arg in bookcast_mcp.py; numbers other than 0/1 are not booleans in either
+            let l = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if l == "true" || l == "1" || l == "on" || l == "yes" { return true }
             if l == "false" || l == "0" || l == "off" || l == "no" { return false }
         }

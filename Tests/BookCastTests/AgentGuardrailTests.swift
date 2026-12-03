@@ -397,6 +397,33 @@ final class AgentGuardrailTests: XCTestCase {
         XCTAssertFalse(shownPath.hasPrefix(home + "/"), "config_path never shows the absolute home directory")
     }
 
+    // MARK: - Stream replies report the settled state
+
+    func testSetEncoderWhileStoppedReportsSettledStateWithoutStartingCapture() throws {
+        // Capture is not running, so nothing is restarted; the reply waits only for the
+        // (empty) step chain and must not claim a pending or failed start.
+        let (ok, payload) = server.executeTool(name: "bookcast_stream", args: ["action": "set_encoder", "fps": 30])
+        XCTAssertTrue(ok)
+        XCTAssertEqual(payload["pending"] as? Bool, false)
+        XCTAssertNil(payload["error"])
+        XCTAssertEqual((payload["applied"] as? [String: Any])?["fps"] as? Int, 30)
+        let encoder = try XCTUnwrap(payload["encoder"] as? [String: Any])
+        XCTAssertEqual(encoder["capture_active"] as? Bool, false)
+        XCTAssertEqual(encoder["fps"] as? Int, 30)
+    }
+
+    func testEncoderSnapshotHasTheKeysThePythonServerReturns() throws {
+        // Same keys as build_standalone_encoder in bookcast_mcp.py; `mode` tells them apart
+        let response = try call("GET", "api/v1/encoder")
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(response.json["mode"] as? String, "native")
+        for key in ["capture_active", "active_codec", "requested_codec", "fps", "bitrate_mbps", "live_bitrate_mbps",
+                    "adaptive_bitrate", "sharp_text_2x", "audio_enabled", "display_index", "active_display_id",
+                    "configured_width", "configured_height", "encoded_width", "encoded_height", "frames_encoded"] {
+            XCTAssertNotNil(response.json[key], key)
+        }
+    }
+
     // MARK: - Dispatcher edges
 
     func testUnknownToolRouteAndBadJSON() throws {
@@ -444,5 +471,16 @@ final class AgentGuardrailTests: XCTestCase {
 
         let wrongMethod = try call("PUT", "mcp")
         XCTAssertEqual(wrongMethod.status, 405)
+        XCTAssertEqual(wrongMethod.headers["Allow"], "POST, DELETE")
+
+        // Streamable HTTP: GET offers no SSE stream, so it is 405 rather than 200 JSON
+        let get = try call("GET", "mcp")
+        XCTAssertEqual(get.status, 405)
+        XCTAssertEqual(get.headers["Allow"], "POST, DELETE")
+        XCTAssertEqual(get.json["error"] as? String, "method_not_allowed")
+
+        let batch = try call("POST", "mcp", rawBody: Data(#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#.utf8))
+        XCTAssertEqual(batch.status, 400)
+        XCTAssertEqual((batch.json["error"] as? [String: Any])?["code"] as? Int, -32600)
     }
 }

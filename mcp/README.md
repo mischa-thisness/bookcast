@@ -10,6 +10,8 @@
 
 Protocol versions supported: `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-01-26`.
 
+Transport details (both servers): send one JSON-RPC object per `POST /mcp`; a batch array gets HTTP `400` with JSON-RPC error `-32600`. BookCast sends no server-initiated messages, so `GET /mcp` answers `405` with `Allow: POST, DELETE` instead of opening an SSE stream; endpoint metadata is in `/.well-known/agent.json` and live status events are on `/api/v1/events`. `DELETE /mcp` returns `204`. A trailing slash (`/mcp/`, `/api/v1/status/`) reaches the same route.
+
 ---
 
 ## 1-Step Client Setup
@@ -59,7 +61,9 @@ Cross-platform Python 3.9+ stdlib (zero pip installs):
 
 When it talks to the local app, the stdio server reads `~/.config/bookcast/agent-token` (or `agent_remote_token`) itself and attaches the Bearer header, so this snippet needs no token. The on-disk token is never sent to a host named by `BOOKCAST_URL`; set `BOOKCAST_AGENT_TOKEN` for that.
 
-**When BookCast is not reachable.** The stdio server still answers `initialize`, `ping` and the tool/resource/prompt lists, so clients can connect before the app starts, but every other request gets a JSON-RPC error (`-32002`, `bookcast_unreachable`). HTTP errors from the app (`401`, `403`, `503`, ...) come back as JSON-RPC errors too (`-32001`, or `-32003` for `agent_mcp_disabled`), with `data.http_status`. A server that cannot prove it holds the token gets `-32004` (`bookcast_identity_unverified`) and is never sent the token. To run tools on *this* machine instead while the local app is down, opt in with `--local-fallback` (add it to `args`) or `BOOKCAST_LOCAL_FALLBACK=1`; `BOOKCAST_OFFLINE=1` skips the app entirely. Locally served results carry `_meta: {"dev.bookcast/served_by": "local_fallback"}` and a text notice. The fallback is never used with `BOOKCAST_URL`: the server refuses to start if both are set.
+**When BookCast is not reachable.** The stdio server still answers `initialize`, `ping` and the tool/resource/prompt lists, so clients can connect before the app starts, but every other request gets a JSON-RPC error (`-32002`, `bookcast_unreachable`). HTTP errors from the app (`401`, `403`, `503`, ...) come back as JSON-RPC errors too (`-32001`, or `-32003` for `agent_mcp_disabled`), with `data.http_status`. A server that cannot prove it holds the token gets `-32004` (`bookcast_identity_unverified`) and is never sent the token. If no complete reply arrives in time (8 s), or the connection fails in any other way than being refused or unroutable (a reset, a TLS error), the call gets `-32005` (`bookcast_no_reply`) and is never re-run locally, because the app may still carry it out; check `bookcast_status` before retrying. Requests to a loopback BookCast bypass `HTTP(S)_PROXY` and the system proxy. The server logs to stderr whenever the backend answering requests changes. To run tools on *this* machine instead while the local app is down (connection refused, not merely slow), opt in with `--local-fallback` (add it to `args`) or `BOOKCAST_LOCAL_FALLBACK=1`; `BOOKCAST_OFFLINE=1` skips the app entirely. Locally served results carry `_meta: {"dev.bookcast/served_by": "local_fallback"}` and a text notice. The fallback is never used with `BOOKCAST_URL`: the server refuses to start if both are set. While `agent_mcp_enabled` is `false`, the stdio server refuses every request, `initialize` and `ping` included, with `-32003`, matching the app's `503` on every agent route.
+
+**Same results from both servers.** BookCast.app and `bookcast_mcp.py` (`--http` or its local engine) return the same `serverInfo` (`bookcast`), error codes and result keys. Status, encoder and display results carry `mode` (`native` from the app, `standalone_fallback` from the local engine); values the local engine cannot know, such as the app's `permissions`, are `null`, and its `displays` list is empty. Boolean arguments accept JSON `true`/`false`, the numbers `0`/`1` and the words `true`/`false`/`yes`/`no`/`on`/`off`. `/api/v1/events` stays open on both and sends a status event when the state changes, otherwise `: keepalive` every 15 s; `ts_utc` is `YYYY-MM-DDTHH:MM:SSZ`.
 
 **Config generators** (the token is printed as a placeholder unless you add `--show-token`):
 ```bash
@@ -94,9 +98,9 @@ python3 mcp/bookcast_mcp.py --print-config vscode
 | Tool | Read-Only | Destructive | What It Controls |
 |---|---|---|---|
 | `bookcast_status` | Yes | No | Unified live snapshot: port, WS/SSE clients, capture state, encoder, displays, virtual display, Privacy Curtain, keep-awake, TCC permissions, safety flags |
-| `bookcast_stream` | No | No | `start`, `stop`, `restart`, `set_encoder`, `request_keyframe`, `status` — codec (`h264`/`hevc`), fps (`15`–`120`), bitrate Mbps, resolution, `sharp_text_2x`, `audio_enabled`, `display_id` or `display_index`; capture started with no viewer connected stops by itself after 60 s |
+| `bookcast_stream` | No | No | `start`, `stop`, `restart`, `set_encoder`, `request_keyframe`, `status` — codec (`h264`/`hevc`), fps (`15`–`120`), bitrate Mbps, resolution, `sharp_text_2x`, `audio_enabled`, `display_id` or `display_index`; capture started with no viewer connected stops by itself after 60 s; `start`, `restart` and `set_encoder` wait up to 2.5 s and report the resulting state (`pending: true` while still starting, `capture_not_started` when capture failed to start) |
 | `bookcast_virtual_display` | No | No | `enable` (`phone`/`pixel` 20:9 HiDPI `2992x1344@120Hz` or `16:9` `3840x2160@120Hz`), `disable`, `toggle`, `status` via `CGVirtualDisplay` |
-| `bookcast_display_preset` | No | **Yes** | `apply` a saved preset by name (changes display resolution and arrangement), `list`, or `save` physical display layout presets (`phone`, `desk`, or custom validated `displayplacer` display specs; `apply` takes no inline `args`) |
+| `bookcast_display_preset` | No | **Yes** | `apply` a saved preset by name (changes display resolution and arrangement), `list`, or `save` physical display layout presets (`phone`, `desk`, or custom validated `displayplacer` display specs; `apply` takes no inline `args`; a failed `apply` returns the requested `preset`, the unchanged `active_preset` and an `error` code (`preset_not_configured`, `displayplacer_failed`, ...)) |
 | `bookcast_privacy_curtain` | No | **Yes** | `enable`, `disable`, `toggle`, `status` on native borderless black `NSWindow` (`sharingType = .none`) Privacy Curtain |
 | `bookcast_awake` | No | No | `wake` (`caffeinate -u -t 5`), `keep_awake_on`, `keep_awake_off` (`caffeinate -d -i`, which ends by itself when BookCast exits), `status` |
 | `bookcast_clipboard` | No | **Yes** | `set` (overwrites) macOS `NSPasteboard` clipboard text, or `get` it — **`get` is refused (`clipboard_read_disabled`, HTTP `403`) unless the owner sets `agent_allow_clipboard_read: true` on the Mac (default `false`; read-only through the API)**; returned text is capped at 16384 characters |
@@ -171,3 +175,5 @@ Verify the full MCP JSON-RPC 2.0 handshake, all 10 tools, 4 resources, 3 prompts
 ```bash
 python3 mcp/bookcast_mcp.py --self-test
 ```
+
+The self-test clears every `BOOKCAST_*` variable and the `http(s)_proxy`/`all_proxy`/`no_proxy` settings while it runs (and restores them afterwards), so an exported `BOOKCAST_URL`, token or guardrail override cannot change its result. It exercises the Python server only; BookCast.app's Swift server is covered by `swift test` on macOS.
