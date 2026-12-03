@@ -24,6 +24,9 @@
   // Codec string the decoder was configured with. For H.264 it comes from the keyframe's SPS
   // (profile and level), so a 3K / 120 fps stream is not announced as level 5.0.
   let activeCodecString = "";
+  // Set once this browser's decoder refused a codec string read from an SPS (it reports that
+  // through the error callback, not by throwing): later H.264 decoders use the fixed string.
+  let spsCodecRejected = false;
   let hevcSupported = false;
   let videoW = 1600, videoH = 900;
   let inputMode = "trackpad"; // "trackpad" | "touch"
@@ -186,10 +189,14 @@
       statsEl.textContent = "WebCodecs unsupported (use Chrome)";
       return;
     }
-    const codecString = codecKind === "hevc"
+    const requestedCodec = codecKind === "hevc"
       ? (typeof hevcSupported === "string" ? hevcSupported : "hvc1.1.6.L123.B0")
       : (h264Codec || Core.H264_FALLBACK_CODEC);
-    activeCodecString = codecString;
+    // Compared with the next keyframe's SPS, so it stays the requested string even when the
+    // fixed one is used instead (otherwise every keyframe would rebuild the decoder).
+    activeCodecString = requestedCodec;
+    const codecString = codecKind === "h264" && spsCodecRejected ? Core.H264_FALLBACK_CODEC : requestedCodec;
+    let configuredCodec = codecString;
 
     decoder = new VideoDecoder({
       output: (frame) => {
@@ -204,6 +211,12 @@
       error: (e) => {
         console.error("VideoDecoder error:", e);
         configured = false;
+        if (codecKind === "h264" && configuredCodec !== Core.H264_FALLBACK_CODEC && e && e.name === "NotSupportedError") {
+          // An unsupported configuration is reported here, asynchronously: without this the
+          // same SPS string would be retried on every keyframe and never decode.
+          console.warn(`Decoder does not support ${configuredCodec}, using ${Core.H264_FALLBACK_CODEC}`);
+          spsCodecRejected = true;
+        }
         if (codecKind === "hevc" && hevcKeepsFailing()) {
           hevcErrorTimes = [];
           showToast("HEVC decode fallback -> H.264");
@@ -228,6 +241,7 @@
         // A codec string this browser does not parse: retry with the fixed High profile one.
         if (codecKind !== "h264" || codecString === Core.H264_FALLBACK_CODEC) throw e;
         console.warn(`Decoder rejected ${codecString}, using ${Core.H264_FALLBACK_CODEC}:`, e);
+        configuredCodec = Core.H264_FALLBACK_CODEC;
         configure(Core.H264_FALLBACK_CODEC);
       }
       configured = true;
